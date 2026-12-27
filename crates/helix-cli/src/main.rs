@@ -18,7 +18,7 @@
 mod bench;
 
 use helix_core::emit::EmitError;
-use helix_core::{run_program_ast_with_verified, Backend, Limits};
+use helix_core::{run_program_ast_with_plans, Backend, Limits};
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -125,6 +125,7 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             let mut only: Option<String> = None;
             let mut no_py = false;
             let mut no_contracts = false;
+            let mut no_bounds_elision = false;
             let mut it = it.clone();
             while let Some(a) = it.next() {
                 match a.as_str() {
@@ -133,10 +134,11 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                     "--only" => only = it.next().map(|v| v.to_string()),
                     "--no-py" => no_py = true,
                     "--no-contracts" => no_contracts = true,
+                    "--no-bounds-elision" => no_bounds_elision = true,
                     other => return Err(CliError::Usage(format!("unknown flag '{other}' for bench"))),
                 }
             }
-            let outcome = bench::run_bench(warmup, runs, only, no_py, no_contracts);
+            let outcome = bench::run_bench(warmup, runs, only, no_py, no_contracts, no_bounds_elision);
             print!("{}", outcome.report);
             Ok(())
         }
@@ -150,9 +152,11 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             }
             let src = std::fs::read_to_string(&file)
                 .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
-            let (program, report, plan) = compile_checked(&src, &file)?;
+            let (program, report, plan, bounds) = compile_checked(&src, &file)?;
             eprint!("{}", helix_check::render_compile_log(&report, &src, &plan));
-            let module = helix_core::compile::compile_with_verified(&program, &src, &plan);
+            eprint!("{}", bounds.render());
+            let bounds_plan = bounds_plan_for(&bounds);
+            let module = helix_core::compile::compile_with_plans(&program, &src, &plan, &bounds_plan);
             let instrs: usize = module
                 .funcs
                 .iter()
@@ -161,12 +165,14 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 + module.main.as_ref().map_or(0, |m| m.code.len());
             let total = report.summary.verified + report.summary.checked + report.summary.unsupported;
             println!(
-                "helix build: {file} — {} functions, {} instructions; {} of {} clauses VERIFIED and elided, {} kept at runtime",
+                "helix build: {file} — {} functions, {} instructions; {} of {} clauses VERIFIED and elided, {} kept at runtime; {} of {} index bounds discharged (native guard elided)",
                 module.funcs.len(),
                 instrs,
                 plan.len(),
                 total,
-                total - plan.len()
+                total - plan.len(),
+                bounds.discharged(),
+                bounds.total()
             );
             Ok(())
         }
@@ -283,6 +289,7 @@ fn compile_checked(
         helix_core::ast::Program,
         helix_check::CheckReport,
         helix_core::VerifiedClauses,
+        helix_check::BoundsReport,
     ),
     CliError,
 > {
@@ -309,14 +316,30 @@ fn compile_checked(
     if let Err(msg) = helix_check::assert_elision_backed(&report, &plan) {
         return Err(CliError::Emit(format!("honesty gate: {msg}")));
     }
-    Ok((program, report, plan))
+    let bounds = helix_check::discharge_bounds(&program, src);
+    let bounds_plan = helix_check::bounds_elision(&bounds);
+    if let Err(msg) = helix_check::assert_bounds_backed(&bounds, &bounds_plan) {
+        return Err(CliError::Emit(format!("honesty gate: {msg}")));
+    }
+    Ok((program, report, plan, bounds))
+}
+
+/// A/B measurement switch: `HELIX_NO_BOUNDS_ELISION=1` keeps the native
+/// bounds guards even at discharged sites (same binary, same discharge).
+fn bounds_plan_for(report: &helix_check::BoundsReport) -> helix_core::BoundsElision {
+    if std::env::var_os("HELIX_NO_BOUNDS_ELISION").is_some() {
+        helix_core::BoundsElision::new()
+    } else {
+        helix_check::bounds_elision(report)
+    }
 }
 
 fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
     let src = std::fs::read_to_string(file)
         .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
-    let (program, report, plan) = compile_checked(&src, file)?;
+    let (program, report, plan, bounds) = compile_checked(&src, file)?;
     eprint!("{}", helix_check::render_compile_log(&report, &src, &plan));
+    eprint!("{}", bounds.render());
     let stdout: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
     let writer = stdout.clone();
     let sink: helix_core::interp::SharedSink = Rc::new(RefCell::new(move |s: &str| {
@@ -326,7 +349,8 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
         let _ = std::io::stdout().write_all(s.as_bytes());
     }));
     let limits = Limits::default();
-    match run_program_ast_with_verified(&program, &src, file, backend, limits, sink, &plan) {
+    let bounds_plan = bounds_plan_for(&bounds);
+    match run_program_ast_with_plans(&program, &src, file, backend, limits, sink, &plan, &bounds_plan) {
         Ok(()) => Ok(()),
         Err(e) => {
             // Flush any printed output before reporting the error.

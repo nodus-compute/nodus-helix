@@ -215,6 +215,9 @@ pub struct FnProto {
     /// Native-codegen cache (P3): filled on first call, `None` when the
     /// function is outside the natively compilable subset.
     pub native: std::cell::OnceCell<Option<crate::native::NativeFn>>,
+    /// Index-expression spans whose bounds check was statically discharged
+    /// (V2): the native compiler skips the bounds guard at these sites.
+    pub bounds_elided: Vec<Span>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -239,6 +242,17 @@ pub fn compile_with_verified(
     src: &str,
     verified: &crate::verify::VerifiedClauses,
 ) -> CompiledModule {
+    compile_with_plans(program, src, verified, &crate::verify::BoundsElision::new())
+}
+
+/// Compile with both elision plans: VERIFIED contract clauses (no runtime
+/// check chunks) and discharged bounds checks (no native bounds guard).
+pub fn compile_with_plans(
+    program: &Program,
+    src: &str,
+    verified: &crate::verify::VerifiedClauses,
+    bounds: &crate::verify::BoundsElision,
+) -> CompiledModule {
     let mut module = CompiledModule::default();
 
     // Main chunk: top-level statements in order; each `def` emits MakeFunc.
@@ -254,7 +268,7 @@ pub fn compile_with_verified(
     // Compile every top-level function and its contract chunks.
     for stmt in &program.items {
         if let Stmt::Def { func, .. } = stmt {
-            let proto = compile_function(func, src, verified);
+            let proto = compile_function(func, src, verified, bounds);
             let idx = module.funcs.len();
             module.func_index.insert(func.name.clone(), idx);
             module.funcs.push(Rc::new(proto));
@@ -269,6 +283,7 @@ fn compile_function(
     func: &FunctionDef,
     src: &str,
     verified: &crate::verify::VerifiedClauses,
+    bounds: &crate::verify::BoundsElision,
 ) -> FnProto {
     let nparams = func.params.len() as u16;
     let mut has_ensures = false;
@@ -353,6 +368,12 @@ fn compile_function(
         });
     }
 
+    let mut bounds_elided: Vec<Span> = Vec::new();
+    if !bounds.is_empty() {
+        for (start, end) in bounds.iter() {
+            bounds_elided.push(Span::new(*start, *end));
+        }
+    }
     FnProto {
         name: func.name.clone(),
         params: func.params.clone(),
@@ -361,6 +382,7 @@ fn compile_function(
         contracts,
         has_ensures,
         native: std::cell::OnceCell::new(),
+        bounds_elided,
     }
 }
 

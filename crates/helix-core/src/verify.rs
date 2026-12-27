@@ -39,3 +39,38 @@ impl VerifiedClauses {
         self.clauses.iter()
     }
 }
+
+/// Bounds-check elision plan (V2): spans of index expressions whose
+/// `0 <= idx < len(obj)` obligation a same-compile discharge proved under
+/// the function's `@requires` facts and path condition. The native
+/// compiler skips the bounds guard at exactly these sites.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BoundsElision {
+    spans: HashSet<(usize, usize)>,
+}
+
+impl BoundsElision {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, start: usize, end: usize) {
+        self.spans.insert((start, end));
+    }
+
+    pub fn contains(&self, start: usize, end: usize) -> bool {
+        self.spans.contains(&(start, end))
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.spans.iter()
+    }
+}

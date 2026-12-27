@@ -79,6 +79,31 @@ pub fn run_program_ast_with_verified(
     sink: SharedSink,
     verified: &crate::verify::VerifiedClauses,
 ) -> Result<(), HelixError> {
+    run_program_ast_with_plans(
+        program,
+        src,
+        filename,
+        backend,
+        limits,
+        sink,
+        verified,
+        &crate::verify::BoundsElision::new(),
+    )
+}
+
+/// Run an already-parsed program with both elision plans: VERIFIED contract
+/// clauses (no runtime checks) and discharged bounds checks (no native
+/// bounds guard).
+pub fn run_program_ast_with_plans(
+    program: &crate::ast::Program,
+    src: &str,
+    filename: &str,
+    backend: Backend,
+    limits: Limits,
+    sink: SharedSink,
+    verified: &crate::verify::VerifiedClauses,
+    bounds: &crate::verify::BoundsElision,
+) -> Result<(), HelixError> {
     match backend {
         Backend::Interp => {
             let mut interp = Interp::with_verified(
@@ -91,7 +116,7 @@ pub fn run_program_ast_with_verified(
             interp.run(program)
         }
         Backend::Vm => {
-            let module = compile::compile_with_verified(program, src, verified);
+            let module = compile::compile_with_plans(program, src, verified, bounds);
             let vm = Vm::new(src, filename.to_string(), limits, sink, module);
             vm.run()?;
             Ok(())

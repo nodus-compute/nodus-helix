@@ -2907,6 +2907,378 @@ impl Summary {
     }
 }
 
+
+// ---------------------------------------------------------------------------
+// Bounds-check discharge (V2): @requires facts feed the compiler
+// ---------------------------------------------------------------------------
+
+/// One index site in a function body and whether its bounds check
+/// (`0 <= idx < len(obj)`) was discharged under the function's `@requires`
+/// facts and the path condition at that site.
+#[derive(Clone, Debug)]
+pub struct BoundsSite {
+    pub function: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub obj_text: String,
+    pub index_text: String,
+    pub discharged: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BoundsReport {
+    pub sites: Vec<BoundsSite>,
+}
+
+impl BoundsReport {
+    pub fn total(&self) -> usize {
+        self.sites.len()
+    }
+
+    pub fn discharged(&self) -> usize {
+        self.sites.iter().filter(|s| s.discharged).count()
+    }
+
+    /// Spans of the index expressions whose bounds check was discharged;
+    /// the native compiler skips the bounds guard at exactly these sites.
+    pub fn discharged_spans(&self) -> HashSet<(usize, usize)> {
+        self.sites
+            .iter()
+            .filter(|s| s.discharged)
+            .map(|s| (s.span_start, s.span_end))
+            .collect()
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for s in &self.sites {
+            let _ = writeln!(
+                out,
+                "  {} {}[{}]  {}",
+                s.function,
+                s.obj_text,
+                s.index_text,
+                if s.discharged {
+                    "BOUNDS DISCHARGED (check elided in native codegen)".to_string()
+                } else {
+                    format!(
+                        "bounds kept at runtime ({})",
+                        s.reason.as_deref().unwrap_or("not discharged")
+                    )
+                }
+            );
+        }
+        let _ = writeln!(
+            out,
+            "bounds: {} of {} index sites discharged under @requires facts",
+            self.discharged(),
+            self.total()
+        );
+        out
+    }
+}
+
+/// Discharge bounds checks (`0 <= idx < len(obj)`) for every index site in
+/// every function body, assuming the function's translated `@requires`
+/// clauses and the path condition at the site. A site is discharged only
+/// when Z3 returns unsat for the negated in-bounds obligation.
+pub fn discharge_bounds(program: &Program, src: &str) -> BoundsReport {
+    let cfg = Config::new();
+    let ctx = Context::new(&cfg);
+    let mut report = BoundsReport::default();
+    for item in &program.items {
+        let Stmt::Def { func, .. } = item else {
+            continue;
+        };
+        let sorts = infer_sorts(func);
+        let mut session = Session::new(&ctx, &func.params, &[], &sorts);
+        for (_, r) in translate_requires(&mut session, func) {
+            if let Ok(b) = r {
+                session.facts.push(b);
+            }
+        }
+        walk_bounds_block(&mut session, &func.body, src, &func.name, &mut report);
+    }
+    report
+}
+
+/// Build the bounds elision plan from a bounds report: only sites whose
+/// in-bounds obligation Z3 discharged (unsat) in this same compile.
+pub fn bounds_elision(report: &BoundsReport) -> helix_core::BoundsElision {
+    let mut elision = helix_core::BoundsElision::new();
+    for (start, end) in report.discharged_spans() {
+        elision.insert(start, end);
+    }
+    elision
+}
+
+/// Honesty gate for bounds elision: every elided span must be a discharged
+/// site in the same-compile bounds report.
+pub fn assert_bounds_backed(
+    report: &BoundsReport,
+    elision: &helix_core::BoundsElision,
+) -> Result<(), String> {
+    let discharged = report.discharged_spans();
+    for (start, end) in elision.iter() {
+        if !discharged.contains(&(*start, *end)) {
+            return Err(format!(
+                "bounds elision at bytes {start}..{end} is not backed by a discharged obligation in this compile"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn walk_bounds_block(
+    session: &mut Session,
+    stmts: &[Stmt],
+    src: &str,
+    fname: &str,
+    report: &mut BoundsReport,
+) {
+    for stmt in stmts {
+        walk_bounds_stmt(session, stmt, src, fname, report);
+    }
+}
+
+fn walk_bounds_stmt(
+    session: &mut Session,
+    stmt: &Stmt,
+    src: &str,
+    fname: &str,
+    report: &mut BoundsReport,
+) {
+    match stmt {
+        Stmt::Expr { expr } => walk_bounds_expr(session, expr, src, fname, report),
+        Stmt::Assign { target, value, .. } => {
+            walk_bounds_expr(session, value, src, fname, report);
+            match session.translate(value) {
+                Ok(t) => {
+                    session.state.insert(target.clone(), t);
+                }
+                Err(_) => {
+                    let _ = session.havoc(target);
+                }
+            }
+        }
+        Stmt::IndexAssign { obj, index, value, .. } => {
+            walk_bounds_expr(session, obj, src, fname, report);
+            walk_bounds_expr(session, index, src, fname, report);
+            walk_bounds_expr(session, value, src, fname, report);
+            if let Expr::Name { name, .. } = obj {
+                let _ = session.havoc(name);
+            }
+        }
+        Stmt::If { arms, else_body, .. } => {
+            let mut assigned: Vec<String> = Vec::new();
+            for arm in arms {
+                walk_bounds_expr(session, &arm.cond, src, fname, report);
+                let cond = session.translate(&arm.cond).ok().and_then(|t| to_bool(&t).ok());
+                let pushed = cond.is_some();
+                if let Some(c) = cond {
+                    session.path.push(c);
+                }
+                walk_bounds_block(session, &arm.body, src, fname, report);
+                if pushed {
+                    session.path.pop();
+                }
+                collect_mutated(&arm.body)
+                    .into_iter()
+                    .for_each(|n| if !assigned.contains(&n) { assigned.push(n) });
+            }
+            if let Some(body) = else_body {
+                let mut negs = Vec::new();
+                let mut ok = true;
+                for arm in arms {
+                    match session.translate(&arm.cond).ok().and_then(|t| to_bool(&t).ok()) {
+                        Some(c) => negs.push(c.not()),
+                        None => ok = false,
+                    }
+                }
+                if ok {
+                    for n in &negs {
+                        session.path.push(n.clone());
+                    }
+                }
+                walk_bounds_block(session, body, src, fname, report);
+                if ok {
+                    for _ in &negs {
+                        session.path.pop();
+                    }
+                }
+                collect_mutated(body)
+                    .into_iter()
+                    .for_each(|n| if !assigned.contains(&n) { assigned.push(n) });
+            }
+            for n in &assigned {
+                let _ = session.havoc(n);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            walk_bounds_expr(session, cond, src, fname, report);
+            let mutated = collect_mutated(body);
+            let counting = detect_counting(cond, body);
+            if let Some((v, bound_expr)) = counting {
+                let bound_ok = free_names_in(&bound_expr)
+                    .iter()
+                    .all(|n| !mutated.contains(n));
+                let start = session.lookup(&v).ok().and_then(|t| to_int(&t).ok());
+                let bound = session.translate(&bound_expr).ok().and_then(|t| to_int(&t).ok());
+                if bound_ok {
+                    if let (Some(start), Some(bound)) = (start, bound) {
+                        // Loop head: v is a fresh symbolic value with
+                        // start <= v < bound (the counter only increments).
+                        let v_head = ZInt::new_const(
+                            &session.ctx,
+                            z3::Symbol::String(session.fresh_name(&v)),
+                        );
+                        let start_fact = start.le(&v_head);
+                        let cond_fact = v_head.lt(&bound);
+                        session.state.insert(v.clone(), Term::Int(v_head));
+                        session.facts.push(start_fact);
+                        session.path.push(cond_fact);
+                        walk_bounds_block(session, body, src, fname, report);
+                        session.path.pop();
+                        session.facts.pop();
+                    } else {
+                        for n in &mutated {
+                            let _ = session.havoc(n);
+                        }
+                        if let Some(c) = session.translate(cond).ok().and_then(|t| to_bool(&t).ok()) {
+                            session.path.push(c);
+                            walk_bounds_block(session, body, src, fname, report);
+                            session.path.pop();
+                        }
+                    }
+                } else {
+                    for n in &mutated {
+                        let _ = session.havoc(n);
+                    }
+                    if let Some(c) = session.translate(cond).ok().and_then(|t| to_bool(&t).ok()) {
+                        session.path.push(c);
+                        walk_bounds_block(session, body, src, fname, report);
+                        session.path.pop();
+                    }
+                }
+            } else {
+                for n in &mutated {
+                    let _ = session.havoc(n);
+                }
+                if let Some(c) = session.translate(cond).ok().and_then(|t| to_bool(&t).ok()) {
+                    session.path.push(c);
+                    walk_bounds_block(session, body, src, fname, report);
+                    session.path.pop();
+                }
+            }
+            for n in &mutated {
+                let _ = session.havoc(n);
+            }
+            if let Some(c) = session.translate(cond).ok().and_then(|t| to_bool(&t).ok()) {
+                session.path.push(c.not());
+                session.path.pop();
+            }
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                walk_bounds_expr(session, v, src, fname, report);
+            }
+        }
+        Stmt::Def { .. } | Stmt::Pass { .. } => {}
+    }
+}
+
+fn walk_bounds_expr(
+    session: &mut Session,
+    e: &Expr,
+    src: &str,
+    fname: &str,
+    report: &mut BoundsReport,
+) {
+    match e {
+        Expr::Index { obj, index, span } => {
+            let (discharged, reason) = check_bounds_site(session, obj, index);
+            let text = |e: &Expr| {
+                let sp = e.span();
+                src.get(sp.start..sp.end).unwrap_or("<expr>").trim().to_string()
+            };
+            report.sites.push(BoundsSite {
+                function: fname.to_string(),
+                span_start: span.start,
+                span_end: span.end,
+                obj_text: text(obj),
+                index_text: text(index),
+                discharged,
+                reason,
+            });
+            walk_bounds_expr(session, obj, src, fname, report);
+            walk_bounds_expr(session, index, src, fname, report);
+        }
+        Expr::Unary { expr, .. } => walk_bounds_expr(session, expr, src, fname, report),
+        Expr::Binary { left, right, .. } => {
+            walk_bounds_expr(session, left, src, fname, report);
+            walk_bounds_expr(session, right, src, fname, report);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                walk_bounds_expr(session, a, src, fname, report);
+            }
+        }
+        Expr::List { items, .. } => {
+            for i in items {
+                walk_bounds_expr(session, i, src, fname, report);
+            }
+        }
+        Expr::Forall { lo, hi, body, .. }
+        | Expr::Sum { lo, hi, body, .. }
+        | Expr::MaxOf { lo, hi, body, .. } => {
+            walk_bounds_expr(session, lo, src, fname, report);
+            walk_bounds_expr(session, hi, src, fname, report);
+            walk_bounds_expr(session, body, src, fname, report);
+        }
+        Expr::ListComp {
+            expr, iter, cond, ..
+        } => {
+            walk_bounds_expr(session, expr, src, fname, report);
+            walk_bounds_expr(session, iter, src, fname, report);
+            if let Some(c) = cond {
+                walk_bounds_expr(session, c, src, fname, report);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn check_bounds_site(session: &mut Session, obj: &Expr, index: &Expr) -> (bool, Option<String>) {
+    let len = match session.translate(obj) {
+        Ok(Term::NumList { len, .. }) | Ok(Term::MatList { len, .. }) => len,
+        Ok(_) => return (false, Some("indexed value is not a list in the SMT fragment".into())),
+        Err(e) => return (false, Some(e.0)),
+    };
+    let idx = match session.translate(index) {
+        Ok(t) => match to_int(&t) {
+            Ok(i) => i,
+            Err(e) => return (false, Some(e.0)),
+        },
+        Err(e) => return (false, Some(e.0)),
+    };
+    let zero = int_const(&session.ctx, 0);
+    let in_bounds = ZBool::and(&session.ctx, &[&zero.le(&idx), &idx.lt(&len)]);
+    let solver = make_solver(&session.ctx);
+    for f in &session.facts {
+        solver.assert(f);
+    }
+    for p in &session.path {
+        solver.assert(p);
+    }
+    solver.assert(&in_bounds.not());
+    match solver.check() {
+        SatResult::Unsat => (true, None),
+        SatResult::Sat => (false, Some("counterexample to 0 <= idx < len(obj)".into())),
+        SatResult::Unknown => (false, Some("solver returned unknown".into())),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // JSON output (BR1: machine-readable obligation report)
 // ---------------------------------------------------------------------------

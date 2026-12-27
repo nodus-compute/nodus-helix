@@ -591,6 +591,10 @@ struct Emit<'a, 'b, 'c> {
     ret_block: Block,
     blocks: Vec<Block>,
     chunk: &'b Chunk,
+    /// Index-expression spans whose bounds check was statically discharged
+    /// (V2): the bounds guard is skipped at exactly these sites.
+    bounds_elided: &'b [Span],
+    bounds_elided_count: usize,
     out_ptr: CValue,
     sink_ptr: CValue,
     max_steps: CValue,
@@ -766,6 +770,8 @@ fn compile_into(
         ret_block,
         blocks: blocks.clone(),
         chunk,
+        bounds_elided: &proto.bounds_elided,
+        bounds_elided_count: 0,
         out_ptr,
         sink_ptr,
         max_steps,
@@ -776,6 +782,12 @@ fn compile_into(
         helpers,
     };
     e.emit_all();
+    if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+        eprintln!(
+            "native: {} bounds guards elided = {}",
+            proto.name, e.bounds_elided_count
+        );
+    }
 
     // Fallback block: drop every owned value and return 1.
     e.b.switch_to_block(fallback);
@@ -1228,7 +1240,8 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
             Instr::GetIndex => {
                 let ix = self.pop();
                 let o = self.pop();
-                let r = self.emit_index_fast(o, ix);
+                let elide = self.bounds_elided_at(i);
+                let r = self.emit_index_fast(o, ix, elide);
                 self.drop_if_handle(o);
                 self.drop_if_handle(ix);
                 self.push(r);
@@ -1247,14 +1260,16 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
             Instr::GetIndexLL { obj, idx, .. } => {
                 let o = self.slot(obj as usize);
                 let ix = self.slot(idx as usize);
-                let r = self.emit_index_fast(o, ix);
+                let elide = self.bounds_elided_at(i);
+                let r = self.emit_index_fast(o, ix, elide);
                 self.push(r);
                 self.jump_next(next);
             }
             Instr::GetIndexSL { idx, .. } => {
                 let o = self.pop();
                 let ix = self.slot(idx as usize);
-                let r = self.emit_index_fast(o, ix);
+                let elide = self.bounds_elided_at(i);
+                let r = self.emit_index_fast(o, ix, elide);
                 self.drop_if_handle(o);
                 self.push(r);
                 self.jump_next(next);
@@ -1267,13 +1282,15 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.guard_err(r);
                 self.jump_next(next);
             }
-            Instr::AxpyStep { acc, a, ia, b, ib, .. } => {
+            Instr::AxpyStep { acc, a, ia, b, ib, sp } => {
                 let ao = self.slot(a as usize);
                 let ai = self.slot(ia as usize);
-                let va = self.emit_index_fast(ao, ai);
+                let elide_a = self.fused_bounds_elided(sp as usize + 2);
+                let va = self.emit_index_fast(ao, ai, elide_a);
                 let bo = self.slot(b as usize);
                 let bi = self.slot(ib as usize);
-                let vb = self.emit_index_fast(bo, bi);
+                let elide_b = self.fused_bounds_elided(sp as usize + 5);
+                let vb = self.emit_index_fast(bo, bi, elide_b);
                 let da = self.is_double(va);
                 let db = self.is_double(vb);
                 let both_d = self.b.ins().band(da, db);
@@ -1302,18 +1319,22 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.set_slot(acc as usize, cb);
                 self.jump_next(next);
             }
-            Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, .. } => {
+            Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, sp } => {
                 let ao = self.slot(a as usize);
                 let ai = self.slot(ia as usize);
-                let va = self.emit_index_fast(ao, ai);
+                let elide_a = self.fused_bounds_elided(sp as usize + 3);
+                let va = self.emit_index_fast(ao, ai, elide_a);
                 let ibv = self.slot(ib as usize);
-                let va2 = self.emit_index_fast(va, ibv);
+                let elide_a2 = self.fused_bounds_elided(sp as usize + 5);
+                let va2 = self.emit_index_fast(va, ibv, elide_a2);
                 self.drop_if_handle(va);
                 let bo = self.slot(b as usize);
                 let bi = self.slot(ib2 as usize);
-                let vb = self.emit_index_fast(bo, bi);
+                let elide_b = self.fused_bounds_elided(sp as usize + 8);
+                let vb = self.emit_index_fast(bo, bi, elide_b);
                 let icv = self.slot(ic as usize);
-                let vb2 = self.emit_index_fast(vb, icv);
+                let elide_b2 = self.fused_bounds_elided(sp as usize + 10);
+                let vb2 = self.emit_index_fast(vb, icv, elide_b2);
                 self.drop_if_handle(vb);
                 let da = self.is_double(va2);
                 let db = self.is_double(vb2);
@@ -1474,7 +1495,21 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
     /// Inlined list-index fast path: obj must be a list handle and idx an
     /// int-like in bounds; anything else bails out to the VM. Returns an
     /// owned element (cloned if it is a handle).
-    fn emit_index_fast(&mut self, obj: CValue, idx: CValue) -> CValue {
+    fn bounds_elided_at(&self, i: usize) -> bool {
+        self.chunk
+            .spans
+            .get(i)
+            .is_some_and(|s| self.bounds_elided.contains(s))
+    }
+
+    fn fused_bounds_elided(&self, sp: usize) -> bool {
+        self.chunk
+            .fused_spans
+            .get(sp)
+            .is_some_and(|s| self.bounds_elided.contains(s))
+    }
+
+    fn emit_index_fast(&mut self, obj: CValue, idx: CValue, elide_bounds: bool) -> CValue {
         let is_h = self.is_handle(obj);
         let not_h = self.b.ins().icmp_imm(IntCC::Equal, is_h, 0);
         self.guard(not_h);
@@ -1499,10 +1534,14 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
         let zero = self.b.ins().iconst(types::I64, 0);
         let bv = self.b.ins().select(is_t, one, zero);
         let i = self.b.ins().select(is_int, iv, bv);
-        let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, i, 0);
-        let ge = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, i, len);
-        let oob = self.b.ins().bor(neg, ge);
-        self.guard(oob);
+        if elide_bounds {
+            self.bounds_elided_count += 1;
+        } else {
+            let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, i, 0);
+            let ge = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, i, len);
+            let oob = self.b.ins().bor(neg, ge);
+            self.guard(oob);
+        }
         let off = self.b.ins().ishl_imm(i, 3);
         let addr = self.b.ins().iadd(ptr, off);
         let elem = self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);

@@ -11,7 +11,7 @@
 use helix_core::ast::Program;
 use helix_core::interp::{Interp, Limits};
 use helix_core::vm::Vm;
-use helix_core::{lexer::lex, parser::parse, VerifiedClauses};
+use helix_core::{lexer::lex, parser::parse, BoundsElision, VerifiedClauses};
 
 struct Timing {
     /// Minimum of the timed runs: contention only adds time, so on a shared
@@ -103,6 +103,35 @@ fn strip_contracts(program: &Program) -> Program {
 const SCALED_DOT: &str = "\
 @requires(len(a) == n and len(b) == n and n >= 0)
 @ensures(result == sum(i, 0, n, a[i] * b[i]))
+def dot(a, b, n):
+    acc = 0.0
+    i = 0
+    while i < n:
+        acc = acc + a[i] * b[i]
+        i = i + 1
+    return acc
+
+n = 256
+xs = [0.0] * n
+ys = [0.0] * n
+i = 0
+while i < n:
+    xs[i] = (i % 7) * 0.5
+    ys[i] = (i % 5) * 0.25
+    i = i + 1
+k = 0
+r = 0.0
+while k < 50:
+    r = dot(xs, ys, n)
+    k = k + 1
+print(r)
+";
+
+/// Same body as SCALED_DOT with only the shape precondition (VERIFIED and
+/// total, so its runtime check is elided): the contracted-vs-stripped gap
+/// isolates what bounds-check elision buys on the native path.
+const SCALED_DOT_BOUNDS: &str = "\
+@requires(len(a) == n and len(b) == n and n >= 0)
 def dot(a, b, n):
     acc = 0.0
     i = 0
@@ -280,7 +309,14 @@ pub struct BenchOutcome {
     pub report: String,
 }
 
-pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, no_contracts: bool) -> BenchOutcome {
+pub fn run_bench(
+    warmup: usize,
+    runs: usize,
+    only: Option<String>,
+    no_py: bool,
+    no_contracts: bool,
+    no_bounds_elision: bool,
+) -> BenchOutcome {
     if cfg!(debug_assertions) {
         eprintln!(
             "WARNING: this is a debug build; benchmark numbers are not \
@@ -300,6 +336,7 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
             std::fs::read_to_string(format!("{examples_dir}/softmax.hx")).expect("softmax.hx"),
         ),
         ("scaled-dot (n=256, 50 calls)", SCALED_DOT.to_string()),
+        ("scaled-dot-bounds (n=256, 50 calls)", SCALED_DOT_BOUNDS.to_string()),
         ("scaled-matmul (n=16, 5 calls)", SCALED_MATMUL.to_string()),
         ("scaled-softmax (n=256, 5 calls)", SCALED_SOFTMAX.to_string()),
         ("scaled-sumsq (n=256, 50 calls)", SCALED_SUMSQ.to_string()),
@@ -316,6 +353,7 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
     // every kernel at compile time, print the per-clause rung report, and
     // build the elision plan (VERIFIED clauses lose their runtime checks).
     let mut plans: Vec<VerifiedClauses> = Vec::with_capacity(selected.len());
+    let mut bounds_plans: Vec<BoundsElision> = Vec::with_capacity(selected.len());
     for (name, src) in &selected {
         let program = parse_src(src);
         let report = helix_check::check_program(&program, src);
@@ -323,9 +361,21 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
         if let Err(msg) = helix_check::assert_elision_backed(&report, &plan) {
             panic!("honesty gate failed for {name}: {msg}");
         }
+        let bounds_report = helix_check::discharge_bounds(&program, src);
+        let bounds = helix_check::bounds_elision(&bounds_report);
+        if let Err(msg) = helix_check::assert_bounds_backed(&bounds_report, &bounds) {
+            panic!("bounds honesty gate failed for {name}: {msg}");
+        }
+        let bounds = if no_bounds_elision {
+            BoundsElision::new()
+        } else {
+            bounds
+        };
         eprintln!("== {name} ==");
         eprint!("{}", helix_check::render_compile_log(&report, src, &plan));
+        eprint!("{}", bounds_report.render());
         plans.push(plan);
+        bounds_plans.push(bounds);
     }
 
     let py_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../benchmarks/python");
@@ -380,7 +430,8 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
             let program = parse_src(src);
             let stripped = strip_contracts(&program);
             let plan = &plans[i];
-            let module = helix_core::compile::compile_with_verified(&program, src, plan);
+            let bounds = &bounds_plans[i];
+            let module = helix_core::compile::compile_with_plans(&program, src, plan, bounds);
             let module_stripped = helix_core::compile::compile(&stripped, src);
 
             if round == 0 {

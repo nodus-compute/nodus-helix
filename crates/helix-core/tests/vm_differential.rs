@@ -203,10 +203,11 @@ fn elision_keeps_corpus_byte_identical() {
     let run_with = |program: &helix_core::ast::Program,
                     src: &str,
                     backend: Backend,
-                    plan: &helix_core::VerifiedClauses|
+                    plan: &helix_core::VerifiedClauses,
+                    bounds: &helix_core::BoundsElision|
      -> Result<String, String> {
         let (sink, buf) = helix_core::interp::collecting_sink();
-        let result = helix_core::run_program_ast_with_verified(
+        let result = helix_core::run_program_ast_with_plans(
             program,
             src,
             "test.hx",
@@ -214,6 +215,7 @@ fn elision_keeps_corpus_byte_identical() {
             helix_core::interp::Limits::default(),
             sink,
             plan,
+            bounds,
         );
         let out = buf.borrow().join("");
         result
@@ -228,10 +230,19 @@ fn elision_keeps_corpus_byte_identical() {
         let report = helix_check::check_program(&program, src);
         let plan = helix_check::verified_clauses(&report);
         helix_check::assert_elision_backed(&report, &plan).expect("honesty gate");
+        let bounds_report = helix_check::discharge_bounds(&program, src);
+        let bounds = helix_check::bounds_elision(&bounds_report);
+        helix_check::assert_bounds_backed(&bounds_report, &bounds).expect("bounds honesty gate");
         elided_total += plan.len();
         for backend in [Backend::Interp, Backend::Vm] {
-            let plain = run_with(&program, src, backend, &helix_core::VerifiedClauses::new());
-            let elided = run_with(&program, src, backend, &plan);
+            let plain = run_with(
+                &program,
+                src,
+                backend,
+                &helix_core::VerifiedClauses::new(),
+                &helix_core::BoundsElision::new(),
+            );
+            let elided = run_with(&program, src, backend, &plan, &bounds);
             assert_eq!(
                 plain, elided,
                 "corpus[{i}] {backend:?} differs with elision:\n{src}"
@@ -257,10 +268,19 @@ fn elision_keeps_corpus_byte_identical() {
         let report = helix_check::check_program(&program, &src);
         let plan = helix_check::verified_clauses(&report);
         helix_check::assert_elision_backed(&report, &plan).expect("honesty gate");
+        let bounds_report = helix_check::discharge_bounds(&program, &src);
+        let bounds = helix_check::bounds_elision(&bounds_report);
+        helix_check::assert_bounds_backed(&bounds_report, &bounds).expect("bounds honesty gate");
         elided_total += plan.len();
         for backend in [Backend::Interp, Backend::Vm] {
-            let plain = run_with(&program, &src, backend, &helix_core::VerifiedClauses::new());
-            let elided = run_with(&program, &src, backend, &plan);
+            let plain = run_with(
+                &program,
+                &src,
+                backend,
+                &helix_core::VerifiedClauses::new(),
+                &helix_core::BoundsElision::new(),
+            );
+            let elided = run_with(&program, &src, backend, &plan, &bounds);
             assert_eq!(plain, elided, "{name} {backend:?} differs with elision");
         }
     }
