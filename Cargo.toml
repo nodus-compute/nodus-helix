@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/helix-core", "crates/helix-cli"]
+members = ["crates/helix-core", "crates/helix-cli", "crates/helix-check"]
 
 [workspace.package]
 version = "0.1.0"

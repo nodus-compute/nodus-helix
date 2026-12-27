@@ -62,6 +62,7 @@ enum CliError {
 
 const USAGE: &str = "usage:
   helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM)
+  helix check [--json] <file.hx>  static contract discharge (Z3): VERIFIED / CHECKED / UNSUPPORTED
   helix dis <file.hx>           print the compiled bytecode
   helix bench [--warmup N] [--runs N]
                                 regenerate the benchmark tables
@@ -111,6 +112,42 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             }
             let outcome = bench::run_bench(warmup, runs);
             print!("{}", outcome.report);
+            Ok(())
+        }
+        "check" => {
+            let mut json = false;
+            let mut file: Option<String> = None;
+            for a in it {
+                match a.as_str() {
+                    "--json" => json = true,
+                    f if f.starts_with('-') => {
+                        return Err(CliError::Usage(format!("unknown flag '{a}' for check")))
+                    }
+                    f => {
+                        if file.is_some() {
+                            return Err(CliError::Usage("check: expected exactly one file".into()));
+                        }
+                        file = Some(f.to_string());
+                    }
+                }
+            }
+            let file = file.ok_or_else(|| CliError::Usage("check: missing file".into()))?;
+            let src = std::fs::read_to_string(&file)
+                .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
+            let tokens = match helix_core::lexer::lex(&src) {
+                Ok(t) => t,
+                Err(e) => return Err(CliError::Syntax(ReportedSyntax { file, error: e })),
+            };
+            let program = match helix_core::parser::parse(tokens) {
+                Ok(p) => p,
+                Err(e) => return Err(CliError::Syntax(ReportedSyntax { file, error: e })),
+            };
+            let report = helix_check::check_program(&program, &src);
+            if json {
+                println!("{}", report.to_json());
+            } else {
+                print!("{}", report.render(&src));
+            }
             Ok(())
         }
         "dis" => {

@@ -11,3 +11,4 @@ path = "src/main.rs"
 
 [dependencies]
 helix-core = { path = "../helix-core" }
+helix-check = { path = "../helix-check" }

@@ -1,0 +1,10 @@
+# helix-check binds Z3 through z3-sys, which runs bindgen over a header
+# path taken from Z3_SYS_Z3_HEADER. On this Mac the header/library come
+# from Homebrew; on Linux, override the env var per invocation (a real
+# environment variable wins over this table):
+#   Z3_SYS_Z3_HEADER=/usr/include/z3.h cargo test
+[env]
+Z3_SYS_Z3_HEADER = "/opt/homebrew/include/z3.h"
+
+[target.'cfg(target_os = "macos")']
+rustflags = ["-L", "/opt/homebrew/lib"]

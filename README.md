@@ -1,6 +1,6 @@
 # Helix
 
-**Helix** is a small Python-shaped kernel DSL whose functions carry Rattle-style `@requires` / `@ensures` contracts that are **checked at run time** — not statically proven. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
+**Helix** is a small Python-shaped kernel DSL whose functions carry Rattle-style `@requires` / `@ensures` contracts that are always **checked at run time** and additionally **statically discharged where an SMT solver can** — every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
 
 This is **stage 1** of the Nodus roadmap (see the design study): the evaluator is the executable specification, the VM is its compiled twin, and contracts are the verification floor. Static discharge (Z3), a machine-checked VM refinement, and codegen are explicitly *later stages* — see [What this is not](#what-this-is-not).
 
@@ -42,7 +42,7 @@ $ ./target/release/helix dis examples/dot.hx          # documented bytecode list
 $ cargo test                                           # 65 tests, incl. the bug-injection harness
 ```
 
-The CLI: `helix run [--vm] <file.hx>`, `helix dis <file.hx>`, `helix --help`. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error.
+The CLI: `helix run [--vm] <file.hx>`, `helix check [--json] <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
 
 ## The language in five minutes
 
@@ -128,7 +128,7 @@ Every function in Helix falls in one of two classes, and the README of any Helix
 | **checked** (has contracts) | Every `@requires`/`@ensures` clause is evaluated at runtime on every call. A violation is a precise, attributed runtime error. This is *testing with teeth*, not proof: it says nothing about inputs you did not feed it. |
 | **unchecked** (no contracts) | Only the always-on runtime floor applies (bounds, zero-division, overflow, arity, type errors). |
 
-These contracts are **runtime-checked, not statically proven**. Nothing here discharges an obligation without executing the program. Static discharge — an SMT-backed pass that proves obligations where it can and leaves the rest as dynamic checks — is stage 3 of the roadmap. A machine-checked statement that the VM implements the evaluator (the exprc-style refinement, stated here only as tests) is stage 4.
+These contracts are **always runtime-checked**; `helix check` additionally discharges them statically where an SMT solver can, with explicit labels for what it could not. A machine-checked statement that the VM implements the evaluator (the exprc-style refinement, stated here only as tests) remains future work.
 
 ### What weak contracts let through
 
@@ -147,6 +147,35 @@ One finding from building the corpus is worth internalizing: `softmax`'s stabili
 5. the under-contracted kernel slips its three bugs with changed outputs — asserted, not assumed.
 
 Current catch table (25 injections): 16 caught by contract clauses, 6 by the runtime floor, 3 documented slips. By class: flipped comparison 7 (5 contract, 2 floor), off-by-one 6 (5, 1), wrong accumulator init 6 (5, 1), swapped operand 1 (1, 0), bounds violation 5 (0, 5). Mutation classes: flipped comparison, off-by-one (bound shrink or stride bump), wrong accumulator init, swapped operand (non-commutative sites only), bounds violation.
+
+## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
+
+`helix check <file.hx>` runs a Z3-backed discharge pass over every contract in the module and labels each obligation:
+
+* **VERIFIED** — Z3 returned `unsat` for the negated obligation. No other condition produces this label.
+* **CHECKED** — translated faithfully but not proven. Carries a Z3 counterexample, explicitly marked *a solver hint, not a run*: lists are summarized by length, so a hint is not an executable witness.
+* **UNSUPPORTED** — outside the fragment, with the reason stated (`exp`/`log`/`sqrt` are transcendental; `%`, strings, `sum` over a symbolic range whose accumulator loop is not walked on some path, …). Unsupported is a fragment boundary, never a failure of the contract.
+
+`--json` emits the same report machine-readably for the obligation-report gate.
+
+### How discharge works
+
+* **Ensures, module level.** The function body is walked symbolically: straight-line code, per-path `if`/`else` (with a sound havoc-join when several paths continue), and while loops in three regimes — exact unrolling when the trip count is concrete, a counting-loop summary (trip count `max(0, bound − start)`; list lengths tracked, contents havocked), and a full havoc otherwise. Counted accumulator loops of the form `acc = acc + g(i); i = i + 1` get an uninterpreted partial-sum function Σ with `Σ(0) = 0`; a definitional clause like `result == sum(i, 0, n, a[i] * b[i])` maps to the *same* Σ, so the obligation becomes an identity and discharges exactly. Translated `requires` clauses are assumed, as modular semantics allows.
+* **Call sites.** Every call of a module function is checked against the callee's `requires` under the caller's argument terms — with exact facts for literal arguments (a literal list carries its exact contents into array theory). At call sites whose arguments are concrete, the body is **unrolled** (bounded, 64 iterations, step-capped) and the `ensures` clauses are discharged for those arguments; those labels are printed as `VERIFIED(bounded)` — verified for *these* arguments by bounded model checking, not a symbolic theorem.
+* **Requires at module level** aggregate their call-site verdicts: all sites verified ⇒ VERIFIED; any site unsupported ⇒ UNSUPPORTED; any site checked ⇒ CHECKED; no call sites ⇒ CHECKED "no call sites in module; runtime-checked". Each function's `requires` conjunction is also checked for satisfiability so dead contracts are visible.
+
+### The corpus, honestly
+
+| kernel | requires | ensures (module level) | driver call sites (bounded) |
+|---|---|---|---|
+| dot | #1 VERIFIED | #1 VERIFIED — the definitional sum, via the Σ encoding | requires VERIFIED; ensures VERIFIED |
+| matmul | #1–#3 VERIFIED | #1 VERIFIED (length through the append loop); #2 UNSUPPORTED (its sum's accumulator is nested inside a summarized loop) | requires all VERIFIED; ensures both VERIFIED — the full definitional postcondition holds at the concrete call |
+| softmax | #1 VERIFIED | #1–#2 UNSUPPORTED (`exp` is transcendental) | requires VERIFIED; ensures UNSUPPORTED |
+| relu | #1 VERIFIED | #1 VERIFIED (length); #2 CHECKED (contents havocked after the loop; hint counterexample shown) | requires VERIFIED; ensures both VERIFIED |
+| bsearch | #1 VERIFIED (sortedness enumerated at the concrete sites) | #1 CHECKED (absence needs more than the fragment); #2 VERIFIED (the hit postcondition, from the return-path conditions) | requires VERIFIED; hit targets VERIFIED, absent targets CHECKED |
+| mean (deliberately under-contracted) | #1–#2 VERIFIED | #1 CHECKED | requires VERIFIED; ensures VERIFIED — the weak contract verifies on the weak driver input, exactly as designed |
+
+Read the table as the ladder it is: length and shape properties verify; definitional scalar postconditions verify (dot fully, matmul at concrete sizes); loop-content postconditions verify only under bounded unrolling; transcendental and absence arguments stay runtime-checked. Nothing is claimed beyond the solver run that backs it.
 
 ## Two backends, one semantics
 
@@ -235,10 +264,12 @@ Line continuations inside `(...)` and `[...]` work as in Python; comments (`#`) 
 ```text
 crates/helix-core/    lexer, parser, ast, values, errors, evaluator,
                       bytecode compiler, VM, disassembler, mutators
-crates/helix-cli/     the `helix` binary (run, run --vm, dis)
+crates/helix-check/   Z3 static discharge: VERIFIED / CHECKED / UNSUPPORTED
+crates/helix-cli/     the `helix` binary (run, run --vm, check, bench, dis)
 examples/             dot, matmul, softmax, bsearch, relu, under_contracted
 tests/                lexer_parser, values, eval_contracts, vm_differential,
-                      mutation_harness (the stage-1 milestone)
+                      mutation_harness, plus the checker's corpus/mutant
+                      agreement gates in crates/helix-check/tests/
 ```
 
 ## What this is not

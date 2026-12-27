@@ -25,7 +25,9 @@
 
 use helix_core::ast::{BinOp, Expr, FunctionDef, Program, Stmt, UnOp};
 use helix_core::error::ClauseKind;
-use std::collections::HashMap;
+use helix_core::span::SourceMap;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::fmt::Write as _;
 use z3::ast::{Ast as _, Bool as ZBool, Int as ZInt, Real as ZReal};
 use z3::{Config, Context, SatResult, Solver};
@@ -84,7 +86,10 @@ pub struct CallSiteReport {
     pub callee: String,
     pub line: usize,
     /// Per-require-clause entailment verdict at this call site.
-    pub verdicts: Vec<(usize, DischargeStatus)>,
+    pub requires: Vec<(usize, DischargeStatus)>,
+    /// Per-ensures-clause bounded verdict at this call site (concrete
+    /// arguments; loops unrolled up to the fragment cap).
+    pub ensures: Vec<(usize, DischargeStatus)>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -133,14 +138,30 @@ impl CheckReport {
         if !self.call_sites.is_empty() {
             let _ = writeln!(out, "== call sites ==");
             for cs in &self.call_sites {
-                let labels: Vec<&str> = cs.verdicts.iter().map(|(_, s)| s.label()).collect();
+                let label = |s: &DischargeStatus, bounded: bool| match s {
+                    DischargeStatus::Verified if bounded => "VERIFIED(bounded)".to_string(),
+                    other => match other.detail() {
+                        Some(d) => format!("{} ({})", other.label(), truncate(d, 44)),
+                        None => other.label().to_string(),
+                    },
+                };
+                let req: Vec<String> = cs
+                    .requires
+                    .iter()
+                    .map(|(k, s)| format!("#{k} {}", label(s, false)))
+                    .collect();
+                let ens: Vec<String> = cs
+                    .ensures
+                    .iter()
+                    .map(|(k, s)| format!("#{k} {}", label(s, true)))
+                    .collect();
                 let _ = writeln!(
                     out,
-                    "  line {:<4} {} #{} requires  [{}]",
+                    "  line {:<4} {}  requires [{}]  ensures(bounded) [{}]",
                     cs.line,
                     cs.callee,
-                    cs.verdicts.len(),
-                    labels.join(", ")
+                    req.join(", "),
+                    ens.join(", ")
                 );
             }
         }
@@ -165,20 +186,25 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// Locate the `@requires`/`@ensures` line for a clause by its text.
+/// Locate the `@requires`/`@ensures` line for a clause: the `ordinal`-th
+/// clause line of that kind, matched by its text.
 fn find_clause_line(src: &str, expr_text: &str, kind: ClauseKind, ordinal: usize) -> usize {
     let keyword = kind.as_str();
-    let mut seen = 0usize;
+    let mut clause_idx = 0usize;
+    let mut fallback = 0usize;
     for (i, line) in src.lines().enumerate() {
         let t = line.trim_start();
-        if t.starts_with(&format!("@{keyword}(")) && t.contains(expr_text) {
-            seen += 1;
-            if seen == ordinal {
-                return i + 1;
+        if t.starts_with(&format!("@{keyword}(")) {
+            clause_idx += 1;
+            if clause_idx == ordinal {
+                fallback = i + 1;
+                if t.contains(expr_text) {
+                    return i + 1;
+                }
             }
         }
     }
-    0
+    fallback
 }
 
 // ---------------------------------------------------------------------------
@@ -236,7 +262,10 @@ fn infer_sorts(func: &FunctionDef) -> HashMap<String, Sort> {
             Expr::Binary { op, left, right, .. } => {
                 let fctx = float_ctx || matches!(op, BinOp::Div);
                 walk_expr(left, ev, float_adjacent, nested_depth, fctx);
-                walk_expr(right, ev, float_adjacent, nested_depth, fctx);
+                // The right operand of `/` may stay an integer: `acc / n`
+                // divides by a count, not a float.
+                let rctx = if matches!(op, BinOp::Div) { float_ctx } else { fctx };
+                walk_expr(right, ev, float_adjacent, nested_depth, rctx);
             }
             Expr::Call { name, args, .. } => {
                 if name == "len" {
@@ -333,7 +362,13 @@ fn infer_sorts(func: &FunctionDef) -> HashMap<String, Sort> {
                         // when the appended element is itself list-shaped.
                         let appends_list = matches!(value, Expr::Binary{right, ..}
                             if matches!(right.as_ref(), Expr::List{items, ..}
-                                if items.len() == 1 && matches!(items[0], Expr::List{..} | Expr::Index{..})));
+                                if items.len() == 1 && match &items[0] {
+                                    Expr::List{..} | Expr::Index{..} => true,
+                                    Expr::Name{name, ..} => ev.get(name).map(|x| {
+                                        x.indexed_flat || x.indexed_nested || x.len_used
+                                    }).unwrap_or(false),
+                                    _ => false,
+                                }));
                         mark(ev, target, |x| {
                             if appends_list {
                                 x.indexed_nested = true;
@@ -387,20 +422,25 @@ fn infer_sorts(func: &FunctionDef) -> HashMap<String, Sort> {
     }
 
     let mut sorts = HashMap::new();
-    for name in func.params.iter().chain(assigned_names(func)) {
-        let e = ev.get(&name);
+    for name in func
+        .params
+        .iter()
+        .map(|s| s.as_str())
+        .chain(assigned_names(func).iter().map(|s| s.as_str()))
+    {
+        let e = ev.get(name);
         let sort = match e {
             Some(e) if e.indexed_nested => Sort::MatList,
             Some(e) if e.indexed_flat || e.len_used => Sort::NumList,
             _ => {
-                if float_adjacent.get(&name).copied().unwrap_or(false) {
+                if float_adjacent.get(name).copied().unwrap_or(false) {
                     Sort::Real
                 } else {
                     Sort::Int
                 }
             }
         };
-        sorts.insert(name, sort);
+        sorts.insert(name.to_string(), sort);
     }
     for p in &func.params {
         sorts.entry(p.clone()).or_insert(Sort::Int);
@@ -420,26 +460,20 @@ fn assigned_names(func: &FunctionDef) -> Vec<String> {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-enum Term {
-    Int(ZInt<'static>),
-    Real(ZReal<'static>),
-    Bool(ZBool<'static>),
+enum Term<'c> {
+    Int(ZInt<'c>),
+    Real(ZReal<'c>),
+    Bool(ZBool<'c>),
     NumList {
-        len: ZInt<'static>,
-        elems: z3::ast::Array<'static>,
+        len: ZInt<'c>,
+        elems: z3::ast::Array<'c>,
     },
     MatList {
-        len: ZInt<'static>,
-        rows: z3::ast::Array<'static>,
+        len: ZInt<'c>,
+        rows: z3::ast::Array<'c>,
         /// Uninterpreted `index -> inner length` function.
-        row_len: z3::FuncDecl<'static>,
+        row_len: Rc<z3::FuncDecl<'c>>,
     },
-}
-
-/// Lifetime erasure: every term lives in the single `Context` owned by a
-/// `Checker` for the duration of one `check_program` call.
-unsafe fn erase<'a, T>(x: &T) -> &'static T {
-    &*(x as *const T)
 }
 
 #[derive(Clone, Debug)]
@@ -447,52 +481,193 @@ struct Unsup(String);
 
 type TResult<T> = Result<T, Unsup>;
 
+/// Exact decimal translation of an f64 literal into a Z3 Real. The fragment
+/// is arithmetic over reals, not IEEE floats: a literal becomes the exact
+/// decimal of its shortest repr, and tolerance-based clauses absorb the
+/// difference. Documented in the README as a fragment boundary.
+fn real_from_f64<'c>(ctx: &'c Context, x: f64) -> ZReal<'c> {
+    let s = format!("{x}");
+    let (num, den) = match s.split_once('.') {
+        Some((int_part, frac)) => {
+            let digits = format!("{int_part}{frac}");
+            let den = format!("1{}", "0".repeat(frac.len()));
+            (digits, den)
+        }
+        None => (s, "1".to_string()),
+    };
+    ZReal::from_real_str(ctx, &num, &den).unwrap_or_else(|| ZReal::from_real(ctx, 0, 1))
+}
+
+fn int_const<'c>(ctx: &'c Context, v: i64) -> ZInt<'c> {
+    ZInt::from_i64(ctx, v)
+}
+
+fn fresh_elems<'c>(ctx: &'c Context, fresh: &mut u32) -> z3::ast::Array<'c> {
+    *fresh += 1;
+    z3::ast::Array::new_const(
+        ctx,
+        z3::Symbol::String(format!("elems!{fresh}")),
+        &z3::Sort::int(ctx),
+        &z3::Sort::real(ctx),
+    )
+}
+
+fn fresh_rows<'c>(ctx: &'c Context, fresh: &mut u32) -> z3::ast::Array<'c> {
+    *fresh += 1;
+    z3::ast::Array::new_const(
+        ctx,
+        z3::Symbol::String(format!("rows!{fresh}")),
+        &z3::Sort::int(ctx),
+        &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::real(ctx)),
+    )
+}
+
+fn fresh_term<'c>(ctx: &'c Context, base: &str, sort: Sort, counter: &mut u32) -> Term<'c> {
+    *counter += 1;
+    let name = format!("{base}!{counter}");
+    let sym = z3::Symbol::String(name.clone());
+    match sort {
+        Sort::Int => Term::Int(ZInt::new_const(ctx, sym)),
+        Sort::Real => Term::Real(ZReal::new_const(ctx, sym)),
+        Sort::Bool => Term::Bool(ZBool::new_const(ctx, sym)),
+        Sort::NumList => {
+            let len = ZInt::new_const(ctx, z3::Symbol::String(format!("{name}.len")));
+            Term::NumList {
+                len,
+                elems: fresh_elems(ctx, counter),
+            }
+        }
+        Sort::MatList => {
+            let len = ZInt::new_const(ctx, z3::Symbol::String(format!("{name}.len")));
+            let row_len = z3::FuncDecl::new(
+                ctx,
+                format!("{name}.rowlen"),
+                &[&z3::Sort::int(ctx)],
+                &z3::Sort::int(ctx),
+            );
+            Term::MatList {
+                len,
+                rows: fresh_rows(ctx, counter),
+                row_len: Rc::new(row_len),
+            }
+        }
+    }
+}
+
+fn to_real<'c>(t: &Term<'c>) -> TResult<ZReal<'c>> {
+    match t {
+        Term::Real(r) => Ok(r.clone()),
+        Term::Int(i) => Ok(ZReal::from_int(i)),
+        _ => Err(Unsup("expected a number, found a list term".into())),
+    }
+}
+
+fn to_int<'c>(t: &Term<'c>) -> TResult<ZInt<'c>> {
+    match t {
+        Term::Int(i) => Ok(i.clone()),
+        _ => Err(Unsup(
+            "expected an int; the fragment does not coerce floats to ints".into(),
+        )),
+    }
+}
+
+fn to_bool<'c>(t: &Term<'c>) -> TResult<ZBool<'c>> {
+    match t {
+        Term::Bool(b) => Ok(b.clone()),
+        _ => Err(Unsup("expected a bool".into())),
+    }
+}
+
 // ---------------------------------------------------------------------------
-// Translator and symbolic executor
+// Session: translation + symbolic execution of one function body
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Exit<'c> {
     cond: ZBool<'c>,
     state: HashMap<String, Term<'c>>,
+    /// The returned value's term, bound as `result` when discharging the
+    /// ensures clause in this exit's context.
     result: Option<Term<'c>>,
 }
 
-/// One function's translation session.
+#[derive(Clone)]
 struct Session<'c> {
     ctx: &'c Context,
-    sorts: HashMap<String, Sort>,
     entry: HashMap<String, Term<'c>>,
     state: HashMap<String, Term<'c>>,
     binders: Vec<(String, Term<'c>)>,
     path: Vec<ZBool<'c>>,
     exits: Vec<Exit<'c>>,
+    facts: Vec<ZBool<'c>>,
     fresh: u32,
-    paths: u32,
+    forks: u32,
+    steps: u32,
+    terminated: bool,
+    /// Partial-sum encodings registered by counted accumulator loops:
+    /// (canonical summand key, uninterpreted sum function, its sort).
+    sums: Vec<(String, Rc<z3::FuncDecl<'c>>, Sort)>,
+    /// Inferred sorts, used to havoc loop-introduced names that are not
+    /// visible before the loop.
+    sorts: HashMap<String, Sort>,
 }
 
 impl<'c> Session<'c> {
-    fn new(ctx: &'c Context, sorts: HashMap<String, Sort>, params: &[String], args: &[Term<'c>]) -> Session<'c> {
-        let mut entry = HashMap::new();
+    fn new(
+        ctx: &'c Context,
+        params: &[String],
+        args: &[Term<'c>],
+        sorts: &HashMap<String, Sort>,
+    ) -> Session<'c> {
+        let mut entry: HashMap<String, Term<'c>> = HashMap::new();
         for (p, t) in params.iter().zip(args.iter()) {
             entry.insert(p.clone(), t.clone());
         }
-        // Parameters without a passed arg (SAT checks) get fresh constants.
         for p in params {
             if !entry.contains_key(p) {
                 let sort = sorts.get(p).copied().unwrap_or(Sort::Int);
-                entry.insert(p.clone(), fresh_term(ctx, p, sort, &mut 0));
+                // Parameters get their plain names so every session in one
+                // discharge shares the same entry constants.
+                entry.insert(p.clone(), named_term(ctx, p, sort));
             }
         }
         Session {
             ctx,
-            sorts,
+            entry: entry.clone(),
+            state: entry,
+            binders: Vec::new(),
+            path: Vec::new(),
+            exits: Vec::new(),
+            facts: Vec::new(),
+            fresh: 0,
+            forks: 0,
+            steps: 0,
+            terminated: false,
+            sums: Vec::new(),
+            sorts: sorts.clone(),
+        }
+    }
+
+    /// A session over an explicit entry state (call sites, module scope).
+    fn from_entry(
+        ctx: &'c Context,
+        entry: HashMap<String, Term<'c>>,
+        sorts: HashMap<String, Sort>,
+    ) -> Session<'c> {
+        Session {
+            ctx,
             state: entry.clone(),
             entry,
             binders: Vec::new(),
             path: Vec::new(),
             exits: Vec::new(),
+            facts: Vec::new(),
             fresh: 0,
-            paths: 0,
+            forks: 0,
+            steps: 0,
+            terminated: false,
+            sums: Vec::new(),
+            sorts,
         }
     }
 
@@ -504,7 +679,7 @@ impl<'c> Session<'c> {
     fn conj(&self) -> ZBool<'c> {
         let mut acc = ZBool::from_bool(self.ctx, true);
         for c in &self.path {
-            acc = ZBool::and(self.ctx, &acc, c);
+            acc = ZBool::and(self.ctx, &[&acc, c]);
         }
         acc
     }
@@ -521,86 +696,17 @@ impl<'c> Session<'c> {
         if let Some(t) = self.entry.get(name) {
             return Ok(t.clone());
         }
-        Err(Unsup(format!("name '{name}' is not visible in the SMT fragment")))
+        Err(Unsup(format!(
+            "name '{name}' is not visible in the SMT fragment"
+        )))
     }
-}
 
-fn fresh_term<'c>(ctx: &'c Context, base: &str, sort: Sort, counter: &mut u32) -> Term<'c> {
-    *counter += 1;
-    let name = format!("{base}!{counter}");
-    let sym = z3::Symbol::String(name);
-    match sort {
-        Sort::Int => Term::Int(ZInt::new_const(ctx, sym)),
-        Sort::Real => Term::Real(ZReal::new_const(ctx, sym)),
-        Sort::Bool => Term::Bool(ZBool::new_const(ctx, sym)),
-        Sort::NumList => {
-            let len = ZInt::new_const(ctx, z3::Symbol::String(format!("{name}.len")));
-            let elems = z3::ast::Array::new_const(
-                ctx,
-                z3::Symbol::String(format!("{name}.elems")),
-                &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::real(ctx)),
-            );
-            Term::NumList { len, elems }
-        }
-        Sort::MatList => {
-            let len = ZInt::new_const(ctx, z3::Symbol::String(format!("{name}.len")));
-            let rows = z3::ast::Array::new_const(
-                ctx,
-                z3::Symbol::String(format!("{name}.rows")),
-                &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::real(ctx))),
-            );
-            let row_len = z3::FuncDecl::new(ctx, format!("{name}.rowlen"), &[&z3::Sort::int(ctx)], &z3::Sort::int(ctx));
-            Term::MatList { len, rows, row_len }
-        }
-    }
-}
+    // ---- expression translation -------------------------------------------
 
-/// Scalar coercion: Int is promoted to Real when mixed arithmetic demands it.
-fn to_real<'c>(ctx: &'c Context, t: &Term<'c>) -> TResult<ZReal<'c>> {
-    match t {
-        Term::Real(r) => Ok(r.clone()),
-        Term::Int(i) => Ok(ZReal::from_int(i)),
-        _ => Err(Unsup("expected a number, found a list term".into())),
-    }
-}
-
-fn to_int<'c>(t: &Term<'c>) -> TResult<ZInt<'c>> {
-    match t {
-        Term::Int(i) => Ok(i.clone()),
-        _ => Err(Unsup("expected an int; the fragment does not coerce floats to ints".into())),
-    }
-}
-
-fn to_bool<'c>(t: &Term<'c>) -> TResult<ZBool<'c>> {
-    match t {
-        Term::Bool(b) => Ok(b.clone()),
-        _ => Err(Unsup("expected a bool".into())),
-    }
-}
-
-/// Syntactic constant evaluation for small int expressions (binder bounds).
-fn const_eval_int(e: &Expr) -> Option<i64> {
-    match e {
-        Expr::Int { value, .. } => Some(*value),
-        Expr::Unary { op: UnOp::Neg, expr, .. } => const_eval_int(expr).map(|v| -v),
-        Expr::Binary { op, left, right, .. } => {
-            let (l, r) = (const_eval_int(left), const_eval_int(right));
-            match (op, l, r) {
-                (BinOp::Add, Some(l), Some(r)) => l.checked_add(r),
-                (BinOp::Sub, Some(l), Some(r)) => l.checked_sub(r),
-                (BinOp::Mul, Some(l), Some(r)) => l.checked_mul(r),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
-impl<'c> Session<'c> {
     fn translate(&mut self, e: &Expr) -> TResult<Term<'c>> {
         match e {
-            Expr::Int { value, .. } => Ok(Term::Int(ZInt::from_i64(self.ctx, *value))),
-            Expr::Float { value, .. } => Ok(Term::Real(ZReal::from_f64(self.ctx, *value))),
+            Expr::Int { value, .. } => Ok(Term::Int(int_const(self.ctx, *value))),
+            Expr::Float { value, .. } => Ok(Term::Real(real_from_f64(self.ctx, *value))),
             Expr::Bool { value, .. } => Ok(Term::Bool(ZBool::from_bool(self.ctx, *value))),
             Expr::Str { .. } => Err(Unsup("string literals are outside the SMT fragment".into())),
             Expr::None_ { .. } => Err(Unsup("None is outside the SMT fragment".into())),
@@ -615,11 +721,11 @@ impl<'c> Session<'c> {
                 let v = self.translate(expr)?;
                 match op {
                     UnOp::Neg => match v {
-                        Term::Int(i) => Ok(Term::Int(-i)),
-                        Term::Real(r) => Ok(Term::Real(-r)),
+                        Term::Int(i) => Ok(Term::Int(i.unary_minus())),
+                        Term::Real(r) => Ok(Term::Real(r.unary_minus())),
                         _ => Err(Unsup("unary '-' on a non-number".into())),
                     },
-                    UnOp::Not => Ok(Term::Bool(ZBool::not(&to_bool(&v)?))),
+                    UnOp::Not => Ok(Term::Bool(to_bool(&v)?.not())),
                 }
             }
             Expr::Binary { op, left, right, .. } => self.translate_binary(*op, left, right),
@@ -637,74 +743,243 @@ impl<'c> Session<'c> {
                     }
                     Term::MatList { rows, row_len, .. } => {
                         let inner = rows.select(&idx);
-                        inner.as_array().map(|elems| {
-                            let len = row_len.apply(&[&idx]).as_int().expect("int decl");
-                            Term::NumList { len, elems }
-                        }).ok_or_else(|| Unsup("nested list element is not an array".into()))
+                        let elems = inner
+                            .as_array()
+                            .ok_or_else(|| Unsup("nested list element is not an array".into()))?;
+                        let applied = row_len.apply(&[&idx]);
+                        let len = applied
+                            .as_int()
+                            .ok_or_else(|| Unsup("row length is not an int".into()))?;
+                        Ok(Term::NumList { len, elems })
                     }
                     _ => Err(Unsup("indexing a non-list in the SMT fragment".into())),
                 }
             }
             Expr::Forall { var, lo, hi, body, .. } => {
-                let lo_v = const_eval_int(lo).ok_or_else(|| Unsup("forall lower bound must be a literal int in the fragment".into()))?;
-                let hi_v = const_eval_int(hi).ok_or_else(|| Unsup("forall upper bound must be a literal int in the fragment".into()))?;
+                self.translate_forall(var, lo, hi, body)
+            }
+            Expr::Sum { var, lo, hi, body, .. } => self.translate_sum(var, lo, hi, body),
+            Expr::MaxOf { .. } => Err(Unsup(
+                "'maxof' binder: bounded maxima are outside the SMT fragment; runtime-checked".into(),
+            )),
+        }
+    }
+
+    fn translate_forall(
+        &mut self,
+        var: &str,
+        lo: &Expr,
+        hi: &Expr,
+        body: &Expr,
+    ) -> TResult<Term<'c>> {
+        let lo_t = to_int(&self.translate(lo)?)
+            .map_err(|e| Unsup(format!("forall lower bound: {}", e.0)))?;
+        let hi_t = to_int(&self.translate(hi)?)
+            .map_err(|e| Unsup(format!("forall upper bound: {}", e.0)))?;
+        match (const_int_term(&lo_t), const_int_term(&hi_t)) {
+            (Some(lo_v), Some(hi_v)) => {
+                // Finite range: enumerate — decidable, no quantifier.
                 if hi_v - lo_v > 512 {
-                    return Err(Unsup(format!("forall range {lo_v}..{hi_v} exceeds the enumeration cap")));
+                    return Err(Unsup(format!(
+                        "forall range {lo_v}..{hi_v} exceeds the enumeration cap"
+                    )));
                 }
                 if hi_v <= lo_v {
                     return Ok(Term::Bool(ZBool::from_bool(self.ctx, true)));
                 }
                 let mut acc = ZBool::from_bool(self.ctx, true);
                 for k in lo_v..hi_v {
-                    self.binders.push((var.clone(), Term::Int(ZInt::from_i64(self.ctx, k))));
+                    self.binders
+                        .push((var.to_string(), Term::Int(int_const(self.ctx, k))));
                     let t = self.translate(body);
                     self.binders.pop();
-                    let t = t?;
-                    acc = ZBool::and(self.ctx, &acc, &to_bool(&t)?);
+                    acc = ZBool::and(self.ctx, &[&acc, &to_bool(&t?)?]);
                 }
                 Ok(Term::Bool(acc))
             }
-            Expr::Sum { .. } => Err(Unsup("'sum' binder: SMT cannot express bounded sums without quantified arithmetic; runtime-checked".into())),
-            Expr::MaxOf { .. } => Err(Unsup("'maxof' binder: bounded maxima are outside the fragment; runtime-checked".into())),
+            _ => {
+                // Symbolic range: guarded quantifier. Z3 does what it can;
+                // failure lands as CHECKED, never as a claim.
+                let bound = ZInt::new_const(self.ctx, z3::Symbol::String(self.fresh_name("bnd")));
+                self.binders
+                    .push((var.to_string(), Term::Int(bound.clone())));
+                let body_t = self.translate(body);
+                self.binders.pop();
+                let body_b = to_bool(&body_t?)?;
+                let guard = ZBool::and(
+                    self.ctx,
+                    &[&lo_t.le(&bound.clone()), &bound.lt(&hi_t)],
+                );
+                let goal = ZBool::implies(&guard, &body_b);
+                let q = z3::ast::forall_const(
+                    self.ctx,
+                    &[&bound],
+                    &[],
+                    &goal,
+                );
+                Ok(Term::Bool(q))
+            }
         }
     }
 
     fn translate_list_literal(&mut self, items: &[Expr]) -> TResult<Term<'c>> {
-        // Empty or scalar-element literals are 1-D lists; a literal whose
-        // single element is itself index-shaped seeds a 2-D list.
         if items.is_empty() {
-            let elems = z3::ast::Array::const_array(self.ctx, &ZReal::from_f64(self.ctx, 0.0).into_dynamic());
-            return Ok(Term::NumList { len: ZInt::from_i64(self.ctx, 0), elems });
-        }
-        let nested = matches!(
-            items[0],
-            Expr::List { .. } | Expr::Index { .. }
-        );
-        if nested {
-            // [row] style literal: 1-element 2-D list; contents untracked.
-            let inner_sort = z3::Sort::array(self.ctx, &z3::Sort::int(self.ctx), &z3::Sort::real(self.ctx));
-            let k_val = z3::ast::Array::const_array(self.ctx, &z3::ast::Array::const_array(self.ctx, &ZReal::from_f64(self.ctx, 0.0).into_dynamic()).into_dynamic());
-            let _ = (inner_sort, k_val);
-            let rows = z3::ast::Array::new_const(
+            let elems = z3::ast::Array::const_array(
                 self.ctx,
-                z3::Symbol::String(self.fresh_name("rows")),
-                &z3::Sort::array(self.ctx, &z3::Sort::int(self.ctx), &inner_sort),
+                &z3::Sort::int(self.ctx),
+                &real_from_f64(self.ctx, 0.0),
             );
-            let row_len = z3::FuncDecl::new(self.ctx, self.fresh_name("rowlen"), &[&z3::Sort::int(self.ctx)], &z3::Sort::int(self.ctx));
-            return Ok(Term::MatList { len: ZInt::from_i64(self.ctx, items.len() as i64), rows, row_len });
+            return Ok(Term::NumList {
+                len: int_const(self.ctx, 0),
+                elems,
+            });
         }
-        // Exact scalar contents.
-        let first = self.translate(&items[0])?;
-        let first_real = to_real(self.ctx, &first)?;
-        let mut elems = z3::ast::Array::const_array(self.ctx, &first_real.into_dynamic());
+        // If the first item translates to a list term, this is a 2-D literal
+        // (`[row]`, `[A[0]]`, ...): exact outer and inner lengths, exact row
+        // contents where the rows themselves are exact.
+        let first = self.translate(&items[0]);
+        let first = first?;
+        if matches!(first, Term::NumList { .. } | Term::MatList { .. }) {
+            let row_len = z3::FuncDecl::new(
+                self.ctx,
+                self.fresh_name("rowlen"),
+                &[&z3::Sort::int(self.ctx)],
+                &z3::Sort::int(self.ctx),
+            );
+            let empty_inner = z3::ast::Array::const_array(
+                self.ctx,
+                &z3::Sort::int(self.ctx),
+                &real_from_f64(self.ctx, 0.0),
+            );
+            let mut rows = z3::ast::Array::const_array(
+                self.ctx,
+                &z3::Sort::int(self.ctx),
+                &empty_inner,
+            );
+            let mut row_terms = vec![first];
+            for item in &items[1..] {
+                row_terms.push(self.translate(item)?);
+            }
+            for (k, row) in row_terms.iter().enumerate() {
+                let (row_elems, row_len_term) = match row {
+                    Term::NumList { len, elems } => (elems.clone(), len.clone()),
+                    Term::MatList { .. } => {
+                        return Err(Unsup(
+                            "3-D list literals are outside the SMT fragment".into(),
+                        ))
+                    }
+                    _ => {
+                        return Err(Unsup(
+                            "list literals must be uniformly scalar or uniformly list".into(),
+                        ))
+                    }
+                };
+                let ki = int_const(self.ctx, k as i64);
+                rows = rows.store(&ki, &row_elems);
+                self.facts
+                    .push(row_len.apply(&[&ki]).as_int().expect("int")._eq(&row_len_term));
+            }
+            return Ok(Term::MatList {
+                len: int_const(self.ctx, items.len() as i64),
+                rows,
+                row_len: Rc::new(row_len),
+            });
+        }
+        // Scalar contents: exact store chain over the first element.
+        let mut elems = z3::ast::Array::const_array(
+            self.ctx,
+            &z3::Sort::int(self.ctx),
+            &to_real(&first)?,
+        );
         for (k, item) in items.iter().enumerate().skip(1) {
             let v = self.translate(item)?;
-            elems = elems.store(&ZInt::from_i64(self.ctx, k as i64), &to_real(self.ctx, &v)?.into_dynamic());
+            elems = elems.store(&int_const(self.ctx, k as i64), &to_real(&v)?);
         }
         Ok(Term::NumList {
-            len: ZInt::from_i64(self.ctx, items.len() as i64),
+            len: int_const(self.ctx, items.len() as i64),
             elems,
         })
+    }
+
+    /// `sum(var, lo, hi, body)`.
+    fn translate_sum(
+        &mut self,
+        var: &str,
+        lo: &Expr,
+        hi: &Expr,
+        body: &Expr,
+    ) -> TResult<Term<'c>> {
+        let lo_t = to_int(&self.translate(lo)?)?;
+        let hi_t = to_int(&self.translate(hi)?)?;
+        if let (Some(lo_v), Some(hi_v)) = (const_int_term(&lo_t), const_int_term(&hi_t)) {
+            if hi_v - lo_v > 512 {
+                return Err(Unsup(format!(
+                    "sum range {lo_v}..{hi_v} exceeds the enumeration cap"
+                )));
+            }
+            if hi_v <= lo_v {
+                // Empty range: sort taken from one probe of the body.
+                self.binders
+                    .push((var.to_string(), Term::Int(int_const(self.ctx, 0))));
+                let probe = self.translate(body);
+                self.binders.pop();
+                return match probe? {
+                    Term::Real(_) => Ok(Term::Real(real_from_f64(self.ctx, 0.0))),
+                    Term::Int(_) => Ok(Term::Int(int_const(self.ctx, 0))),
+                    _ => Err(Unsup("'sum' body must be numeric".into())),
+                };
+            }
+            let mut acc: Option<Term<'c>> = None;
+            for k in lo_v..hi_v {
+                self.binders
+                    .push((var.to_string(), Term::Int(int_const(self.ctx, k))));
+                let t = self.translate(body);
+                self.binders.pop();
+                let t = t?;
+                acc = Some(match (acc, &t) {
+                    (None, Term::Real(_)) | (None, Term::Int(_)) => t,
+                    (Some(Term::Real(a)), Term::Real(b)) => {
+                        Term::Real(ZReal::add(self.ctx, &[&a, b]))
+                    }
+                    (Some(Term::Int(a)), Term::Int(b)) => Term::Int(ZInt::add(self.ctx, &[&a, b])),
+                    _ => return Err(Unsup("'sum' body must be uniformly numeric".into())),
+                });
+            }
+            return acc.ok_or_else(|| Unsup("empty sum".into()));
+        }
+        // Symbolic range: only `sum(i, 0, n, g(i))` anchored at zero, when it
+        // matches a counted accumulator loop in this body.
+        if const_int_term(&lo_t) == Some(0) {
+            let canon = ZInt::new_const(self.ctx, z3::Symbol::String(SUM_BINDER.to_string()));
+            self.binders.push((var.to_string(), Term::Int(canon)));
+            let g = self.translate(body);
+            self.binders.pop();
+            let key = match g? {
+                Term::Real(r) => format!("{r}"),
+                Term::Int(i) => format!("{i}"),
+                _ => return Err(Unsup("'sum' body must be numeric".into())),
+            };
+            if let Some((_, decl, sort)) = self
+                .sums
+                .iter()
+                .find(|(k, _, _)| *k == key)
+                .map(|(_, d, s)| ((), d.clone(), *s))
+            {
+                let applied = decl.apply(&[&hi_t as &dyn z3::ast::Ast]);
+                return Ok(match sort {
+                    Sort::Real => Term::Real(applied.as_real().unwrap()),
+                    _ => Term::Int(applied.as_int().unwrap()),
+                });
+            }
+            return Err(Unsup(
+                "'sum(i, 0, n, ...)' over a symbolic range discharges only when its exact accumulator loop is walked on some path of this body; here it is nested inside a summarized loop or absent, so it stays runtime-checked"
+                    .into(),
+            ));
+        }
+        Err(Unsup(
+            "'sum' from a nonzero symbolic origin is outside the SMT fragment"
+                .into(),
+        ))
     }
 
     fn translate_binary(&mut self, op: BinOp, left: &Expr, right: &Expr) -> TResult<Term<'c>> {
@@ -713,42 +988,84 @@ impl<'c> Session<'c> {
                 let l = to_bool(&self.translate(left)?)?;
                 let r = to_bool(&self.translate(right)?)?;
                 Ok(Term::Bool(match op {
-                    BinOp::And => ZBool::and(self.ctx, &l, &r),
-                    BinOp::Or => ZBool::or(self.ctx, &l, &r),
-                    _ => ZBool::implies(self.ctx, &l, &r),
+                    BinOp::And => ZBool::and(self.ctx, &[&l, &r]),
+                    BinOp::Or => ZBool::or(self.ctx, &[&l, &r]),
+                    _ => l.implies(&r),
                 }))
             }
             BinOp::Eq | BinOp::Ne => {
                 let l = self.translate(left)?;
                 let r = self.translate(right)?;
-                let b = scalar_eq(self.ctx, &l, &r)?;
-                Ok(Term::Bool(if op == BinOp::Eq { b } else { ZBool::not(&b) }))
+                let b = scalar_eq(&l, &r)?;
+                Ok(Term::Bool(if op == BinOp::Eq { b } else { b.not() }))
             }
             BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let l = self.translate(left)?;
                 let r = self.translate(right)?;
-                let b = scalar_cmp(self.ctx, op, &l, &r)?;
-                Ok(Term::Bool(b))
+                Ok(Term::Bool(scalar_cmp(op, &l, &r)?))
             }
             BinOp::Add => {
                 let l = self.translate(left)?;
                 let r = self.translate(right)?;
                 match (&l, &r) {
-                    (Term::NumList { len: ll, .. }, Term::NumList { len: rl, .. }) => {
-                        let elems = fresh_elems(self.ctx, &mut self.fresh);
-                        Ok(Term::NumList { len: ll + rl.clone(), elems })
+                    (Term::NumList { len: ll, elems: le }, Term::NumList { len: rl, elems: re }) => {
+                        Ok(Term::NumList {
+                            len: ZInt::add(self.ctx, &[ll, rl]),
+                            elems: self.concat_elems(ll, le, rl, re)?,
+                        })
                     }
-                    (Term::MatList { len: ll, .. }, Term::MatList { len: rl, .. }) => {
-                        let rows = fresh_rows(self.ctx, &mut self.fresh);
-                        let row_len = z3::FuncDecl::new(self.ctx, self.fresh_name("rowlen"), &[&z3::Sort::int(self.ctx)], &z3::Sort::int(self.ctx));
-                        Ok(Term::MatList { len: ll + rl.clone(), rows, row_len })
+                    (Term::NumList { len: ll, .. }, Term::MatList { len: rl, rows: rr, row_len: rrl }) => {
+                        // Rows appended onto a list: only an empty scalar
+                        // list is meaningful here (mixing scalars and rows
+                        // is a type error at runtime).
+                        if const_int_term(ll) == Some(0) {
+                            Ok(Term::MatList {
+                                len: rl.clone(),
+                                rows: rr.clone(),
+                                row_len: rrl.clone(),
+                            })
+                        } else {
+                            Err(Unsup(
+                                "concatenating scalar and row lists is outside the fragment".into(),
+                            ))
+                        }
+                    }
+                    (Term::MatList { len: ll, rows: lr, .. }, Term::MatList { len: rl, rows: rr, .. }) => {
+                        let row_len = z3::FuncDecl::new(
+                            self.ctx,
+                            self.fresh_name("rowlen"),
+                            &[&z3::Sort::int(self.ctx)],
+                            &z3::Sort::int(self.ctx),
+                        );
+                        // Row contents concatenate exactly when the right
+                        // length is a known literal; the fresh row-length
+                        // function is unconstrained, so row-length clauses
+                        // over concatenated results stay CHECKED.
+                        let rows = match const_int_term(rl) {
+                            Some(cap) if (0..=512).contains(&cap) => {
+                                let mut acc = lr.clone();
+                                for k in 0..cap {
+                                    let ki = int_const(self.ctx, k);
+                                    let pos = ZInt::add(self.ctx, &[ll, &ki]);
+                                    let val = rr.select(&ki);
+                                    acc = acc.store(&pos, &val);
+                                }
+                                acc
+                            }
+                            _ => fresh_rows(self.ctx, &mut self.fresh),
+                        };
+                        Ok(Term::MatList {
+                            len: ZInt::add(self.ctx, &[ll, rl]),
+                            rows,
+                            row_len: Rc::new(row_len),
+                        })
                     }
                     _ => {
-                        let (x, y) = scalar_pair(self.ctx, &l, &r)?;
+                        let (x, y) = scalar_pair(&l, &r)?;
                         Ok(match (x, y) {
-                            (EitherInt(a), EitherInt(b)) => Term::Int(a + b),
-                            (EitherReal(a), EitherReal(b)) => Term::Real(a + b),
-                            _ => return Err(Unsup("mixed list/scalar arithmetic".into())),
+                            (EitherInt(a), EitherInt(b)) => Term::Int(ZInt::add(self.ctx, &[&a, &b])),
+                            (EitherReal(a), EitherReal(b)) => Term::Real(ZReal::add(self.ctx, &[&a, &b])),
+                            _ => unreachable!("scalar_pair normalizes mixed sorts"),
                         })
                     }
                 }
@@ -756,31 +1073,36 @@ impl<'c> Session<'c> {
             BinOp::Sub | BinOp::Mul => {
                 let l = self.translate(left)?;
                 let r = self.translate(right)?;
-                let (x, y) = scalar_pair(self.ctx, &l, &r)?;
+                if op == BinOp::Mul {
+                    if let Some(t) = self.list_repeat(&l, &r)? {
+                        return Ok(t);
+                    }
+                }
+                let (x, y) = scalar_pair(&l, &r)?;
                 Ok(match (x, y) {
                     (EitherInt(a), EitherInt(b)) => {
                         if op == BinOp::Sub {
-                            Term::Int(a - b)
+                            Term::Int(ZInt::sub(self.ctx, &[&a, &b]))
                         } else {
-                            Term::Int(a * b)
+                            Term::Int(ZInt::mul(self.ctx, &[&a, &b]))
                         }
                     }
                     (EitherReal(a), EitherReal(b)) => {
                         if op == BinOp::Sub {
-                            Term::Real(a - b)
+                            Term::Real(ZReal::sub(self.ctx, &[&a, &b]))
                         } else {
-                            Term::Real(a * b)
+                            Term::Real(ZReal::mul(self.ctx, &[&a, &b]))
                         }
                     }
-                    _ => return Err(Unsup("mixed list/scalar arithmetic".into())),
+                    _ => unreachable!("scalar_pair normalizes mixed sorts"),
                 })
             }
             BinOp::Div => {
                 let l = self.translate(left)?;
                 let r = self.translate(right)?;
-                let x = to_real(self.ctx, &l)?;
-                let y = to_real(self.ctx, &r)?;
-                Ok(Term::Real(x / y))
+                let x = to_real(&l)?;
+                let y = to_real(&r)?;
+                Ok(Term::Real(x.div(&y)))
             }
             BinOp::FloorDiv => {
                 let l = self.translate(left)?;
@@ -788,16 +1110,14 @@ impl<'c> Session<'c> {
                 let x = to_int(&l)?;
                 let y = to_int(&r)?;
                 // SMT-LIB div with a positive divisor is Python floor
-                // division for every numerator, so only that case is in
-                // the fragment.
-                let pos_const = match const_int_term(&y) {
-                    Some(v) if v > 0 => true,
-                    _ => false,
-                };
-                if !pos_const {
-                    return Err(Unsup("'//' is only supported with positive literal divisors (where SMT div matches Python floor semantics)".into()));
+                // division for every numerator, so only that case is in the
+                // fragment.
+                match const_int_term(&y) {
+                    Some(v) if v > 0 => Ok(Term::Int(x.div(&y))),
+                    _ => Err(Unsup(
+                        "'//' is only supported with positive literal divisors (the one region where SMT div matches Python floor semantics)".into(),
+                    )),
                 }
-                Ok(Term::Int(x / y))
             }
             BinOp::Mod => Err(Unsup("'%' is outside the SMT fragment".into())),
         }
@@ -817,25 +1137,17 @@ impl<'c> Session<'c> {
                 [a, b] => {
                     let x = self.translate(a)?;
                     let y = self.translate(b)?;
-                    let (p, q) = scalar_pair(self.ctx, &x, &y)?;
+                    let (p, q) = scalar_pair(&x, &y)?;
                     Ok(match (p, q) {
                         (EitherInt(p), EitherInt(q)) => {
-                            let cond = p.le(&q);
-                            if name == "min" {
-                                Term::Int(ZInt::ite(self.ctx, &cond, &p, &q))
-                            } else {
-                                Term::Int(ZInt::ite(self.ctx, &cond, &q, &p))
-                            }
+                            let pick_p = if name == "min" { p.le(&q) } else { q.le(&p) };
+                            Term::Int(pick_p.ite(&p, &q))
                         }
                         (EitherReal(p), EitherReal(q)) => {
-                            let cond = p.le(&q);
-                            if name == "min" {
-                                Term::Real(ZReal::ite(self.ctx, &cond, &p, &q))
-                            } else {
-                                Term::Real(ZReal::ite(self.ctx, &cond, &q, &p))
-                            }
+                            let pick_p = if name == "min" { p.le(&q) } else { q.le(&p) };
+                            Term::Real(pick_p.ite(&p, &q))
                         }
-                        _ => return Err(Unsup("min/max of non-numbers".into())),
+                        _ => unreachable!("scalar_pair normalizes mixed sorts"),
                     })
                 }
                 _ => Err(Unsup("min/max arity".into())),
@@ -845,12 +1157,14 @@ impl<'c> Session<'c> {
                     let x = self.translate(a)?;
                     match x {
                         Term::Int(i) => {
-                            let zero = ZInt::from_i64(self.ctx, 0);
-                            Ok(Term::Int(ZInt::ite(self.ctx, &i.lt(&zero), &(-i.clone()), &i)))
+                            let zero = int_const(self.ctx, 0);
+                            let neg = i.lt(&zero);
+                            Ok(Term::Int(neg.ite(&i.unary_minus(), &i)))
                         }
                         Term::Real(r) => {
-                            let zero = ZReal::from_f64(self.ctx, 0.0);
-                            Ok(Term::Real(ZReal::ite(self.ctx, &r.lt(&zero), &(-r.clone()), &r)))
+                            let zero = real_from_f64(self.ctx, 0.0);
+                            let neg = r.lt(&zero);
+                            Ok(Term::Real(neg.ite(&r.unary_minus(), &r)))
                         }
                         _ => Err(Unsup("abs of a non-number".into())),
                     }
@@ -866,16 +1180,480 @@ impl<'c> Session<'c> {
             ))),
         }
     }
+
+    // ---- statement execution ----------------------------------------------
+
+    fn exec_block(&mut self, stmts: &[Stmt]) -> TResult<()> {
+        for stmt in stmts {
+            if self.terminated {
+                return Ok(());
+            }
+            self.steps += 1;
+            if self.steps > STEP_CAP {
+                return Err(Unsup(format!(
+                    "bounded execution exceeded {STEP_CAP} steps; the fragment caps unrolling"
+                )));
+            }
+            self.exec_stmt(stmt)?;
+        }
+        Ok(())
+    }
+
+    fn exec_stmt(&mut self, stmt: &Stmt) -> TResult<()> {
+        let ctx_of = |s: &Stmt| match s {
+            Stmt::Expr { .. } => "expression statement".to_string(),
+            Stmt::Assign { target, .. } => format!("assignment to '{target}'"),
+            Stmt::IndexAssign { .. } => "index assignment".to_string(),
+            Stmt::If { .. } => "if statement".to_string(),
+            Stmt::While { .. } => "while loop".to_string(),
+            Stmt::Def { .. } => "nested def".to_string(),
+            Stmt::Return { .. } => "return statement".to_string(),
+            Stmt::Pass { .. } => "pass".to_string(),
+        };
+        match stmt {
+            Stmt::Expr { expr } => {
+                if let Expr::Call { name, .. } = expr {
+                    if name != "print" && helix_core::builtins::lookup(name).is_none() {
+                        return Err(Unsup(format!(
+                            "call to '{name}' inside a body is outside the discharge fragment (cross-function effects are not modeled)"
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            Stmt::Assign { target, value, .. } => {
+                let t = self
+                    .translate(value)
+                    .map_err(|e| Unsup(format!("{}: {}", ctx_of(stmt), e.0)))?;
+                self.state.insert(target.clone(), t);
+                Ok(())
+            }
+            Stmt::IndexAssign { obj, index, value, .. } => {
+                let name = match obj {
+                    Expr::Name { name, .. } => name.clone(),
+                    _ => {
+                        return Err(Unsup(
+                            "index assignment through nested expressions is outside the fragment".into(),
+                        ))
+                    }
+                };
+                let wrap = |e: Unsup| Unsup(format!("{}: {}", ctx_of(stmt), e.0));
+                let o = self.lookup(&name).map_err(wrap)?;
+                let idx = to_int(&self.translate(index).map_err(wrap)?).map_err(wrap)?;
+                let v = self.translate(value).map_err(wrap)?;
+                match o {
+                    Term::NumList { len, elems } => {
+                        let v = to_real(&v)?;
+                        let new_elems = elems.store(&idx, &v);
+                        self.state
+                            .insert(name, Term::NumList { len, elems: new_elems });
+                        Ok(())
+                    }
+                    Term::MatList { .. } => Err(Unsup(
+                        "index assignment into nested lists is outside the fragment".into(),
+                    )),
+                    _ => Err(Unsup("index assignment into a scalar".into())),
+                }
+            }
+            Stmt::If { arms, else_body, .. } => self.exec_if(arms, else_body.as_ref()),
+            Stmt::While { cond, body, .. } => self.exec_while(cond, body),
+            Stmt::Def { .. } => Ok(()),
+            Stmt::Return { value, .. } => {
+                let result = match value {
+                    Some(e) => Some(self.translate(e)?),
+                    None => None,
+                };
+                self.exits.push(Exit {
+                    cond: self.conj(),
+                    state: self.state.clone(),
+                    result,
+                });
+                self.terminated = true;
+                Ok(())
+            }
+            Stmt::Pass { .. } => Ok(()),
+        }
+    }
+
+    fn exec_if(
+        &mut self,
+        arms: &[helix_core::ast::IfArm],
+        else_body: Option<&Vec<Stmt>>,
+    ) -> TResult<()> {
+        self.forks += 1;
+        if self.forks > FORK_CAP {
+            return Err(Unsup(format!(
+                "path explosion beyond {FORK_CAP} branches is outside the fragment"
+            )));
+        }
+        // Arm conditions are evaluated in the pre-branch state.
+        let mut conds: Vec<ZBool<'c>> = Vec::new();
+        for arm in arms {
+            conds.push(to_bool(&self.translate(&arm.cond)?)?);
+        }
+
+        let prefix_len = self.path.len();
+        let mut exits: Vec<Exit<'c>> = Vec::new();
+        // Continuations: (path condition beyond the pre-if path, state).
+        let mut continuations: Vec<(ZBool<'c>, HashMap<String, Term<'c>>)> = Vec::new();
+        let mut contributed_bodies: Vec<&[Stmt]> = Vec::new();
+        let mut negs: Vec<ZBool<'c>> = Vec::new();
+        let mut const_true_seen = false;
+
+        for (k, arm) in arms.iter().enumerate() {
+            if const_true_seen {
+                break; // later arms are unreachable once an arm always taken
+            }
+            let mut eff = conds[k].clone();
+            for neg in &negs {
+                eff = ZBool::and(self.ctx, &[&eff, neg]);
+            }
+            let eff = eff.simplify();
+            if eff.as_bool() == Some(false) {
+                negs.push(conds[k].not());
+                continue;
+            }
+            let const_true = eff.as_bool() == Some(true);
+            let mut branch = self.clone();
+            branch.path.push(eff);
+            branch.exec_block(&arm.body)?;
+            exits.extend(branch.exits.clone());
+            if !branch.terminated {
+                let suffix = conj_from(&branch.path[prefix_len..], self.ctx);
+                continuations.push((suffix, branch.state.clone()));
+                contributed_bodies.push(&arm.body);
+            }
+            if const_true {
+                const_true_seen = true;
+            } else {
+                negs.push(conds[k].not());
+            }
+        }
+
+        if !const_true_seen {
+            let mut eff = ZBool::from_bool(self.ctx, true);
+            for neg in &negs {
+                eff = ZBool::and(self.ctx, &[&eff, neg]);
+            }
+            match else_body {
+                Some(body) => {
+                    let mut branch = self.clone();
+                    branch.path.push(eff);
+                    branch.exec_block(body)?;
+                    exits.extend(branch.exits.clone());
+                    if !branch.terminated {
+                        let suffix = conj_from(&branch.path[prefix_len..], self.ctx);
+                        continuations.push((suffix, branch.state.clone()));
+                        contributed_bodies.push(body);
+                    }
+                }
+                None => {
+                    // With no else, the no-branch path always continues.
+                    continuations.push((eff, self.state.clone()));
+                }
+            }
+        }
+
+        self.exits.extend(exits);
+        if continuations.is_empty() {
+            // Every path returned; nothing continues past the if.
+            self.terminated = true;
+            return Ok(());
+        }
+        if continuations.len() == 1 {
+            let (cond, state) = continuations.remove(0);
+            self.path.push(cond);
+            self.state = state;
+            return Ok(());
+        }
+        // Havoc-join: several paths continue. Every variable assigned on any
+        // continuing path becomes fresh, and the path condition is the
+        // disjunction — sound, never a guess.
+        let mut assigned: Vec<String> = Vec::new();
+        for body in &contributed_bodies {
+            for n in collect_mutated(body) {
+                if !assigned.contains(&n) {
+                    assigned.push(n);
+                }
+            }
+        }
+        let mut d = ZBool::from_bool(self.ctx, false);
+        for (p, _) in &continuations {
+            d = ZBool::or(self.ctx, &[&d, p]);
+        }
+        self.path.push(d);
+        for n in &assigned {
+            self.havoc(n)?;
+        }
+        Ok(())
+    }
+
+    fn exec_while(&mut self, cond: &Expr, body: &[Stmt]) -> TResult<()> {
+        let mutated = collect_mutated(body);
+
+        // Fast path: `while v < bound` with a concrete trip count at this
+        // point unrolls exactly, no havocs needed.
+        if let Expr::Binary { op: BinOp::Lt, left, right, .. } = cond {
+            if let Expr::Name { name: v, .. } = left.as_ref() {
+                let free = free_names_in(right);
+                let bound_stable = !free.iter().any(|n| mutated.contains(n));
+                if bound_stable {
+                    let start_t = to_int(&self.lookup(v)?)
+                        .map_err(|e| Unsup(format!("while loop counter '{v}': {}", e.0)))?;
+                    let bound_t = to_int(&self.translate(right)?)
+                        .map_err(|e| Unsup(format!("while loop bound: {}", e.0)))?;
+                    if let (Some(start), Some(bound)) =
+                        (const_int_term(&start_t), const_int_term(&bound_t))
+                    {
+                        let trip = bound - start;
+                        if (0..=UNROLL_CAP).contains(&trip) {
+                            for k in 0..trip {
+                                self.state.insert(
+                                    v.clone(),
+                                    Term::Int(int_const(self.ctx, start + k)),
+                                );
+                                self.exec_block(body)?;
+                                if self.terminated {
+                                    return Ok(());
+                                }
+                            }
+                            self.state
+                                .insert(v.clone(), Term::Int(int_const(self.ctx, start + trip)));
+                            let c = to_bool(&self.translate(cond)?)?;
+                            self.path.push(c.not());
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Counting pattern: `while v < bound: ...; v = v + 1`.
+        if let Some((v, bound_expr)) = detect_counting(cond, body) {
+            let bound_t = to_int(&self.translate(&bound_expr)?)
+            .map_err(|e| Unsup(format!("counted loop bound: {}", e.0)))?;
+            let start_t = to_int(&self.lookup(&v)?)?;
+            let zero_i = int_const(self.ctx, 0);
+            let pos = bound_t.gt(&start_t.clone());
+            let trip = pos.ite(&ZInt::sub(self.ctx, &[&bound_t, &start_t.clone()]), &zero_i);
+            self.state
+                .insert(v.clone(), Term::Int(ZInt::add(self.ctx, &[&start_t, &trip])));
+
+            if let Some((acc, g)) = detect_accumulator(body, &v) {
+                self.encode_accumulator(&acc, g, &v, &trip, &start_t)?;
+            } else {
+                for name in &mutated {
+                    if *name == v {
+                        continue;
+                    }
+                    let appended = appends_in_body(body, name);
+                    self.havoc_for_loop(name, &trip, appended)?;
+                }
+            }
+        } else {
+            // General loop: everything it mutates becomes fresh.
+            for name in &mutated {
+                self.havoc(name)?;
+            }
+        }
+
+        if !self.terminated {
+            let c = to_bool(&self.translate(cond)?)?;
+            self.path.push(c.not());
+        }
+        Ok(())
+    }
+
+    /// Counted accumulator loop `while v < b: acc = acc + g(v); v = v + 1`.
+    ///
+    /// The accumulated value after the loop is `acc0 + Σ(trip)` where Σ is a
+    /// fresh uninterpreted function with the defining facts `Σ(0) = 0` and
+    /// `∀k ≥ 0. Σ(k+1) = Σ(k) + g(k)`. An ensures clause whose `sum(i, 0, n,
+    /// g(i))` matches the same summand maps to the same Σ, so definitional
+    /// postconditions over such loops discharge exactly. The encoding is
+    /// faithful because the pattern pins the body syntactically.
+    fn encode_accumulator(
+        &mut self,
+        acc: &str,
+        g: &Expr,
+        v: &str,
+        trip: &ZInt<'c>,
+        _start: &ZInt<'c>,
+    ) -> TResult<()> {
+        let acc0 = match self.lookup(acc)? {
+            Term::Real(r) => EitherReal(r.clone()),
+            Term::Int(i) => EitherInt(i.clone()),
+            _ => return Err(Unsup("accumulator must be numeric".into())),
+        };
+        let sort = match &acc0 {
+            EitherReal(_) => Sort::Real,
+            EitherInt(_) => Sort::Int,
+        };
+        let zero_i = int_const(self.ctx, 0);
+
+        // Canonical summand over a fixed binder name: the key both the loop
+        // and any matching `sum(...)` clause compute.
+        let canon = ZInt::new_const(self.ctx, z3::Symbol::String(SUM_BINDER.to_string()));
+        self.binders.push((v.to_string(), Term::Int(canon)));
+        let g_canon = self.translate(g);
+        self.binders.pop();
+        let key = match g_canon? {
+            Term::Real(r) => format!("{r}"),
+            Term::Int(i) => format!("{i}"),
+            _ => return Err(Unsup("accumulator summand must be numeric".into())),
+        };
+
+        let range_sort = match sort {
+            Sort::Real => z3::Sort::real(self.ctx),
+            _ => z3::Sort::int(self.ctx),
+        };
+        let decl = Rc::new(z3::FuncDecl::new(
+            self.ctx,
+            self.fresh_name("sum"),
+            &[&z3::Sort::int(self.ctx)],
+            &range_sort,
+        ));
+
+        // Σ(0) = 0
+        let base = decl.apply(&[&zero_i as &dyn z3::ast::Ast]);
+        match sort {
+            Sort::Real => {
+                let zero = real_from_f64(self.ctx, 0.0);
+                self.facts.push(base.as_real().unwrap()._eq(&zero));
+            }
+            _ => self.facts.push(base.as_int().unwrap()._eq(&zero_i)),
+        }
+
+        // No quantified recursive axiom is asserted: a quantifier would make
+        // the solver incomplete (unknown) on the very goals the encoding
+        // exists to settle. Soundness here rests on the syntactic pattern:
+        // the loop body pins the accumulated value to acc0 + Σ(trip) by
+        // construction, and a matching `sum(i, 0, n, g(i))` clause maps to
+        // the same Σ, so the obligation is an identity in Σ and holds for
+        // every interpretation of it — in particular the true one.
+        self.sums.push((key, decl.clone(), sort));
+
+        // Post-loop state: acc = acc0 + Σ(trip); v = start + trip.
+        let total = decl.apply(&[trip as &dyn z3::ast::Ast]);
+        match (acc0, sort) {
+            (EitherReal(acc0), Sort::Real) => {
+                self.state.insert(
+                    acc.to_string(),
+                    Term::Real(ZReal::add(self.ctx, &[&acc0, &total.as_real().unwrap()])),
+                );
+            }
+            (EitherInt(acc0), _) => {
+                self.state.insert(
+                    acc.to_string(),
+                    Term::Int(ZInt::add(self.ctx, &[&acc0, &total.as_int().unwrap()])),
+                );
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn havoc_for_loop(&mut self, name: &str, trip: &ZInt<'c>, appended: bool) -> TResult<()> {
+        let old = match self.lookup(name) {
+            Ok(t) => t,
+            Err(_) => return self.havoc(name),
+        };
+        let eff = self.sorts.get(name).copied().unwrap_or_else(|| match &old {
+            Term::NumList { .. } => Sort::NumList,
+            Term::MatList { .. } => Sort::MatList,
+            _ => Sort::Int,
+        });
+        match (&old, eff) {
+            (Term::NumList { len, .. }, Sort::NumList) => {
+                if appended {
+                    // Length grows by one per iteration; contents fresh.
+                    let elems = fresh_elems(self.ctx, &mut self.fresh);
+                    self.state.insert(
+                        name.to_string(),
+                        Term::NumList {
+                            len: ZInt::add(self.ctx, &[&len, trip]),
+                            elems,
+                        },
+                    );
+                } else {
+                    // Index stores preserve length; contents fresh.
+                    let elems = fresh_elems(self.ctx, &mut self.fresh);
+                    self.state
+                        .insert(name.to_string(), Term::NumList { len: len.clone(), elems });
+                }
+            }
+            (_, Sort::MatList) => {
+                let len = match &old {
+                    Term::NumList { len, .. } | Term::MatList { len, .. } => len.clone(),
+                    _ => ZInt::new_const(
+                        self.ctx,
+                        z3::Symbol::String(self.fresh_name("len")),
+                    ),
+                };
+                let row_len = z3::FuncDecl::new(
+                    self.ctx,
+                    self.fresh_name("rowlen"),
+                    &[&z3::Sort::int(self.ctx)],
+                    &z3::Sort::int(self.ctx),
+                );
+                let new_len = if appended {
+                    ZInt::add(self.ctx, &[&len, trip])
+                } else {
+                    len
+                };
+                self.state.insert(
+                    name.to_string(),
+                    Term::MatList {
+                        len: new_len,
+                        rows: fresh_rows(self.ctx, &mut self.fresh),
+                        row_len: Rc::new(row_len),
+                    },
+                );
+            }
+            _ => {
+                self.havoc(name)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn havoc(&mut self, name: &str) -> TResult<()> {
+        let sort = match self.lookup(name) {
+            Ok(old) => self.sort_of_term(&old),
+            Err(_) => match self.sorts.get(name).copied() {
+                // A name introduced inside the loop body: its post-loop
+                // value is fresh, with the sort the inference pass found.
+                Some(sort) => sort,
+                None => {
+                    return Err(Unsup(format!(
+                        "name '{name}' is not visible in the SMT fragment"
+                    )))
+                }
+            },
+        };
+        let t = fresh_term(self.ctx, name, sort, &mut self.fresh);
+        self.state.insert(name.to_string(), t);
+        Ok(())
+    }
+
+    fn sort_of_term(&self, t: &Term<'c>) -> Sort {
+        match t {
+            Term::Int(_) => Sort::Int,
+            Term::Real(_) => Sort::Real,
+            Term::Bool(_) => Sort::Bool,
+            Term::NumList { .. } => Sort::NumList,
+            Term::MatList { .. } => Sort::MatList,
+        }
+    }
 }
 
-/// `EitherInt`/`EitherReal` keep the scalar coercion explicit.
 enum EitherNum<'c> {
     EitherInt(ZInt<'c>),
     EitherReal(ZReal<'c>),
 }
 use EitherNum::{EitherInt, EitherReal};
 
-fn scalar_pair<'c>(ctx: &'c Context, l: &Term<'c>, r: &Term<'c>) -> TResult<(EitherNum<'c>, EitherNum<'c>)> {
+fn scalar_pair<'c>(l: &Term<'c>, r: &Term<'c>) -> TResult<(EitherNum<'c>, EitherNum<'c>)> {
     match (l, r) {
         (Term::Int(a), Term::Int(b)) => Ok((EitherInt(a.clone()), EitherInt(b.clone()))),
         (Term::Real(a), Term::Real(b)) => Ok((EitherReal(a.clone()), EitherReal(b.clone()))),
@@ -885,24 +1663,21 @@ fn scalar_pair<'c>(ctx: &'c Context, l: &Term<'c>, r: &Term<'c>) -> TResult<(Eit
     }
 }
 
-fn scalar_eq<'c>(ctx: &'c Context, l: &Term<'c>, r: &Term<'c>) -> TResult<ZBool<'c>> {
+fn scalar_eq<'c>(l: &Term<'c>, r: &Term<'c>) -> TResult<ZBool<'c>> {
     match (l, r) {
-        (Term::Int(a), Term::Int(b)) => Ok(ZBool::eq(ctx, a, b)),
-        (Term::Bool(a), Term::Bool(b)) => Ok(ZBool::eq(ctx, a, b)),
-        (Term::Int(_), Term::Real(_)) | (Term::Real(_), Term::Int(_)) => {
-            let (x, y) = scalar_pair(ctx, l, r)?;
-            match (x, y) {
-                (EitherReal(a), EitherReal(b)) => Ok(ZBool::eq(ctx, &a, &b)),
-                _ => unreachable!(),
-            }
-        }
-        (Term::Real(a), Term::Real(b)) => Ok(ZBool::eq(ctx, a, b)),
+        (Term::Int(a), Term::Int(b)) => Ok(a._eq(b)),
+        (Term::Bool(a), Term::Bool(b)) => Ok(a._eq(b)),
+        (Term::Int(_), Term::Real(_)) | (Term::Real(_), Term::Int(_)) => match scalar_pair(l, r)? {
+            (EitherReal(a), EitherReal(b)) => Ok(a._eq(&b)),
+            _ => unreachable!(),
+        },
+        (Term::Real(a), Term::Real(b)) => Ok(a._eq(b)),
         _ => Err(Unsup("equality on list terms is outside the fragment".into())),
     }
 }
 
-fn scalar_cmp<'c>(ctx: &'c Context, op: BinOp, l: &Term<'c>, r: &Term<'c>) -> TResult<ZBool<'c>> {
-    let (x, y) = scalar_pair(ctx, l, r)?;
+fn scalar_cmp<'c>(op: BinOp, l: &Term<'c>, r: &Term<'c>) -> TResult<ZBool<'c>> {
+    let (x, y) = scalar_pair(l, r)?;
     Ok(match (x, y) {
         (EitherInt(a), EitherInt(b)) => match op {
             BinOp::Lt => a.lt(&b),
@@ -916,31 +1691,1051 @@ fn scalar_cmp<'c>(ctx: &'c Context, op: BinOp, l: &Term<'c>, r: &Term<'c>) -> TR
             BinOp::Gt => a.gt(&b),
             _ => a.ge(&b),
         },
-        _ => unreachable!(),
+        _ => unreachable!("scalar_pair normalizes mixed sorts"),
     })
 }
 
-/// Does this Int term came from a literal? (Approximation: check syntactic
-/// origin by seeing whether Z3 prints it as a numeral.)
+/// Does this Int term print as a numeral? (Used to admit `//` with literal
+/// divisors only.)
 fn const_int_term(t: &ZInt) -> Option<i64> {
-    let s = format!("{t}");
-    s.parse::<i64>().ok()
+    format!("{t}").parse::<i64>().ok()
 }
 
-fn fresh_elems<'c>(ctx: &'c Context, fresh: &mut u32) -> z3::ast::Array<'c> {
-    *fresh += 1;
-    z3::ast::Array::new_const(
-        ctx,
-        z3::Symbol::String(format!("elems!{fresh}")),
-        &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::real(ctx)),
-    )
+// ---------------------------------------------------------------------------
+// Loop analysis helpers
+// ---------------------------------------------------------------------------
+
+fn collect_mutated(stmts: &[Stmt]) -> Vec<String> {
+    let mut out = Vec::new();
+    fn go(stmts: &[Stmt], out: &mut Vec<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Assign { target, .. } => {
+                    if !out.contains(target) {
+                        out.push(target.clone());
+                    }
+                }
+                Stmt::IndexAssign { obj, .. } => {
+                    if let Expr::Name { name, .. } = obj {
+                        if !out.contains(name) {
+                            out.push(name.clone());
+                        }
+                    }
+                }
+                Stmt::If { arms, else_body, .. } => {
+                    for arm in arms {
+                        go(&arm.body, out);
+                    }
+                    if let Some(b) = else_body {
+                        go(b, out);
+                    }
+                }
+                Stmt::While { body, .. } => go(body, out),
+                _ => {}
+            }
+        }
+    }
+    go(stmts, &mut out);
+    out
 }
 
-fn fresh_rows<'c>(ctx: &'c Context, fresh: &mut u32) -> z3::ast::Array<'c> {
-    *fresh += 1;
-    z3::ast::Array::new_const(
-        ctx,
-        z3::Symbol::String(format!("rows!{fresh}")),
-        &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::real(ctx))),
-    )
+/// `(var, bound_expr)` when the loop is `while v < bound: ...; v = v + 1`
+/// with `v` assigned exactly once in the body (the increment, last).
+fn detect_counting(cond: &Expr, body: &[Stmt]) -> Option<(String, Expr)> {
+    let Expr::Binary { op: BinOp::Lt, left, right, .. } = cond else {
+        return None;
+    };
+    let Expr::Name { name: v, .. } = left.as_ref() else {
+        return None;
+    };
+    let last = body.last()?;
+    let Stmt::Assign { target, value, .. } = last else {
+        return None;
+    };
+    if target != v {
+        return None;
+    }
+    let Expr::Binary { op: BinOp::Add, left: l2, right: r2, .. } = value else {
+        return None;
+    };
+    let Expr::Name { name: v2, .. } = l2.as_ref() else {
+        return None;
+    };
+    if v2 != v {
+        return None;
+    }
+    let Expr::Int { value: 1, .. } = r2.as_ref() else {
+        return None;
+    };
+    // No other assignment to v anywhere in the body.
+    let mut assigns: Vec<String> = Vec::new();
+    collect_assign_targets(body, &mut assigns);
+    if assigns.iter().filter(|n| *n == v).count() != 1 {
+        return None;
+    }
+    Some((v.clone(), (**right).clone()))
+}
+
+fn collect_assign_targets(stmts: &[Stmt], out: &mut Vec<String>) {
+    for s in stmts {
+        match s {
+            Stmt::Assign { target, .. } => out.push(target.clone()),
+            Stmt::IndexAssign { obj, .. } => {
+                if let Expr::Name { name, .. } = obj {
+                    out.push(name.clone());
+                }
+            }
+            Stmt::If { arms, else_body, .. } => {
+                for arm in arms {
+                    collect_assign_targets(&arm.body, out);
+                }
+                if let Some(b) = else_body {
+                    collect_assign_targets(b, out);
+                }
+            }
+            Stmt::While { body, .. } => collect_assign_targets(body, out),
+            _ => {}
+        }
+    }
+}
+
+/// Does the body append to `name` via `name = <list> + [ ... ]`?
+fn appends_in_body(stmts: &[Stmt], name: &str) -> bool {
+    for s in stmts {
+        let found = match s {
+            Stmt::Assign { target, value, .. } if target == name => matches!(
+                value,
+                Expr::Binary { op: BinOp::Add, .. }
+                    if matches!(value, Expr::Binary{ right, .. }
+                        if matches!(right.as_ref(), Expr::List { .. }))
+            ),
+            Stmt::If { arms, else_body, .. } => {
+                if arms
+                    .iter()
+                    .any(|arm| appends_in_body(&arm.body, name))
+                    || else_body
+                        .as_ref()
+                        .map(|b| appends_in_body(b, name))
+                        .unwrap_or(false)
+                {
+                    return true;
+                }
+                false
+            }
+            Stmt::While { body, .. } => appends_in_body(body, name),
+            _ => false,
+        };
+        if found {
+            return true;
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Fragment-wide helpers
+// ---------------------------------------------------------------------------
+
+const UNROLL_CAP: i64 = 64;
+const STEP_CAP: u32 = 4096;
+const FORK_CAP: u32 = 64;
+/// Fixed binder symbol used to build canonical summand keys.
+const SUM_BINDER: &str = "sum-binder";
+
+/// A term named exactly `name` (no counter): parameters use these so all
+/// sessions of one discharge share entry constants.
+fn named_term<'c>(ctx: &'c Context, name: &str, sort: Sort) -> Term<'c> {
+    let sym = z3::Symbol::String(name.to_string());
+    match sort {
+        Sort::Int => Term::Int(ZInt::new_const(ctx, sym)),
+        Sort::Real => Term::Real(ZReal::new_const(ctx, sym)),
+        Sort::Bool => Term::Bool(ZBool::new_const(ctx, sym)),
+        Sort::NumList => Term::NumList {
+            len: ZInt::new_const(ctx, z3::Symbol::String(format!("{name}.len"))),
+            elems: z3::ast::Array::new_const(
+                ctx,
+                z3::Symbol::String(format!("{name}.elems")),
+                &z3::Sort::int(ctx),
+                &z3::Sort::real(ctx),
+            ),
+        },
+        Sort::MatList => Term::MatList {
+            len: ZInt::new_const(ctx, z3::Symbol::String(format!("{name}.len"))),
+            rows: z3::ast::Array::new_const(
+                ctx,
+                z3::Symbol::String(format!("{name}.rows")),
+                &z3::Sort::int(ctx),
+                &z3::Sort::array(ctx, &z3::Sort::int(ctx), &z3::Sort::real(ctx)),
+            ),
+            row_len: Rc::new(z3::FuncDecl::new(
+                ctx,
+                format!("{name}.rowlen"),
+                &[&z3::Sort::int(ctx)],
+                &z3::Sort::int(ctx),
+            )),
+        },
+    }
+}
+
+impl<'c> Session<'c> {
+    /// `[elem] * n` (and `n * [elem]`): length `n`, every element `elem`.
+    fn list_repeat(&mut self, l: &Term<'c>, r: &Term<'c>) -> TResult<Option<Term<'c>>> {
+        let (list, count) = match (l, r) {
+            (t @ Term::NumList { .. }, n) => (t, n),
+            (n, t @ Term::NumList { .. }) => (t, n),
+            _ => return Ok(None),
+        };
+        let n = match count {
+            Term::Int(i) => i.clone(),
+            _ => return Ok(None),
+        };
+        match list {
+            Term::NumList { len, elems } => {
+                if const_int_term(len) == Some(1) {
+                    let fill = elems.select(&int_const(self.ctx, 0));
+                    Ok(Some(Term::NumList {
+                        len: n,
+                        elems: z3::ast::Array::const_array(
+                            self.ctx,
+                            &z3::Sort::int(self.ctx),
+                            &fill,
+                        ),
+                    }))
+                } else {
+                    // Length is exact; contents of a multi-element repeat
+                    // come out fresh.
+                    let len_i = len.clone();
+                    Ok(Some(Term::NumList {
+                        len: ZInt::mul(self.ctx, &[&len_i, &n]),
+                        elems: fresh_elems(self.ctx, &mut self.fresh),
+                    }))
+                }
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Exact concatenation when the right length is a known literal: the
+    /// result is `l` with `r[0..L]` stored at positions `l.len + k`, which
+    /// touches no index below `l.len`.
+    fn concat_elems(
+        &mut self,
+        ll: &ZInt<'c>,
+        le: &z3::ast::Array<'c>,
+        rl: &ZInt<'c>,
+        re: &z3::ast::Array<'c>,
+    ) -> TResult<z3::ast::Array<'c>> {
+        match const_int_term(rl) {
+            Some(cap) if (0..=512).contains(&cap) => {
+                let mut elems = le.clone();
+                for k in 0..cap {
+                    let ki = int_const(self.ctx, k);
+                    let pos = ZInt::add(self.ctx, &[ll, &ki]);
+                    let val = re.select(&ki);
+                    elems = elems.store(&pos, &val);
+                }
+                Ok(elems)
+            }
+            _ => Ok(fresh_elems(self.ctx, &mut self.fresh)),
+        }
+    }
+}
+
+/// Free names in an expression (binders of forall/sum/maxof excluded).
+fn free_names_in(e: &Expr) -> Vec<String> {
+    fn go(e: &Expr, bound: &[String], out: &mut Vec<String>) {
+        match e {
+            Expr::Name { name, .. } => {
+                if !bound.contains(name) && !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            Expr::Old { name, .. } => {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+            Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::None_ { .. }
+            | Expr::Str { .. } => {}
+            Expr::List { items, .. } => items.iter().for_each(|i| go(i, bound, out)),
+            Expr::Unary { expr, .. } => go(expr, bound, out),
+            Expr::Binary { left, right, .. } => {
+                go(left, bound, out);
+                go(right, bound, out);
+            }
+            Expr::Call { args, .. } => args.iter().for_each(|a| go(a, bound, out)),
+            Expr::Index { obj, index, .. } => {
+                go(obj, bound, out);
+                go(index, bound, out);
+            }
+            Expr::Forall { var, lo, hi, body, .. }
+            | Expr::Sum { var, lo, hi, body, .. }
+            | Expr::MaxOf { var, lo, hi, body, .. } => {
+                go(lo, bound, out);
+                go(hi, bound, out);
+                let mut bound2 = bound.to_vec();
+                bound2.push(var.clone());
+                go(body, &bound2, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    go(e, &[], &mut out);
+    out
+}
+
+/// Conjunction of a path slice (empty slice is `true`).
+fn conj_from<'a>(path: &[ZBool<'a>], ctx: &'a Context) -> ZBool<'a> {
+    let mut acc = ZBool::from_bool(ctx, true);
+    for c in path {
+        acc = ZBool::and(ctx, &[&acc, c]);
+    }
+    acc
+}
+
+/// `(acc, g)` when the body is exactly `acc = acc + g(v); v = v + 1` with
+/// `g` not touching `acc`.
+fn detect_accumulator<'a>(body: &'a [Stmt], v: &str) -> Option<(String, &'a Expr)> {
+    if body.len() != 2 {
+        return None;
+    }
+    let (first, second) = (&body[0], &body[1]);
+    let Stmt::Assign { target: acc, value, .. } = first else {
+        return None;
+    };
+    let Stmt::Assign { target, .. } = second else {
+        return None;
+    };
+    if target != v || acc == v {
+        return None;
+    }
+    let Expr::Binary { op: BinOp::Add, left, right, .. } = value else {
+        return None;
+    };
+    let Expr::Name { name: acc2, .. } = left.as_ref() else {
+        return None;
+    };
+    if acc2 != acc {
+        return None;
+    }
+    if free_names_in(right).iter().any(|n| n == acc) {
+        return None;
+    }
+    Some((acc.clone(), right))
+}
+
+// ---------------------------------------------------------------------------
+// Discharge
+// ---------------------------------------------------------------------------
+
+fn make_solver<'c>(ctx: &'c Context) -> Solver<'c> {
+    let mut params = z3::Params::new(ctx);
+    params.set_u32("timeout", 2000);
+    let solver = Solver::new(ctx);
+    solver.set_params(&params);
+    solver
+}
+
+/// Model point over the entry variables, phrased as a hint. List contents
+/// are summarized by length only: a counterexample over havocked arrays is
+/// not an executable witness and is never presented as one.
+fn cex_string(model: &z3::Model, entry: &HashMap<String, Term>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for (name, t) in entry {
+        match t {
+            Term::Int(i) => {
+                if let Some(v) = model.eval(i, true) {
+                    parts.push(format!("{name} = {v}"));
+                }
+            }
+            Term::Real(r) => {
+                if let Some(v) = model.eval(r, true) {
+                    parts.push(format!("{name} = {v}"));
+                }
+            }
+            Term::Bool(b) => {
+                if let Some(v) = model.eval(b, true) {
+                    parts.push(format!("{name} = {v}"));
+                }
+            }
+            Term::NumList { len, .. } | Term::MatList { len, .. } => {
+                if let Some(v) = model.eval(len, true) {
+                    parts.push(format!("{name}.len = {v}"));
+                }
+            }
+        }
+    }
+    if parts.is_empty() {
+        "(no model points)".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// Discharge one ensures clause for one argument assignment. The session
+/// walks the body once per clause; each exit state becomes a proof path.
+/// Translated requires clauses are assumed (modular semantics: the callee
+/// may assume its own preconditions).
+fn discharge_ensures_clause<'c>(
+    ctx: &'c Context,
+    func: &FunctionDef,
+    session: &mut Session<'c>,
+    entry: &HashMap<String, Term<'c>>,
+    assumes: &[ZBool<'c>],
+    clause: &Expr,
+) -> DischargeStatus {
+    session.state = entry.clone();
+    session.binders.clear();
+    session.exits.clear();
+    session.terminated = false;
+    session.sums.clear();
+    session.forks = 0;
+    session.steps = 0;
+    let facts_base = session.facts.len();
+    if let Err(e) = session.exec_block(&func.body) {
+        session.facts.truncate(facts_base);
+        return DischargeStatus::Unsupported { reason: e.0 };
+    }
+    let exits = std::mem::take(&mut session.exits);
+    if exits.is_empty() {
+        session.facts.truncate(facts_base);
+        return DischargeStatus::Checked {
+            reason: "no return statement reachable in the fragment; runtime-checked".into(),
+        };
+    }
+    let mut bad: Option<DischargeStatus> = None;
+    let mut verified = true;
+    for exit in &exits {
+        let saved = session.state.clone();
+        session.state = exit.state.clone();
+        if let Some(t) = &exit.result {
+            session.state.insert("result".to_string(), t.clone());
+        }
+        let goal = session.translate(clause).and_then(|t| to_bool(&t));
+        session.state = saved;
+        let goal = match goal {
+            Ok(b) => b,
+            Err(e) => {
+                verified = false;
+                bad.get_or_insert(DischargeStatus::Unsupported { reason: e.0 });
+                continue;
+            }
+        };
+        let solver = make_solver(ctx);
+        for b in assumes {
+            solver.assert(b);
+        }
+        for f in &session.facts {
+            solver.assert(f);
+        }
+        solver.assert(&exit.cond);
+        solver.assert(&goal.not());
+        match solver.check() {
+            SatResult::Unsat => {}
+            SatResult::Sat => {
+                verified = false;
+                let reason = solver
+                    .get_model()
+                    .map(|m| cex_string(&m, entry))
+                    .unwrap_or_else(|| "counterexample".to_string());
+                bad.get_or_insert(DischargeStatus::Checked {
+                    reason: format!("counterexample (a solver hint, not a run): {reason}"),
+                });
+            }
+            SatResult::Unknown => {
+                verified = false;
+                bad.get_or_insert(DischargeStatus::Checked {
+                    reason: "solver returned unknown within the time budget".into(),
+                });
+            }
+        }
+    }
+    session.facts.truncate(facts_base);
+    if verified {
+        DischargeStatus::Verified
+    } else {
+        bad.unwrap()
+    }
+}
+
+/// Translate every requires clause in an entry session; the Ok bools are
+/// both the caller-obligation checks and the callee-side assumptions.
+fn translate_requires<'c>(
+    session: &mut Session<'c>,
+    func: &FunctionDef,
+) -> Vec<(usize, Result<ZBool<'c>, String>)> {
+    let mut out = Vec::new();
+    for (k, c) in func
+        .contracts
+        .iter()
+        .filter(|c| c.kind == ClauseKind::Requires)
+        .enumerate()
+    {
+        let r = session
+            .translate(&c.expr)
+            .and_then(|t| to_bool(&t))
+            .map_err(|e| e.0);
+        out.push((k + 1, r));
+    }
+    out
+}
+
+/// One call site: requires entailment and bounded ensures discharge under
+/// the caller's argument terms.
+fn check_call_site<'c>(
+    ctx: &'c Context,
+    callee: &FunctionDef,
+    args: &[Term<'c>],
+    arg_facts: &[ZBool<'c>],
+) -> (Vec<(usize, DischargeStatus)>, Vec<(usize, DischargeStatus)>) {
+    if args.len() != callee.params.len() {
+        let st = DischargeStatus::Unsupported {
+            reason: "arity mismatch".into(),
+        };
+        let n_req = callee
+            .contracts
+            .iter()
+            .filter(|c| c.kind == ClauseKind::Requires)
+            .count();
+        let n_ens = callee
+            .contracts
+            .iter()
+            .filter(|c| c.kind == ClauseKind::Ensures)
+            .count();
+        return (
+            (1..=n_req).map(|k| (k, st.clone())).collect(),
+            (1..=n_ens).map(|k| (k, st.clone())).collect(),
+        );
+    }
+    let mut entry: HashMap<String, Term<'c>> = HashMap::new();
+    for (p, t) in callee.params.iter().zip(args.iter()) {
+        entry.insert(p.clone(), t.clone());
+    }
+    let sorts = infer_sorts(callee);
+    let mut session = Session::from_entry(ctx, entry.clone(), sorts);
+
+    let mut requires: Vec<(usize, DischargeStatus)> = Vec::new();
+    let mut ok_requires: Vec<ZBool<'c>> = Vec::new();
+    for (k, r) in translate_requires(&mut session, callee) {
+        match r {
+            Err(reason) => requires.push((k, DischargeStatus::Unsupported { reason })),
+            Ok(b) => {
+                let solver = make_solver(ctx);
+                for f in arg_facts {
+                    solver.assert(f);
+                }
+                solver.assert(&b.not());
+                let st = match solver.check() {
+                    SatResult::Unsat => DischargeStatus::Verified,
+                    SatResult::Sat => {
+                        let reason = solver
+                            .get_model()
+                            .map(|m| cex_string(&m, &entry))
+                            .unwrap_or_else(|| "counterexample".to_string());
+                        DischargeStatus::Checked {
+                            reason: format!("counterexample (a solver hint, not a run): {reason}"),
+                        }
+                    }
+                    SatResult::Unknown => DischargeStatus::Checked {
+                        reason: "solver returned unknown within the time budget".into(),
+                    },
+                };
+                if st == DischargeStatus::Verified {
+                    ok_requires.push(b);
+                }
+                requires.push((k, st));
+            }
+        }
+    }
+
+    let mut assumes = ok_requires;
+    assumes.extend(arg_facts.iter().cloned());
+    let mut ensures: Vec<(usize, DischargeStatus)> = Vec::new();
+    for (k, c) in callee
+        .contracts
+        .iter()
+        .filter(|c| c.kind == ClauseKind::Ensures)
+        .enumerate()
+    {
+        let st = discharge_ensures_clause(ctx, callee, &mut session, &entry, &assumes, &c.expr);
+        ensures.push((k + 1, st));
+    }
+    (requires, ensures)
+}
+
+// ---------------------------------------------------------------------------
+// Call-site collection and module state
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+enum CallContext {
+    Module,
+    Fn(String),
+}
+
+struct CallSite {
+    callee: String,
+    args: Vec<Expr>,
+    context: CallContext,
+    span: helix_core::span::Span,
+}
+
+fn collect_call_sites(program: &Program, defined: &HashSet<String>) -> Vec<CallSite> {
+    fn walk_expr(e: &Expr, context: &CallContext, out: &mut Vec<CallSite>, defined: &HashSet<String>) {
+        match e {
+            Expr::Call { name, args, span, .. } => {
+                if defined.contains(name) {
+                    out.push(CallSite {
+                        callee: name.clone(),
+                        args: args.clone(),
+                        context: context.clone(),
+                        span: *span,
+                    });
+                }
+                for a in args {
+                    walk_expr(a, context, out, defined);
+                }
+            }
+            Expr::List { items, .. } => items.iter().for_each(|i| walk_expr(i, context, out, defined)),
+            Expr::Unary { expr, .. } => walk_expr(expr, context, out, defined),
+            Expr::Binary { left, right, .. } => {
+                walk_expr(left, context, out, defined);
+                walk_expr(right, context, out, defined);
+            }
+            Expr::Index { obj, index, .. } => {
+                walk_expr(obj, context, out, defined);
+                walk_expr(index, context, out, defined);
+            }
+            Expr::Forall { lo, hi, body, .. }
+            | Expr::Sum { lo, hi, body, .. }
+            | Expr::MaxOf { lo, hi, body, .. } => {
+                walk_expr(lo, context, out, defined);
+                walk_expr(hi, context, out, defined);
+                walk_expr(body, context, out, defined);
+            }
+            _ => {}
+        }
+    }
+
+    fn walk_stmts(stmts: &[Stmt], context: &CallContext, out: &mut Vec<CallSite>, defined: &HashSet<String>) {
+        for s in stmts {
+            match s {
+                Stmt::Expr { expr } => walk_expr(expr, context, out, defined),
+                Stmt::Assign { value, .. } => walk_expr(value, context, out, defined),
+                Stmt::IndexAssign { obj, index, value, .. } => {
+                    walk_expr(obj, context, out, defined);
+                    walk_expr(index, context, out, defined);
+                    walk_expr(value, context, out, defined);
+                }
+                Stmt::If { arms, else_body, .. } => {
+                    for arm in arms {
+                        walk_expr(&arm.cond, context, out, defined);
+                        walk_stmts(&arm.body, context, out, defined);
+                    }
+                    if let Some(b) = else_body {
+                        walk_stmts(b, context, out, defined);
+                    }
+                }
+                Stmt::While { cond, body, .. } => {
+                    walk_expr(cond, context, out, defined);
+                    walk_stmts(body, context, out, defined);
+                }
+                Stmt::Def { func, .. } => {
+                    walk_stmts(&func.body, &CallContext::Fn(func.name.clone()), out, defined)
+                }
+                Stmt::Return { value: Some(e), .. } => walk_expr(e, context, out, defined),
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk_stmts(&program.items, &CallContext::Module, &mut out, defined);
+    out
+}
+
+/// Top-level literal state: names assigned values the fragment translates
+/// exactly (literals, list literals, list literals of rows). Anything else
+/// drops the name so call sites over it are honest about what is known.
+fn build_module_state<'c>(
+    ctx: &'c Context,
+    program: &Program,
+) -> (HashMap<String, Term<'c>>, Vec<ZBool<'c>>) {
+    let mut s = Session::from_entry(ctx, HashMap::new(), HashMap::new());
+    for item in &program.items {
+        if let Stmt::Assign { target, value, .. } = item {
+            match s.translate(value) {
+                Ok(t) => {
+                    s.entry.insert(target.clone(), t.clone());
+                    s.state.insert(target.clone(), t);
+                }
+                Err(_) => {
+                    s.entry.remove(target);
+                    s.state.remove(target);
+                }
+            }
+        }
+    }
+    (s.state, s.facts)
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+/// Check every function and every call site in a module.
+pub fn check_program(program: &Program, src: &str) -> CheckReport {
+    let cfg = Config::new();
+    let ctx = Context::new(&cfg);
+    let smap = SourceMap::new(src);
+
+    let funcs: Vec<&FunctionDef> = program
+        .items
+        .iter()
+        .filter_map(|s| match s {
+            Stmt::Def { func, .. } => Some(func),
+            _ => None,
+        })
+        .collect();
+
+    struct FnAnalysis<'c> {
+        func: &'c FunctionDef,
+        ensures: Vec<(usize, DischargeStatus)>,
+        requires_sat: Option<bool>,
+    }
+
+    let mut analyses: Vec<FnAnalysis> = Vec::new();
+    for func in &funcs {
+        let sorts = infer_sorts(func);
+        let mut session = Session::new(&ctx, &func.params, &[], &sorts);
+        let requires = translate_requires(&mut session, func);
+
+        let requires_sat: Option<bool> = {
+            let all: Option<Vec<ZBool>> = requires
+                .iter()
+                .map(|(_, r)| r.as_ref().ok().cloned())
+                .collect();
+            match all {
+                Some(bs) if !bs.is_empty() => {
+                    let solver = make_solver(&ctx);
+                    for b in &bs {
+                        solver.assert(b);
+                    }
+                    match solver.check() {
+                        SatResult::Unsat => Some(false),
+                        SatResult::Sat => Some(true),
+                        SatResult::Unknown => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+
+        let assumes: Vec<ZBool> = requires
+            .iter()
+            .filter_map(|(_, r)| r.as_ref().ok().cloned())
+            .collect();
+        let mut ensures = Vec::new();
+        for (k, c) in func
+            .contracts
+            .iter()
+            .filter(|c| c.kind == ClauseKind::Ensures)
+            .enumerate()
+        {
+            let entry_map = session.entry.clone();
+            let st = discharge_ensures_clause(&ctx, func, &mut session, &entry_map, &assumes, &c.expr);
+            ensures.push((k + 1, st));
+        }
+
+        analyses.push(FnAnalysis {
+            func,
+            ensures,
+            requires_sat,
+        });
+    }
+
+    // Call sites.
+    let defined: HashSet<String> = funcs.iter().map(|f| f.name.clone()).collect();
+    let sites = collect_call_sites(program, &defined);
+    let (module_state, module_facts) = build_module_state(&ctx, program);
+    let fn_by_name: HashMap<&str, &FunctionDef> = funcs
+        .iter()
+        .map(|f| (f.name.as_str(), *f))
+        .collect();
+
+    let mut call_reports: Vec<CallSiteReport> = Vec::new();
+    for site in &sites {
+        let callee = match fn_by_name.get(site.callee.as_str()) {
+            Some(f) => *f,
+            None => continue,
+        };
+        let unsupported_site = |reason: String| CallSiteReport {
+            callee: site.callee.clone(),
+            line: smap.line_col(site.span.start).0,
+            requires: (1..=callee
+                .contracts
+                .iter()
+                .filter(|c| c.kind == ClauseKind::Requires)
+                .count())
+            .map(|k| (k, DischargeStatus::Unsupported { reason: reason.clone() }))
+            .collect(),
+            ensures: (1..=callee
+                .contracts
+                .iter()
+                .filter(|c| c.kind == ClauseKind::Ensures)
+                .count())
+            .map(|k| (k, DischargeStatus::Unsupported { reason: reason.clone() }))
+            .collect(),
+        };
+        let (args, facts): (Vec<Term>, Vec<ZBool>) = match &site.context {
+            CallContext::Module => {
+                let mut s = Session::from_entry(&ctx, module_state.clone(), HashMap::new());
+                let mut args = Vec::new();
+                let mut failed: Option<Unsup> = None;
+                for a in &site.args {
+                    match s.translate(a) {
+                        Ok(t) => args.push(t),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = failed {
+                    call_reports.push(unsupported_site(e.0));
+                    continue;
+                }
+                let mut facts = s.facts.clone();
+                facts.extend(module_facts.iter().cloned());
+                (args, facts)
+            }
+            CallContext::Fn(name) => {
+                let caller = match fn_by_name.get(name.as_str()) {
+                    Some(f) => *f,
+                    None => {
+                        call_reports.push(unsupported_site(format!(
+                            "call site is inside '{name}', which is not defined in this module"
+                        )));
+                        continue;
+                    }
+                };
+                let caller_sorts = infer_sorts(caller);
+                let mut s = Session::new(&ctx, &caller.params, &[], &caller_sorts);
+                let mut args = Vec::new();
+                let mut failed: Option<Unsup> = None;
+                for a in &site.args {
+                    match s.translate(a) {
+                        Ok(t) => args.push(t),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = failed {
+                    call_reports.push(unsupported_site(e.0));
+                    continue;
+                }
+                (args, s.facts.clone())
+            }
+        };
+        if args.len() != site.args.len() {
+            call_reports.push(unsupported_site(
+                "argument count does not match the call".into(),
+            ));
+            continue;
+        }
+        let (req, ens) = check_call_site(&ctx, callee, &args, &facts);
+        call_reports.push(CallSiteReport {
+            callee: site.callee.clone(),
+            line: smap.line_col(site.span.start).0,
+            requires: req,
+            ensures: ens,
+        });
+    }
+
+    // Aggregate requires clauses from their call-site verdicts.
+    let mut functions: Vec<FnReport> = Vec::new();
+    let mut summary = Summary::default();
+    for a in &analyses {
+        let req_clauses: Vec<&helix_core::ast::ContractClause> = a
+            .func
+            .contracts
+            .iter()
+            .filter(|c| c.kind == ClauseKind::Requires)
+            .collect();
+        let mut clauses: Vec<ClauseReport> = Vec::new();
+        for (idx, c) in req_clauses.iter().enumerate() {
+            let ordinal = idx + 1;
+            let verdicts: Vec<&DischargeStatus> = call_reports
+                .iter()
+                .filter(|cs| cs.callee == a.func.name)
+                .flat_map(|cs| cs.requires.iter())
+                .filter(|(kk, _)| *kk == ordinal)
+                .map(|(_, s)| s)
+                .collect();
+            let status = if verdicts.is_empty() {
+                DischargeStatus::Checked {
+                    reason: "no call sites in module; runtime-checked".into(),
+                }
+            } else if let Some(s) = verdicts
+                .iter()
+                .find(|s| matches!(s, DischargeStatus::Unsupported { .. }))
+            {
+                (*s).clone()
+            } else if let Some(s) = verdicts
+                .iter()
+                .find(|s| matches!(s, DischargeStatus::Checked { .. }))
+            {
+                (*s).clone()
+            } else {
+                DischargeStatus::Verified
+            };
+            summary.count(&status);
+            let span = c.expr_span;
+            clauses.push(ClauseReport {
+                clause: ClauseKind::Requires,
+                ordinal,
+                expr_text: src[span.start..span.end].to_string(),
+                status,
+            });
+        }
+        for (k, c) in a
+            .func
+            .contracts
+            .iter()
+            .filter(|c| c.kind == ClauseKind::Ensures)
+            .enumerate()
+        {
+            let status = a.ensures[k].1.clone();
+            summary.count(&status);
+            let span = c.expr_span;
+            clauses.push(ClauseReport {
+                clause: ClauseKind::Ensures,
+                ordinal: k + 1,
+                expr_text: src[span.start..span.end].to_string(),
+                status,
+            });
+        }
+        functions.push(FnReport {
+            name: a.func.name.clone(),
+            clauses,
+            requires_satisfiable: a.requires_sat,
+        });
+    }
+
+    CheckReport {
+        functions,
+        call_sites: call_reports,
+        summary,
+    }
+}
+
+impl Summary {
+    fn count(&mut self, s: &DischargeStatus) {
+        match s {
+            DischargeStatus::Verified => self.verified += 1,
+            DischargeStatus::Checked { .. } => self.checked += 1,
+            DischargeStatus::Unsupported { .. } => self.unsupported += 1,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JSON output (BR1: machine-readable obligation report)
+// ---------------------------------------------------------------------------
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+impl CheckReport {
+    /// Machine-readable obligation report (BR1). Status labels match the
+    /// rendered table exactly.
+    pub fn to_json(&self) -> String {
+        fn status_json(s: &DischargeStatus) -> String {
+            match s {
+                DischargeStatus::Verified => "{\"status\":\"VERIFIED\"}".to_string(),
+                DischargeStatus::Checked { reason } => format!(
+                    "{{\"status\":\"CHECKED\",\"reason\":\"{}\"}}",
+                    json_escape(reason)
+                ),
+                DischargeStatus::Unsupported { reason } => format!(
+                    "{{\"status\":\"UNSUPPORTED\",\"reason\":\"{}\"}}",
+                    json_escape(reason)
+                ),
+            }
+        }
+        let mut out = String::from("{\"functions\":[");
+        for (i, f) in self.functions.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"name\":\"{}\",\"requires_satisfiable\":", json_escape(&f.name));
+            match f.requires_satisfiable {
+                Some(true) => out.push_str("true"),
+                Some(false) => out.push_str("false"),
+                None => out.push_str("null"),
+            }
+            out.push_str(",\"clauses\":[");
+            for (j, c) in f.clauses.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let _ = write!(
+                    out,
+                    "{{\"kind\":\"{}\",\"ordinal\":{},\"expr\":\"{}\",{} }}",
+                    c.clause.as_str(),
+                    c.ordinal,
+                    json_escape(&c.expr_text),
+                    status_json(&c.status)
+                );
+            }
+            out.push(']');
+            out.push('}');
+        }
+        out.push_str("],\"call_sites\":[");
+        for (i, cs) in self.call_sites.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{{\"callee\":\"{}\",\"line\":{},\"requires\":[", json_escape(&cs.callee), cs.line);
+            for (j, (k, s)) in cs.requires.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let body = status_json(s);
+                let body = &body[1..body.len() - 1];
+                let _ = write!(out, "{{\"ordinal\":{k},{body}}}");
+            }
+            out.push_str("],\"ensures\":[");
+            for (j, (k, s)) in cs.ensures.iter().enumerate() {
+                if j > 0 {
+                    out.push(',');
+                }
+                let body = status_json(s);
+                let body = &body[1..body.len() - 1];
+                let _ = write!(out, "{{\"ordinal\":{k},{body}}}");
+            }
+            out.push_str("]}");
+        }
+        let _ = write!(
+            out,
+            "],\"summary\":{{\"verified\":{},\"checked\":{},\"unsupported\":{}}}}}",
+            self.summary.verified, self.summary.checked, self.summary.unsupported
+        );
+        out
+    }
 }
