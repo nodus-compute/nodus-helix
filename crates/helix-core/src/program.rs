@@ -2,7 +2,7 @@
 //! disassembler entry point.
 
 use crate::compile;
-use crate::error::BraidError;
+use crate::error::HelixError;
 use crate::interp::{Interp, Limits, SharedSink};
 use crate::parser;
 use crate::vm::Vm;
@@ -22,7 +22,7 @@ pub fn run_source(
     backend: Backend,
     limits: Limits,
     sink: SharedSink,
-) -> Result<(), BraidError> {
+) -> Result<(), HelixError> {
     let tokens = crate::lexer::lex(src)?;
     let program = parser::parse(tokens)?;
     run_program_ast(&program, src, filename, backend, limits, sink)
@@ -37,7 +37,7 @@ pub fn run_program_ast(
     backend: Backend,
     limits: Limits,
     sink: SharedSink,
-) -> Result<(), BraidError> {
+) -> Result<(), HelixError> {
     match backend {
         Backend::Interp => {
             let mut interp = Interp::new(src, filename.to_string(), limits, sink);
@@ -53,7 +53,7 @@ pub fn run_program_ast(
 }
 
 /// Compile and return the disassembly listing.
-pub fn disassemble(src: &str) -> Result<String, BraidError> {
+pub fn disassemble(src: &str) -> Result<String, HelixError> {
     let tokens = crate::lexer::lex(src)?;
     let program = parser::parse(tokens)?;
     let module = compile::compile(&program, src);

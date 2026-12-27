@@ -1,4 +1,4 @@
-//! The tree-walking evaluator: the executable specification for Braid.
+//! The tree-walking evaluator: the executable specification for Helix.
 //!
 //! Every construct is evaluated directly against the AST. Contract clauses
 //! are checked here (and, identically, in the VM): `requires` when a function
@@ -97,7 +97,7 @@ pub struct Interp<'src> {
     contract_depth: usize,
 }
 
-type IResult<T> = Result<T, crate::error::BraidError>;
+type IResult<T> = Result<T, crate::error::HelixError>;
 
 impl<'src> Interp<'src> {
     pub fn new(src: &'src str, filename: String, limits: Limits, sink: SharedSink) -> Interp<'src> {
@@ -383,7 +383,7 @@ impl<'src> Interp<'src> {
         let lo_i = lo_v
             .as_i64()
             .ok_or_else(|| {
-                crate::error::BraidError::new(
+                crate::error::HelixError::new(
                     ErrorKind::Type,
                     lo.span(),
                     format!("range bound must be an int, got {}", lo_v.type_name()),
@@ -392,7 +392,7 @@ impl<'src> Interp<'src> {
         let hi_i = hi_v
             .as_i64()
             .ok_or_else(|| {
-                crate::error::BraidError::new(
+                crate::error::HelixError::new(
                     ErrorKind::Type,
                     hi.span(),
                     format!("range bound must be an int, got {}", hi_v.type_name()),
@@ -639,14 +639,14 @@ impl<'src> Interp<'src> {
         kind: ClauseKind,
         ordinal: usize,
         clause: &ContractClause,
-    ) -> crate::error::BraidError {
+    ) -> crate::error::HelixError {
         let expr_text = self
             .src
             .get(clause.expr_span.start..clause.expr_span.end)
             .unwrap_or("<expr>")
             .trim()
             .to_string();
-        crate::error::BraidError::new(
+        crate::error::HelixError::new(
             ErrorKind::Contract,
             clause.expr_span,
             format!(

@@ -2,7 +2,7 @@
 //!
 //! The tree-walking evaluator and the stack VM both call the helpers in this
 //! module, which is what makes differential agreement possible: there is one
-//! implementation of Braid arithmetic, comparison, and formatting, not two.
+//! implementation of Helix arithmetic, comparison, and formatting, not two.
 
 use crate::ast::{BinOp, UnOp};
 use crate::error::{err, ErrorKind};
@@ -41,7 +41,7 @@ impl Value {
     /// Strict truthiness: control flow and boolean operators require actual
     /// booleans. This is a deliberate deviation from Python (documented in
     /// the README): the typed core shows through the Python-shaped surface.
-    pub fn expect_bool(&self, span: Span, context: &str) -> Result<bool, crate::error::BraidError> {
+    pub fn expect_bool(&self, span: Span, context: &str) -> Result<bool, crate::error::HelixError> {
         match self {
             Value::Bool(b) => Ok(*b),
             other => err(
@@ -71,7 +71,7 @@ impl Value {
     }
 
     /// Validate a list index: Int (or Bool) within [0, len).
-    pub fn check_index(&self, len: usize, span: Span) -> Result<usize, crate::error::BraidError> {
+    pub fn check_index(&self, len: usize, span: Span) -> Result<usize, crate::error::HelixError> {
         let i = match self.as_i64() {
             Some(i) => i,
             None => {
@@ -120,7 +120,7 @@ impl Value {
 ///
 /// `And`, `Or`, and `Implies` require both operands pre-evaluated; the
 /// interpreter and VM implement short-circuiting on top of these arms.
-pub fn binop(op: BinOp, a: &Value, b: &Value, span: Span) -> Result<Value, crate::error::BraidError> {
+pub fn binop(op: BinOp, a: &Value, b: &Value, span: Span) -> Result<Value, crate::error::HelixError> {
     match op {
         BinOp::Add => arith(a, b, span, ArithOp::Add),
         BinOp::Sub => arith(a, b, span, ArithOp::Sub),
@@ -143,7 +143,7 @@ pub fn binop(op: BinOp, a: &Value, b: &Value, span: Span) -> Result<Value, crate
     }
 }
 
-pub fn unary(op: UnOp, a: &Value, span: Span) -> Result<Value, crate::error::BraidError> {
+pub fn unary(op: UnOp, a: &Value, span: Span) -> Result<Value, crate::error::HelixError> {
     match op {
         UnOp::Not => {
             let b = a.expect_bool(span, "operand of 'not'")?;
@@ -187,7 +187,7 @@ impl ArithOp {
     }
 }
 
-fn overflow(span: Span, op: &str) -> Result<Value, crate::error::BraidError> {
+fn overflow(span: Span, op: &str) -> Result<Value, crate::error::HelixError> {
     err(
         ErrorKind::Overflow,
         span,
@@ -195,7 +195,7 @@ fn overflow(span: Span, op: &str) -> Result<Value, crate::error::BraidError> {
     )
 }
 
-fn arith(a: &Value, b: &Value, span: Span, op: ArithOp) -> Result<Value, crate::error::BraidError> {
+fn arith(a: &Value, b: &Value, span: Span, op: ArithOp) -> Result<Value, crate::error::HelixError> {
     let sym = op.symbol();
     match (a, b) {
         // String/string and list/list concatenation.
@@ -253,7 +253,7 @@ fn numeric_arith(
     span: Span,
     op: ArithOp,
     sym: &str,
-) -> Result<Value, crate::error::BraidError> {
+) -> Result<Value, crate::error::HelixError> {
     // Integer path when both sides are ints/bools; otherwise float.
     let ai = a.as_i64();
     let bi = b.as_i64();
@@ -262,15 +262,15 @@ fn numeric_arith(
             ArithOp::Add => x
                 .checked_add(y)
                 .map(Value::Int)
-                .ok_or_else(|| crate::error::BraidError::new(ErrorKind::Overflow, span, format!("integer overflow in '{sym}'"))),
+                .ok_or_else(|| crate::error::HelixError::new(ErrorKind::Overflow, span, format!("integer overflow in '{sym}'"))),
             ArithOp::Sub => x
                 .checked_sub(y)
                 .map(Value::Int)
-                .ok_or_else(|| crate::error::BraidError::new(ErrorKind::Overflow, span, format!("integer overflow in '{sym}'"))),
+                .ok_or_else(|| crate::error::HelixError::new(ErrorKind::Overflow, span, format!("integer overflow in '{sym}'"))),
             ArithOp::Mul => x
                 .checked_mul(y)
                 .map(Value::Int)
-                .ok_or_else(|| crate::error::BraidError::new(ErrorKind::Overflow, span, format!("integer overflow in '{sym}'"))),
+                .ok_or_else(|| crate::error::HelixError::new(ErrorKind::Overflow, span, format!("integer overflow in '{sym}'"))),
             ArithOp::Div => {
                 if y == 0 {
                     return err(ErrorKind::ZeroDivision, span, "division by zero");
@@ -332,35 +332,35 @@ fn numeric_arith(
 }
 
 /// Python floor division on i64: round toward negative infinity.
-fn floor_div_i64(x: i64, y: i64, span: Span) -> Result<i64, crate::error::BraidError> {
+fn floor_div_i64(x: i64, y: i64, span: Span) -> Result<i64, crate::error::HelixError> {
     let q = x
         .checked_div(y)
-        .ok_or_else(|| crate::error::BraidError::new(ErrorKind::Overflow, span, "integer overflow in '//'"))?;
+        .ok_or_else(|| crate::error::HelixError::new(ErrorKind::Overflow, span, "integer overflow in '//'"))?;
     let r = x.checked_rem(y).unwrap_or(0);
     if r != 0 && (r < 0) != (y < 0) {
         // Truncation rounded the wrong way; correct toward -inf.
         return q.checked_sub(1).ok_or_else(|| {
-            crate::error::BraidError::new(ErrorKind::Overflow, span, "integer overflow in '//'")
+            crate::error::HelixError::new(ErrorKind::Overflow, span, "integer overflow in '//'")
         });
     }
     Ok(q)
 }
 
 /// Python modulo on i64: the result has the sign of the divisor.
-fn mod_i64(x: i64, y: i64, span: Span) -> Result<i64, crate::error::BraidError> {
+fn mod_i64(x: i64, y: i64, span: Span) -> Result<i64, crate::error::HelixError> {
     if y == -1 || y == 1 {
         return Ok(0);
     }
     let q = floor_div_i64(x, y, span)?;
     let qy = q.checked_mul(y).ok_or_else(|| {
-        crate::error::BraidError::new(ErrorKind::Overflow, span, "integer overflow in '%'")
+        crate::error::HelixError::new(ErrorKind::Overflow, span, "integer overflow in '%'")
     })?;
     x.checked_sub(qy).ok_or_else(|| {
-        crate::error::BraidError::new(ErrorKind::Overflow, span, "integer overflow in '%'")
+        crate::error::HelixError::new(ErrorKind::Overflow, span, "integer overflow in '%'")
     })
 }
 
-fn compare(op: BinOp, a: &Value, b: &Value, span: Span) -> Result<Value, crate::error::BraidError> {
+fn compare(op: BinOp, a: &Value, b: &Value, span: Span) -> Result<Value, crate::error::HelixError> {
     let ordering = |ord: std::cmp::Ordering| -> Value {
         use std::cmp::Ordering::*;
         match (op, ord) {
@@ -435,7 +435,7 @@ pub fn index_value(
     obj: &Value,
     idx: &Value,
     span: Span,
-) -> Result<Value, crate::error::BraidError> {
+) -> Result<Value, crate::error::HelixError> {
     match obj {
         Value::List(items) => {
             let len = items.borrow().len();
@@ -461,7 +461,7 @@ pub fn index_assign(
     idx: &Value,
     value: Value,
     span: Span,
-) -> Result<(), crate::error::BraidError> {
+) -> Result<(), crate::error::HelixError> {
     match obj {
         Value::List(items) => {
             let len = items.borrow().len();

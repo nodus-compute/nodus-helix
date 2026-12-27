@@ -2,7 +2,7 @@
 
 mod common;
 
-use braid_core::Backend;
+use helix_core::Backend;
 use common::run_backend;
 
 #[test]
@@ -221,12 +221,12 @@ fn call_before_def_is_a_name_error_like_python() {
 #[test]
 fn strings_concatenate_and_index() {
     let src = r#"
-s = "kernel" + " " + "braid"
+s = "kernel" + " " + "helix"
 print(s)
 print(len(s))
 print(s[0])
 "#;
-    assert_eq!(run_backend(src, Backend::Interp).unwrap(), "kernel braid\n12\nk\n");
+    assert_eq!(run_backend(src, Backend::Interp).unwrap(), "kernel helix\n12\nk\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -459,7 +459,7 @@ print(mutate([1, 2, 3]))
 fn error_spans_point_at_source() {
     let src = "def f():\n    return 1 / 0\n\nprint(f())\n";
     let err = run_backend(src, Backend::Interp).unwrap_err();
-    assert!(err.contains("test.bra:2:"), "{err}");
+    assert!(err.contains("test.hx:2:"), "{err}");
     assert!(err.contains("1 / 0"), "{err}");
 }
 

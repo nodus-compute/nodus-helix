@@ -3,12 +3,12 @@
 version = 4
 
 [[package]]
-name = "braid-cli"
+name = "helix-cli"
 version = "0.1.0"
 dependencies = [
- "braid-core",
+ "helix-core",
 ]
 
 [[package]]
-name = "braid-core"
+name = "helix-core"
 version = "0.1.0"

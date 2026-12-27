@@ -19,10 +19,10 @@
 
 mod common;
 
-use braid_core::ast::Program;
-use braid_core::error::ClauseKind;
-use braid_core::mutate::{self, Catch, Mutation, MutationClass};
-use braid_core::Backend;
+use helix_core::ast::Program;
+use helix_core::error::ClauseKind;
+use helix_core::mutate::{self, Catch, Mutation, MutationClass};
+use helix_core::Backend;
 use common::run_program_on;
 
 const EXAMPLES_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
@@ -46,7 +46,7 @@ fn cases() -> Vec<KernelCase> {
     use MutationClass as MC;
     vec![
         KernelCase {
-            file: "dot.bra",
+            file: "dot.hx",
             kernel: "dot",
             mutations: vec![
                 Mutation {
@@ -59,7 +59,7 @@ fn cases() -> Vec<KernelCase> {
                     name: "loop bound flipped (i < n -> i > n)",
                     class: MC::FlippedComparison,
                     expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_while(k, braid_core::ast::BinOp::Lt, braid_core::ast::BinOp::Gt),
+                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
                 },
                 Mutation {
                     name: "accumulator init 0.0 -> 1.0",
@@ -76,7 +76,7 @@ fn cases() -> Vec<KernelCase> {
             ],
         },
         KernelCase {
-            file: "matmul.bra",
+            file: "matmul.hx",
             kernel: "matmul",
             mutations: vec![
                 Mutation {
@@ -89,7 +89,7 @@ fn cases() -> Vec<KernelCase> {
                     name: "row loop bound flipped (r < n -> r > n)",
                     class: MC::FlippedComparison,
                     expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_while(k, braid_core::ast::BinOp::Lt, braid_core::ast::BinOp::Gt),
+                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
                 },
                 Mutation {
                     name: "cell accumulator init 0.0 -> 1.0",
@@ -106,7 +106,7 @@ fn cases() -> Vec<KernelCase> {
             ],
         },
         KernelCase {
-            file: "softmax.bra",
+            file: "softmax.hx",
             kernel: "softmax",
             // Note on softmax's stability trick: the output is *shift
             // invariant* in the max estimate, so corrupting the max scan
@@ -120,13 +120,13 @@ fn cases() -> Vec<KernelCase> {
                     name: "swapped operand: xs[i] - m -> m - xs[i]",
                     class: MC::SwappedOperands,
                     expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::swap_first_operand_order(k, braid_core::ast::BinOp::Sub),
+                    apply: |k| mutate::swap_first_operand_order(k, helix_core::ast::BinOp::Sub),
                 },
                 Mutation {
                     name: "output loop bound flipped (i < n -> i > n)",
                     class: MC::FlippedComparison,
                     expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_while_at(k, 2, braid_core::ast::BinOp::Lt, braid_core::ast::BinOp::Gt),
+                    apply: |k| mutate::flip_cmp_in_while_at(k, 2, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
                 },
                 Mutation {
                     name: "sum loop skips last element (i < n -> i < n-1)",
@@ -144,7 +144,7 @@ fn cases() -> Vec<KernelCase> {
                     name: "max-scan bound < -> <= (walks off the end)",
                     class: MC::FlippedComparison,
                     expect: RuntimeCheck,
-                    apply: |k| mutate::flip_cmp_in_while_at(k, 0, braid_core::ast::BinOp::Lt, braid_core::ast::BinOp::Le),
+                    apply: |k| mutate::flip_cmp_in_while_at(k, 0, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Le),
                 },
                 Mutation {
                     name: "xs[i] -> xs[i+1] in the max scan (reads past the end)",
@@ -155,14 +155,14 @@ fn cases() -> Vec<KernelCase> {
             ],
         },
         KernelCase {
-            file: "bsearch.bra",
+            file: "bsearch.hx",
             kernel: "bsearch",
             mutations: vec![
                 Mutation {
                     name: "loop bound flipped (lo < hi -> lo > hi)",
                     class: MC::FlippedComparison,
                     expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_while(k, braid_core::ast::BinOp::Lt, braid_core::ast::BinOp::Gt),
+                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
                 },
                 Mutation {
                     name: "lo = mid + 1 -> mid + 2 (off-by-one stride)",
@@ -185,14 +185,14 @@ fn cases() -> Vec<KernelCase> {
             ],
         },
         KernelCase {
-            file: "relu.bra",
+            file: "relu.hx",
             kernel: "relu",
             mutations: vec![
                 Mutation {
                     name: "branch comparison flipped (x < 0 -> x > 0)",
                     class: MC::FlippedComparison,
                     expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_if(k, braid_core::ast::BinOp::Lt, braid_core::ast::BinOp::Gt),
+                    apply: |k| mutate::flip_cmp_in_first_if(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
                 },
                 Mutation {
                     name: "loop bound skips last element (i < n -> i < n-1)",
@@ -215,7 +215,7 @@ fn cases() -> Vec<KernelCase> {
             ],
         },
         KernelCase {
-            file: "under_contracted.bra",
+            file: "under_contracted.hx",
             kernel: "mean",
             mutations: vec![
                 Mutation {
@@ -234,7 +234,7 @@ fn cases() -> Vec<KernelCase> {
                     name: "loop bound flipped (slips by design)",
                     class: MC::FlippedComparison,
                     expect: Slip,
-                    apply: |k| mutate::flip_cmp_in_first_while(k, braid_core::ast::BinOp::Lt, braid_core::ast::BinOp::Gt),
+                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
                 },
             ],
         },
@@ -440,6 +440,6 @@ print(total([1.0, 2.0, 3.0], 3))
     assert!(interp.contains("contract-violation"), "{interp}");
     assert!(interp.contains("ensures #1 of 'total'"), "{interp}");
     assert!(interp.contains("result == sum(i, 0, n, xs[i]) is false"), "{interp}");
-    assert!(interp.contains("test.bra:3:"), "{interp}");
+    assert!(interp.contains("test.hx:3:"), "{interp}");
     println!("{interp}");
 }

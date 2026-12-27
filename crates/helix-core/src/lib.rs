@@ -1,4 +1,4 @@
-//! Braid core: lexer, parser, contracts, tree-walking evaluator, bytecode
+//! Helix core: lexer, parser, contracts, tree-walking evaluator, bytecode
 //! compiler, and stack VM. One AST, two backends, one set of value semantics.
 
 pub mod ast;
@@ -16,6 +16,6 @@ pub mod token;
 pub mod value;
 pub mod vm;
 
-pub use error::{BraidError, ClauseKind, ErrorKind};
+pub use error::{HelixError, ClauseKind, ErrorKind};
 pub use interp::Limits;
 pub use program::{disassemble, run_program_ast, run_source, Backend};

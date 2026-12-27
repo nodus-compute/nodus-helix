@@ -1,11 +1,11 @@
-//! The Braid parser: tokens → AST.
+//! The Helix parser: tokens → AST.
 //!
 //! Recursive descent with precedence climbing for expressions. Contract
 //! clauses (`@requires(cond)` / `@ensures(cond)`) attach to the `def` that
 //! follows them and become part of the function definition.
 
 use crate::ast::*;
-use crate::error::{err, BraidError, ClauseKind, ErrorKind};
+use crate::error::{err, HelixError, ClauseKind, ErrorKind};
 use crate::span::Span;
 use crate::token::{Keyword, Tok, Token};
 
@@ -14,7 +14,7 @@ pub const RESERVED: &[&str] = &[
     "len", "print", "min", "max", "abs", "exp", "log", "sqrt", "forall", "sum", "maxof", "old",
 ];
 
-pub fn parse(tokens: Vec<Token>) -> Result<Program, BraidError> {
+pub fn parse(tokens: Vec<Token>) -> Result<Program, HelixError> {
     Parser { tokens, pos: 0 }.parse_program()
 }
 
@@ -23,7 +23,7 @@ struct Parser {
     pos: usize,
 }
 
-type PResult<T> = Result<T, BraidError>;
+type PResult<T> = Result<T, HelixError>;
 
 impl Parser {
     fn parse_program(mut self) -> PResult<Program> {

@@ -1,14 +1,14 @@
-//! The `braid` command.
+//! The `helix` command.
 //!
 //! Usage:
-//!   braid run file.bra        run on the tree-walking evaluator
-//!   braid run --vm file.bra   run on the bytecode VM
-//!   braid dis file.bra        print the disassembly
+//!   helix run file.hx        run on the tree-walking evaluator
+//!   helix run --vm file.hx   run on the bytecode VM
+//!   helix dis file.hx        print the disassembly
 //!
 //! Exit codes: 0 success, 1 runtime error (incl. contract violations),
 //! 2 syntax error, 64 usage error.
 
-use braid_core::{run_source, Backend, Limits};
+use helix_core::{run_source, Backend, Limits};
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -27,20 +27,20 @@ fn main() -> ExitCode {
             let src = match std::fs::read_to_string(&err.file) {
                 Ok(s) => s,
                 Err(e) => {
-                    eprintln!("braid: cannot read {}: {e}", err.file);
+                    eprintln!("helix: cannot read {}: {e}", err.file);
                     return ExitCode::FAILURE;
                 }
             };
-            eprintln!("{}", braid_core::error::render_error_full(&err.error, &src, &err.file));
+            eprintln!("{}", helix_core::error::render_error_full(&err.error, &src, &err.file));
             ExitCode::from(2)
         }
         Err(CliError::Runtime(err, file)) => {
             let src = std::fs::read_to_string(&file).unwrap_or_default();
-            eprintln!("{}", braid_core::error::render_error_full(&err, &src, &file));
+            eprintln!("{}", helix_core::error::render_error_full(&err, &src, &file));
             ExitCode::from(1)
         }
         Err(CliError::Io(msg)) => {
-            eprintln!("braid: {msg}");
+            eprintln!("helix: {msg}");
             ExitCode::FAILURE
         }
     }
@@ -48,20 +48,20 @@ fn main() -> ExitCode {
 
 struct ReportedSyntax {
     file: String,
-    error: braid_core::BraidError,
+    error: helix_core::HelixError,
 }
 
 enum CliError {
     Usage(String),
     Syntax(ReportedSyntax),
-    Runtime(braid_core::BraidError, String),
+    Runtime(helix_core::HelixError, String),
     Io(String),
 }
 
 const USAGE: &str = "usage:
-  braid run [--vm] <file.bra>    run a program (evaluator, or bytecode VM)
-  braid dis <file.bra>           print the compiled bytecode
-  braid --help                   show this help";
+  helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM)
+  helix dis <file.hx>           print the compiled bytecode
+  helix --help                   show this help";
 
 fn run_cli(args: Vec<String>) -> Result<(), CliError> {
     let mut it = args.iter();
@@ -104,7 +104,7 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             }
             let src = std::fs::read_to_string(&file)
                 .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
-            match braid_core::program::disassemble(&src) {
+            match helix_core::program::disassemble(&src) {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())
@@ -121,7 +121,7 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
         .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
     let stdout: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
     let writer = stdout.clone();
-    let sink: braid_core::interp::SharedSink = Rc::new(RefCell::new(move |s: &str| {
+    let sink: helix_core::interp::SharedSink = Rc::new(RefCell::new(move |s: &str| {
         use std::io::Write;
         let mut w = writer.borrow_mut();
         let _ = w.write_all(s.as_bytes());
@@ -136,7 +136,7 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
             let _ = std::io::stdout().flush();
             if matches!(
                 e.kind,
-                braid_core::ErrorKind::Lex | braid_core::ErrorKind::Parse
+                helix_core::ErrorKind::Lex | helix_core::ErrorKind::Parse
             ) {
                 Err(CliError::Syntax(ReportedSyntax {
                     file: file.to_string(),

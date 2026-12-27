@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/braid-core", "crates/braid-cli"]
+members = ["crates/helix-core", "crates/helix-cli"]
 
 [workspace.package]
 version = "0.1.0"

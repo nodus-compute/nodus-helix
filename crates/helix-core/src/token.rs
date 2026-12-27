@@ -1,4 +1,4 @@
-//! Lexical tokens for Braid.
+//! Lexical tokens for Helix.
 
 use crate::span::Span;
 

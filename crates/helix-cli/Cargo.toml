@@ -1,13 +1,13 @@
 [package]
-name = "braid-cli"
+name = "helix-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The `braid` command: run, run --vm, dis."
+description = "The `helix` command: run, run --vm, dis."
 
 [[bin]]
-name = "braid"
+name = "helix"
 path = "src/main.rs"
 
 [dependencies]
-braid-core = { path = "../braid-core" }
+helix-core = { path = "../helix-core" }

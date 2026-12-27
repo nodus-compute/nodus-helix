@@ -1,4 +1,4 @@
-//! The Braid lexer: a Python-style, indentation-aware tokenizer.
+//! The Helix lexer: a Python-style, indentation-aware tokenizer.
 //!
 //! Produces `NEWLINE`, `INDENT`, and `DEDENT` tokens. Lines inside open
 //! `(...)` or `[...]` are implicitly continued (no NEWLINE, no indent
@@ -9,7 +9,7 @@ use crate::error::{err, ErrorKind};
 use crate::span::{SourceMap, Span};
 use crate::token::{Keyword, Tok, Token};
 
-pub fn lex(src: &str) -> Result<Vec<Token>, crate::error::BraidError> {
+pub fn lex(src: &str) -> Result<Vec<Token>, crate::error::HelixError> {
     Lexer::new(src).run()
 }
 
@@ -38,7 +38,7 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    fn run(mut self) -> Result<Vec<Token>, crate::error::BraidError> {
+    fn run(mut self) -> Result<Vec<Token>, crate::error::HelixError> {
         while self.pos < self.bytes.len() {
             if self.at_line_start && self.bracket_depth == 0 {
                 self.handle_line_start()?;
@@ -68,7 +68,7 @@ impl<'s> Lexer<'s> {
         matches!(self.tokens.last().map(|t| &t.kind), Some(k) if !matches!(k, Tok::Newline | Tok::Dedent))
     }
 
-    fn handle_line_start(&mut self) -> Result<(), crate::error::BraidError> {
+    fn handle_line_start(&mut self) -> Result<(), crate::error::HelixError> {
         // Measure indentation.
         let mut col = 0usize;
         while self.pos < self.bytes.len() {
@@ -128,7 +128,7 @@ impl<'s> Lexer<'s> {
         }
     }
 
-    fn emit_newline(&mut self) -> Result<(), crate::error::BraidError> {
+    fn emit_newline(&mut self) -> Result<(), crate::error::HelixError> {
         if self.bracket_depth == 0 {
             self.push(Tok::Newline, Span::new(self.pos, self.pos));
             self.at_line_start = true;
@@ -136,7 +136,7 @@ impl<'s> Lexer<'s> {
         Ok(())
     }
 
-    fn step(&mut self) -> Result<(), crate::error::BraidError> {
+    fn step(&mut self) -> Result<(), crate::error::HelixError> {
         let b = self.bytes[self.pos];
         let start = self.pos;
         match b {
@@ -294,7 +294,7 @@ impl<'s> Lexer<'s> {
         self.tokens.push(Token { kind, span });
     }
 
-    fn lex_number(&mut self, start: usize) -> Result<(), crate::error::BraidError> {
+    fn lex_number(&mut self, start: usize) -> Result<(), crate::error::HelixError> {
         let mut is_float = false;
         while self.peek().map_or(false, |b| b.is_ascii_digit()) {
             self.pos += 1;
@@ -325,12 +325,12 @@ impl<'s> Lexer<'s> {
         let text = &self.src[start..self.pos];
         if is_float {
             let v: f64 = text.parse().map_err(|_| {
-                crate::error::BraidError::raw(ErrorKind::Lex, Span::new(start, self.pos), "invalid float literal")
+                crate::error::HelixError::raw(ErrorKind::Lex, Span::new(start, self.pos), "invalid float literal")
             })?;
             self.push(Tok::Float(v), Span::new(start, self.pos));
         } else {
             let v: i64 = text.parse().map_err(|_| {
-                crate::error::BraidError::raw(
+                crate::error::HelixError::raw(
                     ErrorKind::Lex,
                     Span::new(start, self.pos),
                     "integer literal does not fit in 64 bits",
@@ -341,7 +341,7 @@ impl<'s> Lexer<'s> {
         Ok(())
     }
 
-    fn lex_string(&mut self, start: usize) -> Result<(), crate::error::BraidError> {
+    fn lex_string(&mut self, start: usize) -> Result<(), crate::error::HelixError> {
         let quote = self.bytes[self.pos];
         self.pos += 1;
         let content_start = self.pos;
@@ -370,7 +370,7 @@ impl<'s> Lexer<'s> {
         )
     }
 
-    fn lex_ident(&mut self, start: usize) -> Result<(), crate::error::BraidError> {
+    fn lex_ident(&mut self, start: usize) -> Result<(), crate::error::HelixError> {
         while self
             .peek()
             .map_or(false, |b| b.is_ascii_alphanumeric() || b == b'_')
@@ -388,6 +388,6 @@ impl<'s> Lexer<'s> {
 }
 
 /// Convenience for tests and tools: lex with a source map already built.
-pub fn lex_with_map(src: &str) -> Result<(Vec<Token>, SourceMap), crate::error::BraidError> {
+pub fn lex_with_map(src: &str) -> Result<(Vec<Token>, SourceMap), crate::error::HelixError> {
     Ok((lex(src)?, SourceMap::new(src)))
 }

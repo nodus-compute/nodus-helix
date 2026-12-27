@@ -70,7 +70,7 @@ pub fn call(
     args: &[Value],
     span: Span,
     sink: &SharedSink,
-) -> Result<Value, crate::error::BraidError> {
+) -> Result<Value, crate::error::HelixError> {
     let (lo, hi) = arity_of(id);
     if args.len() < lo || args.len() > hi {
         let name = name_of(id);
@@ -155,7 +155,7 @@ pub fn call(
     }
 }
 
-fn min_max(args: &[Value], span: Span, want_min: bool) -> Result<Value, crate::error::BraidError> {
+fn min_max(args: &[Value], span: Span, want_min: bool) -> Result<Value, crate::error::HelixError> {
     let (a, b) = (&args[0], &args[1]);
     let name = if want_min { "min" } else { "max" };
     let (x, y) = match (a.as_f64(), b.as_f64()) {

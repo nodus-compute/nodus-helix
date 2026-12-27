@@ -5,7 +5,7 @@
 
 mod common;
 
-use braid_core::{disassemble, Backend};
+use helix_core::{disassemble, Backend};
 use common::run_backend;
 
 const CORPUS: &[&str] = &[
@@ -116,7 +116,7 @@ fn vm_matches_evaluator_on_examples() {
         .expect("examples dir")
         .filter_map(|e| {
             let p = e.unwrap().path();
-            if p.extension()?.to_str()? == "bra" {
+            if p.extension()?.to_str()? == "hx" {
                 Some(p.file_name().unwrap().to_string_lossy().to_string())
             } else {
                 None
@@ -143,7 +143,7 @@ fn vm_matches_evaluator_on_examples() {
 fn disassembly_renders_every_opcode_shape() {
     let src = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../examples/softmax.bra"
+        "/../../examples/softmax.hx"
     ))
     .unwrap();
     let text = disassemble(&src).expect("dis");

@@ -1,10 +1,10 @@
-# Braid
+# Helix
 
-**Braid** is a small Python-shaped kernel DSL whose functions carry Rattle-style `@requires` / `@ensures` contracts that are **checked at run time** — not statically proven. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
+**Helix** is a small Python-shaped kernel DSL whose functions carry Rattle-style `@requires` / `@ensures` contracts that are **checked at run time** — not statically proven. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
 
 This is **stage 1** of the Nodus roadmap (see the design study): the evaluator is the executable specification, the VM is its compiled twin, and contracts are the verification floor. Static discharge (Z3), a machine-checked VM refinement, and codegen are explicitly *later stages* — see [What this is not](#what-this-is-not).
 
-```braid
+```helix
 @requires(len(a) == n and len(b) == n and n >= 0)
 @ensures(result == sum(i, 0, n, a[i] * b[i]))
 def dot(a, b, n):
@@ -16,11 +16,11 @@ def dot(a, b, n):
     return acc
 ```
 
-The `ensures` clause is the *mathematical definition* of the dot product, not a restatement of the loop. If the loop's accumulator starts at 1.0 instead of 0.0, if a bound is off by one, or if the last element is skipped, the clause fails and Braid names the function, the clause, and the failing expression:
+The `ensures` clause is the *mathematical definition* of the dot product, not a restatement of the loop. If the loop's accumulator starts at 1.0 instead of 0.0, if a bound is off by one, or if the last element is skipped, the clause fails and Helix names the function, the clause, and the failing expression:
 
 ```text
 error[contract-violation]: ensures #1 of 'dot' failed: result == sum(i, 0, n, a[i] * b[i]) is false
-  --> examples/dot.bra:5:14
+  --> examples/dot.hx:5:14
    |
  5 | @ensures(result == sum(i, 0, n, a[i] * b[i]))
    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -34,21 +34,21 @@ note: failing clause: ensures #1 of function 'dot'
 
 ```console
 $ cargo build --release
-$ ./target/release/braid run examples/dot.bra          # tree-walking evaluator
+$ ./target/release/helix run examples/dot.hx          # tree-walking evaluator
 70.0
-$ ./target/release/braid run --vm examples/dot.bra     # bytecode compiler + stack VM
+$ ./target/release/helix run --vm examples/dot.hx     # bytecode compiler + stack VM
 70.0
-$ ./target/release/braid dis examples/dot.bra          # documented bytecode listing
+$ ./target/release/helix dis examples/dot.hx          # documented bytecode listing
 $ cargo test                                           # 65 tests, incl. the bug-injection harness
 ```
 
-The CLI: `braid run [--vm] <file.bra>`, `braid dis <file.bra>`, `braid --help`. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error.
+The CLI: `helix run [--vm] <file.hx>`, `helix dis <file.hx>`, `helix --help`. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error.
 
 ## The language in five minutes
 
-Braid is the Python a kernel engineer writes, minus the parts that resist a typed core. One file is a module: top-level statements run top to bottom; `def` registers a function at its line (calling before the `def` line fails, like Python).
+Helix is the Python a kernel engineer writes, minus the parts that resist a typed core. One file is a module: top-level statements run top to bottom; `def` registers a function at its line (calling before the `def` line fails, like Python).
 
-```braid
+```helix
 # literals: 42  3.5  1e-9  True  False  None  "text"
 # arithmetic: + - * / % //     ( / is true division; // and % are Python floor semantics)
 # comparisons: == != < <= > >=   booleans: and or not   contracts: implies
@@ -86,7 +86,7 @@ Builtins: `print` (space-separated, newline), `len`, `min`, `max` (two numeric a
 
 ### Deliberate deviations from Python
 
-Braid is a *typed core under a Python-shaped surface*, and the core shows through in a few places:
+Helix is a *typed core under a Python-shaped surface*, and the core shows through in a few places:
 
 * **Conditions must be bools.** `if 1:` is a type error ("if condition must be a bool, got int"). Comparisons, `and`/`or`/`not`, and contract binders produce booleans; nothing is truthy-coerced.
 * **64-bit integers, checked.** Integers are `i64`; overflow is a runtime error, not silent wrapping and not a bigint promotion.
@@ -99,7 +99,7 @@ Everything else follows Python semantics: `/` always yields a float, `//` floors
 
 Contracts are expressions attached to a function and evaluated by the runtime — this is the *checked* floor of the verification ladder, the inverse of Rattle (whose contracts are proven and never run).
 
-```braid
+```helix
 @requires(n == len(xs) and n > 0)
 @requires(forall(i, 0, n, xs[i] >= 0.0))          # sortedness/shape/guard preconditions
 @ensures(len(result) == n)
@@ -121,7 +121,7 @@ Rules:
 
 ### Checked, not verified — the honest label
 
-Every function in Braid falls in one of two classes, and the README of any Braid codebase should say which:
+Every function in Helix falls in one of two classes, and the README of any Helix codebase should say which:
 
 | Label | Meaning |
 |---|---|
@@ -132,7 +132,7 @@ These contracts are **runtime-checked, not statically proven**. Nothing here dis
 
 ### What weak contracts let through
 
-`examples/under_contracted.bra` contains a `mean` kernel whose only postcondition is `result >= 0.0` — true of the correct kernel and of several wrong ones. The harness injects three classic bugs into it (wrong accumulator init, skipped last element, flipped loop bound) and asserts that **all three slip through with changed outputs**. Contract strength is a design choice: had the clause been the definition (`result * n == sum(i, 0, n, xs[i])`), all three would be caught. Weaker contracts are not a stylistic variation; they are a different guarantee.
+`examples/under_contracted.hx` contains a `mean` kernel whose only postcondition is `result >= 0.0` — true of the correct kernel and of several wrong ones. The harness injects three classic bugs into it (wrong accumulator init, skipped last element, flipped loop bound) and asserts that **all three slip through with changed outputs**. Contract strength is a design choice: had the clause been the definition (`result * n == sum(i, 0, n, xs[i])`), all three would be caught. Weaker contracts are not a stylistic variation; they are a different guarantee.
 
 One finding from building the corpus is worth internalizing: `softmax`'s stability trick makes its output *shift-invariant* in the max estimate, so mutations that corrupt the max scan produce the same numbers and there is nothing to catch. The harness documents this and mutates the accumulation/output loops instead; the one max-scan mutation that bites (`<` → `<=`) walks off the end and is caught by the bounds floor.
 
@@ -157,7 +157,7 @@ Agreement is not accidental: both backends call the **same** value module (`valu
 
 ### Bytecode
 
-36 opcodes; the full listing format comes from `braid dis`. A sketch of the set:
+36 opcodes; the full listing format comes from `helix dis`. A sketch of the set:
 
 ```text
 constants/names   Const(idx) Null LoadLocal(s) StoreLocal(s) LoadName(n) StoreName(n)
@@ -178,7 +178,7 @@ Design notes:
 * **Uninitialized slots** (locals read before assignment) raise the evaluator's name error, with the slot's name recovered from the chunk's slot table.
 * **Contract chunks** run in a single-frame loop (contracts cannot call user functions, so no nesting is possible); a non-bool contract result is the same `contract condition must be a bool` error the evaluator raises.
 
-`braid dis` prints every chunk (module, functions, contracts) with constants, slot tables, jump targets, and source lines.
+`helix dis` prints every chunk (module, functions, contracts) with constants, slot tables, jump targets, and source lines.
 
 ## Grammar
 
@@ -233,9 +233,9 @@ Line continuations inside `(...)` and `[...]` work as in Python; comments (`#`) 
 ## Repository layout
 
 ```text
-crates/braid-core/    lexer, parser, ast, values, errors, evaluator,
+crates/helix-core/    lexer, parser, ast, values, errors, evaluator,
                       bytecode compiler, VM, disassembler, mutators
-crates/braid-cli/     the `braid` binary (run, run --vm, dis)
+crates/helix-cli/     the `helix` binary (run, run --vm, dis)
 examples/             dot, matmul, softmax, bsearch, relu, under_contracted
 tests/                lexer_parser, values, eval_contracts, vm_differential,
                       mutation_harness (the stage-1 milestone)
@@ -251,4 +251,4 @@ Out of scope by design, listed here so nobody has to guess:
 * **No ownership system**, no borrow checking, no concurrency.
 * **No package manager, macros, or module system** beyond one file = one module.
 
-The verification boundary is declared honestly, in Rattle's own style: Braid checks contracts when programs run, agrees with itself bit-for-bit across two implementations, and claims nothing beyond that.
+The verification boundary is declared honestly, in Rattle's own style: Helix checks contracts when programs run, agrees with itself bit-for-bit across two implementations, and claims nothing beyond that.

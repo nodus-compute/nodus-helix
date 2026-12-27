@@ -1,16 +1,16 @@
 //! Value semantics tests: the numeric kernel both backends share.
 //! Python floor-division and modulo corners are pinned here explicitly.
 
-use braid_core::ast::BinOp;
-use braid_core::error::ErrorKind;
-use braid_core::span::Span;
-use braid_core::value::{self, python_repr_float, values_equal, Value};
+use helix_core::ast::BinOp;
+use helix_core::error::ErrorKind;
+use helix_core::span::Span;
+use helix_core::value::{self, python_repr_float, values_equal, Value};
 
 fn s() -> Span {
     Span::ZERO
 }
 
-fn bin(op: BinOp, a: Value, b: Value) -> Result<Value, braid_core::BraidError> {
+fn bin(op: BinOp, a: Value, b: Value) -> Result<Value, helix_core::HelixError> {
     value::binop(op, &a, &b, s())
 }
 

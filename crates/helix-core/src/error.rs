@@ -62,16 +62,16 @@ pub struct ContractInfo {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct BraidError {
+pub struct HelixError {
     pub kind: ErrorKind,
     pub span: Span,
     pub message: String,
     pub contract: Option<ContractInfo>,
 }
 
-impl BraidError {
-    pub fn new(kind: ErrorKind, span: Span, message: impl Into<String>) -> BraidError {
-        BraidError {
+impl HelixError {
+    pub fn new(kind: ErrorKind, span: Span, message: impl Into<String>) -> HelixError {
+        HelixError {
             kind,
             span,
             message: message.into(),
@@ -80,32 +80,32 @@ impl BraidError {
     }
 
     /// Raw constructor (used before a source map exists).
-    pub fn raw(kind: ErrorKind, span: Span, message: impl Into<String>) -> BraidError {
-        BraidError::new(kind, span, message)
+    pub fn raw(kind: ErrorKind, span: Span, message: impl Into<String>) -> HelixError {
+        HelixError::new(kind, span, message)
     }
 
     /// Attach contract context to this error.
-    pub fn with_contract(mut self, info: ContractInfo) -> BraidError {
+    pub fn with_contract(mut self, info: ContractInfo) -> HelixError {
         self.contract = Some(info);
         self
     }
 }
 
-/// Build an `Err(BraidError)` for use with `?`-free early returns.
-pub fn err<T>(kind: ErrorKind, span: Span, message: impl Into<String>) -> Result<T, BraidError> {
-    Err(BraidError::new(kind, span, message))
+/// Build an `Err(HelixError)` for use with `?`-free early returns.
+pub fn err<T>(kind: ErrorKind, span: Span, message: impl Into<String>) -> Result<T, HelixError> {
+    Err(HelixError::new(kind, span, message))
 }
 
 /// Render an error with a source excerpt and caret, e.g.
 ///
 /// ```text
 /// error[contract-violation]: ensures #1 of 'dot' failed: result == sum(i, 0, n, a[i] * b[i]) is false
-///   --> examples/dot.bra:5:14
+///   --> examples/dot.hx:5:14
 ///    |
 ///  5 | @ensures(result == sum(i, 0, n, a[i] * b[i]))
 ///    |              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 /// ```
-pub fn render_error(e: &BraidError, src: &str, filename: &str) -> String {
+pub fn render_error(e: &HelixError, src: &str, filename: &str) -> String {
     let map = SourceMap::new(src);
     let (line, col) = map.line_col(e.span.start);
     let line_text = map.line_text(src, e.span.start);
@@ -153,7 +153,7 @@ fn map_line_start(map: &SourceMap, offset: usize) -> usize {
 }
 
 /// Full rendering including the contract note line when present.
-pub fn render_error_full(e: &BraidError, src: &str, filename: &str) -> String {
+pub fn render_error_full(e: &HelixError, src: &str, filename: &str) -> String {
     let mut base = render_error(e, src, filename);
     if let Some(c) = &e.contract {
         base.push_str(&format!(

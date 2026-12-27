@@ -2,10 +2,10 @@
 
 mod common;
 
-use braid_core::ast::{BinOp, Expr, Stmt};
-use braid_core::lexer::lex;
-use braid_core::parser::parse;
-use braid_core::token::Tok;
+use helix_core::ast::{BinOp, Expr, Stmt};
+use helix_core::lexer::lex;
+use helix_core::parser::parse;
+use helix_core::token::Tok;
 
 fn lex_kinds(src: &str) -> Vec<Tok> {
     lex(src).expect("lex").into_iter().map(|t| t.kind).collect()
@@ -237,7 +237,7 @@ fn spans_point_at_the_right_lines() {
     let src = "x = 1\ny = 2 +\n3\n";
     let tokens = lex(src).unwrap();
     let e = parse(tokens).unwrap_err();
-    let map = braid_core::span::SourceMap::new(src);
+    let map = helix_core::span::SourceMap::new(src);
     let (line, _) = map.line_col(e.span.start);
     // `2 +` then newline then `3` — the + at end of line has no right operand
     // before the newline (no implicit continuation outside brackets).

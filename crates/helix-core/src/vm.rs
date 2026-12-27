@@ -12,7 +12,7 @@ use crate::value::{self, Value};
 use std::collections::HashMap;
 use std::rc::Rc;
 
-type VResult<T> = Result<T, crate::error::BraidError>;
+type VResult<T> = Result<T, crate::error::HelixError>;
 
 enum FrameKind {
     Module,
@@ -729,8 +729,8 @@ fn const_str(consts: &[Const], idx: u16) -> &str {
     }
 }
 
-fn contract_violation(contract: &ContractChunk, fname: &str) -> crate::error::BraidError {
-    crate::error::BraidError::new(
+fn contract_violation(contract: &ContractChunk, fname: &str) -> crate::error::HelixError {
+    crate::error::HelixError::new(
         ErrorKind::Contract,
         contract.expr_span,
         format!(

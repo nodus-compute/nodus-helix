@@ -1,4 +1,4 @@
-//! The Braid abstract syntax tree.
+//! The Helix abstract syntax tree.
 //!
 //! One AST serves both execution backends: the tree-walking evaluator walks
 //! it directly, and the bytecode compiler lowers it. Contract clauses are
