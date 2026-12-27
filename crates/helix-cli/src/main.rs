@@ -70,7 +70,7 @@ const USAGE: &str = "usage:
   helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM)
   helix check [--json] <file.hx>  static contract discharge (Z3): VERIFIED / CHECKED / UNSUPPORTED
   helix dis <file.hx>           print the compiled bytecode
-  helix bench [--warmup N] [--runs N]
+  helix bench [--warmup N] [--runs N] [--only <substr>]
                                 regenerate the benchmark tables
   helix --help                   show this help";
 
@@ -108,15 +108,17 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
         "bench" => {
             let mut warmup = 10usize;
             let mut runs = 40usize;
+            let mut only: Option<String> = None;
             let mut it = it.clone();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--warmup" => warmup = it.next().and_then(|v| v.parse().ok()).unwrap_or(warmup),
                     "--runs" => runs = it.next().and_then(|v| v.parse().ok()).unwrap_or(runs),
+                    "--only" => only = it.next().map(|v| v.to_string()),
                     other => return Err(CliError::Usage(format!("unknown flag '{other}' for bench"))),
                 }
             }
-            let outcome = bench::run_bench(warmup, runs);
+            let outcome = bench::run_bench(warmup, runs, only);
             print!("{}", outcome.report);
             Ok(())
         }

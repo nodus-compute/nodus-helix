@@ -225,7 +225,7 @@ pub struct BenchOutcome {
     pub report: String,
 }
 
-pub fn run_bench(warmup: usize, runs: usize) -> BenchOutcome {
+pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutcome {
     if cfg!(debug_assertions) {
         eprintln!(
             "WARNING: this is a debug build; benchmark numbers are not \
@@ -250,7 +250,9 @@ pub fn run_bench(warmup: usize, runs: usize) -> BenchOutcome {
     ];
 
     let mut rows: Vec<Row> = Vec::new();
-    for (name, src) in &kernels {
+    for (name, src) in kernels.iter().filter(|(n, _)| only.as_deref().map_or(true, |o| n.contains(o))) {
+        let name: &str = name;
+        let src: &str = src;
         let program = parse_src(src);
         let stripped = strip_contracts(&program);
         let module = helix_core::compile::compile(&program, src);
@@ -332,11 +334,14 @@ pub fn run_bench(warmup: usize, runs: usize) -> BenchOutcome {
             it.next()?.parse().ok()?,
         ])
     });
-    for (row, py) in rows
-        .iter_mut()
-        .zip([py_dot_toy, None, None, py_dot, py_matmul, py_softmax])
-    {
-        row.py_us = py;
+    for row in &mut rows {
+        row.py_us = match row.name.as_str() {
+            n if n.contains("scaled-dot") => py_dot,
+            n if n.contains("scaled-matmul") => py_matmul,
+            n if n.contains("scaled-softmax") => py_softmax,
+            n if n.starts_with("dot.hx") => py_dot_toy,
+            _ => None,
+        };
     }
     if let Some([d, m, s]) = numpy {
         for row in &mut rows {
@@ -375,7 +380,8 @@ pub fn run_bench(warmup: usize, runs: usize) -> BenchOutcome {
             .map(|v| format!("{:.1} µs", v))
             .unwrap_or_else(|| "—".into());
         let ratio = match r.py_us {
-            Some(py) => format!("{:.1}× (CPython faster)", r.vm_us / py),
+            Some(py) if r.vm_us > py => format!("{:.1}× (CPython faster)", r.vm_us / py),
+            Some(py) => format!("{:.1}× (VM faster)", py / r.vm_us),
             None => "—".into(),
         };
         report.push_str(&format!(
@@ -438,7 +444,7 @@ pub fn run_bench(warmup: usize, runs: usize) -> BenchOutcome {
          timed with `timeit`; they measure the same algorithm, not a tuned alternative. \
          NumPy columns time the same math at the same sizes with vectorized kernels \
          whose summation order differs; `numpy_bench.py` cross-checks every NumPy \
-         result against the transcription before timing. Timings are CPU time rather than wall time: the shared machine was under heavy concurrent load when these were taken (other builds and emulators running), and CPU time is stable under contention while wall time is not; on a quiet machine the two agree for these compute-bound kernels. The design study's stage-2 \
+         result against the transcription before timing. Timings are CPU time rather than wall time: CPU time is stable under concurrent load where wall time is not, and on a quiet machine the two agree for these compute-bound kernels. The before/after tables in the two optimization-pass sections below were measured with the binaries interleaved in one session (median of three pairs) so machine-load drift cancels. The design study's stage-2 \
          milestone target of VM ≥10× over the tree-walker is **not met** by these \
          numbers; the measured speedups and the honest gaps are published rather than \
          tuned._\n"

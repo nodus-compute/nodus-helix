@@ -3,71 +3,269 @@
 //! The tree-walking evaluator and the stack VM both call the helpers in this
 //! module, which is what makes differential agreement possible: there is one
 //! implementation of Helix arithmetic, comparison, and formatting, not two.
+//!
+//! ## Representation (perf-campaign P1): one 64-bit word per value
+//!
+//! Scalars are NaN-boxed into a single machine word; lists, strings, and
+//! out-of-immediate-range ints live behind an `Rc<HeapCell>` handle.
+//!
+//! * Doubles are stored raw and bit-exact. The only rewrite: −NaN patterns
+//!   whose top 16 bits fall in [0xFFF1, 0xFFFF] collide with the reserved tag
+//!   band, so they are canonicalized to +NaN at construction. That is
+//!   unobservable through the language: `nan` formats identically,
+//!   comparisons stay unordered, and arithmetic propagates NaN identically.
+//! * The reserved band (top 16 bits = 0xFFFF) holds immediates and handles:
+//!   - payload bit 47 = 0 → `int`: two's-complement 47-bit payload covering
+//!     |i| ≤ 2^46 − 1; anything else is boxed in a heap cell with identical
+//!     semantics and identical `int` type name.
+//!   - payload bit 47 = 1 → either an 8-byte-aligned `Rc<HeapCell>` handle
+//!     or the bool/None sentinels (never 8-aligned), so the two classes
+//!     cannot collide.
+//!
+//! Constructor invariants (canonicalization, range checks) make every
+//! representable word decode to exactly one kind, and every value round-trips.
+
+#![allow(non_snake_case, non_upper_case_globals)] // Value::Int etc. mirror the old variant names
 
 use crate::ast::{BinOp, UnOp};
 use crate::error::{err, ErrorKind};
 use crate::span::Span;
 use std::cell::RefCell;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
-#[derive(Clone, Debug)]
-pub enum Value {
+const BAND: u64 = 0xFFFF_0000_0000_0000; // top-16 tag band
+const NONINT: u64 = 0x8000_0000_0000; // payload bit 47: not an int immediate
+const INT_PAYLOAD: u64 = 0x7FFF_FFFF_FFFF; // 47-bit int payload mask
+const BOOL_FALSE: u64 = 0x7FFF_FFFF_FFFD; // + NONINT: `False`
+const BOOL_TRUE: u64 = 0x7FFF_FFFF_FFFE; // + NONINT: `True`
+const NONE_SENTINEL: u64 = 0x7FFF_FFFF_FFFF; // + NONINT: `None`
+const NEG_NAN_MIN: u64 = 0xFFF1_0000_0000_0000; // smallest −NaN bit pattern
+const POS_NAN: u64 = 0x7FF8_0000_0000_0000; // canonical +NaN
+
+/// Heap payload behind a handle. Exactly one allocation per boxed value.
+pub enum HeapCell {
+    Str(String),
+    List(RefCell<Vec<Value>>),
+    /// Int outside the ±(2^46 − 1) immediate range.
     Int(i64),
-    Float(f64),
-    Bool(bool),
-    Str(Rc<str>),
-    /// Lists have Python-style reference semantics: assignment aliases,
-    /// index assignment mutates. `old(x)` snapshots with a deep copy.
-    List(Rc<RefCell<Vec<Value>>>),
-    None,
+}
+
+pub struct Value(u64);
+
+impl std::fmt::Debug for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", format_repr(self))
+    }
 }
 
 impl Value {
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Value::Int(_) => "int",
-            Value::Float(_) => "float",
-            Value::Bool(_) => "bool",
-            Value::Str(_) => "str",
-            Value::List(_) => "list",
-            Value::None => "None",
+    #[inline]
+    pub fn Int(i: i64) -> Value {
+        if i >= -(1i64 << 46) && i < (1i64 << 46) {
+            Value(BAND | ((i as u64) & INT_PAYLOAD))
+        } else {
+            Value::heap(HeapCell::Int(i))
         }
     }
 
+    #[inline]
+    pub fn Float(f: f64) -> Value {
+        let b = f.to_bits();
+        // −NaN patterns in [0xFFF1_0000…, 0xFFFF_FFFF…] collide with the tag
+        // band; +NaN and ±inf never do. The canonicalization is invisible
+        // through the language (module docs).
+        if b >= NEG_NAN_MIN {
+            Value(POS_NAN)
+        } else {
+            Value(b)
+        }
+    }
+
+    #[inline]
+    pub fn Bool(b: bool) -> Value {
+        Value(BAND | NONINT | if b { BOOL_TRUE } else { BOOL_FALSE })
+    }
+
+    #[inline]
+    pub fn Str(s: Rc<str>) -> Value {
+        Value::heap(HeapCell::Str(s.to_string()))
+    }
+
+    pub const None: Value = Value(BAND | NONINT | NONE_SENTINEL);
+
     pub fn list(items: Vec<Value>) -> Value {
-        Value::List(Rc::new(RefCell::new(items)))
+        Value::heap(HeapCell::List(RefCell::new(items)))
+    }
+
+    #[inline]
+    fn heap(cell: HeapCell) -> Value {
+        let p = Rc::into_raw(Rc::new(cell)) as u64;
+        debug_assert!(
+            p < (1 << 47) && (p & 7) == 0,
+            "heap pointer outside the representable range (user VAs must be < 2^47 and 8-aligned)"
+        );
+        Value(BAND | NONINT | p)
+    }
+
+    // ---- kind predicates: band invariants make these single compares ----
+
+    #[inline]
+    pub fn is_double(&self) -> bool {
+        (self.0 >> 48) < 0xFFF1
+    }
+
+    #[inline]
+    pub fn is_imm_int(&self) -> bool {
+        (self.0 & (BAND | NONINT)) == BAND
+    }
+
+    #[inline]
+    pub fn is_handle(&self) -> bool {
+        (self.0 & (BAND | NONINT)) == (BAND | NONINT) && (self.0 & 7) == 0
+    }
+
+    #[inline]
+    fn is_bool(&self) -> bool {
+        (self.0 & INT_PAYLOAD) == BOOL_FALSE || (self.0 & INT_PAYLOAD) == BOOL_TRUE
+    }
+
+    #[inline]
+    fn is_boxed_int(&self) -> bool {
+        self.is_handle() && self.with_cell(|c| matches!(c, HeapCell::Int(_)))
+    }
+
+    #[inline]
+    pub fn is_list_cell(&self) -> bool {
+        self.is_handle() && self.with_cell(|c| matches!(c, HeapCell::List(_)))
+    }
+
+    #[inline]
+    fn is_num(&self) -> bool {
+        self.is_double() || self.is_imm_int() || self.is_bool() || self.is_boxed_int()
+    }
+
+    #[inline]
+    fn imm_int(&self) -> i64 {
+        // Sign-extend the 47-bit payload.
+        (((self.0 & INT_PAYLOAD) << 17) as i64) >> 17
+    }
+
+    /// The f64 behind a double value. Caller checked `is_double()`.
+    #[inline]
+    pub fn double_bits(&self) -> f64 {
+        f64::from_bits(self.0)
+    }
+
+    /// The i64 behind an int immediate. Caller checked `is_imm_int()`.
+    #[inline]
+    pub fn imm_int_bits(&self) -> i64 {
+        self.imm_int()
+    }
+
+    #[inline]
+    fn handle_ptr(&self) -> *const HeapCell {
+        (self.0 & INT_PAYLOAD) as *const HeapCell
+    }
+
+    /// Run `f` over the heap cell behind a handle. Borrows only; no refcount.
+    #[inline]
+    fn with_cell<R>(&self, f: impl FnOnce(&HeapCell) -> R) -> R {
+        let rc = ManuallyDrop::new(unsafe { Rc::from_raw(self.handle_ptr()) });
+        f(&rc)
+    }
+
+    /// Run `f` over the list contents behind a handle; `None` if not a list.
+    #[inline]
+    pub fn with_list<R>(&self, f: impl FnOnce(&Vec<Value>) -> R) -> Option<R> {
+        if !self.is_list_cell() {
+            return None;
+        }
+        Some(self.with_cell(|cell| match cell {
+            HeapCell::List(items) => f(&items.borrow()),
+            _ => unreachable!("is_list_cell checked"),
+        }))
+    }
+
+    /// Run `f` mutably over the list contents behind a handle.
+    #[inline]
+    pub fn with_list_mut<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
+        if !self.is_list_cell() {
+            return None;
+        }
+        Some(self.with_cell(|cell| match cell {
+            HeapCell::List(items) => f(&mut items.borrow_mut()),
+            _ => unreachable!("is_list_cell checked"),
+        }))
+    }
+
+    /// Run `f` over the string behind a handle; `None` if not a string.
+    #[inline]
+    pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> Option<R> {
+        if !self.is_handle() {
+            return None;
+        }
+        self.with_cell(|cell| match cell {
+            HeapCell::Str(s) => Some(f(s.as_str())),
+            _ => None,
+        })
+    }
+
+    pub fn type_name(&self) -> &'static str {
+        if self.is_imm_int() || self.is_boxed_int() {
+            "int"
+        } else if self.is_double() {
+            "float"
+        } else if self.is_bool() {
+            "bool"
+        } else if self.is_handle() {
+            self.with_cell(|cell| match cell {
+                HeapCell::Str(_) => "str",
+                HeapCell::List(_) => "list",
+                HeapCell::Int(_) => "int",
+            })
+        } else {
+            "None"
+        }
     }
 
     /// Strict truthiness: control flow and boolean operators require actual
     /// booleans. This is a deliberate deviation from Python (documented in
     /// the README): the typed core shows through the Python-shaped surface.
     pub fn expect_bool(&self, span: Span, context: &str) -> Result<bool, crate::error::HelixError> {
-        match self {
-            Value::Bool(b) => Ok(*b),
-            other => err(
+        if self.is_bool() {
+            Ok((self.0 & INT_PAYLOAD) == BOOL_TRUE)
+        } else {
+            err(
                 ErrorKind::Type,
                 span,
-                format!("{context} must be a bool, got {}", other.type_name()),
-            ),
+                format!("{context} must be a bool, got {}", self.type_name()),
+            )
         }
     }
 
     /// Coerce Int/Bool to i64 (Bool acts as 0/1, as in Python).
     pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Value::Int(v) => Some(*v),
-            Value::Bool(b) => Some(*b as i64),
-            _ => None,
+        if self.is_imm_int() {
+            return Some(self.imm_int());
         }
+        if self.is_bool() {
+            return Some(((self.0 & INT_PAYLOAD) == BOOL_TRUE) as i64);
+        }
+        if self.is_boxed_int() {
+            return self.with_cell(|cell| match cell {
+                HeapCell::Int(i) => Some(*i),
+                _ => None,
+            });
+        }
+        None
     }
 
     pub fn as_f64(&self) -> Option<f64> {
-        match self {
-            Value::Int(v) => Some(*v as f64),
-            Value::Float(v) => Some(*v),
-            Value::Bool(b) => Some(*b as i64 as f64),
-            _ => None,
+        if self.is_double() {
+            return Some(f64::from_bits(self.0));
         }
+        self.as_i64().map(|i| i as f64)
     }
 
     /// Validate a list index: Int (or Bool) within [0, len).
@@ -102,13 +300,32 @@ impl Value {
     /// Deep copy: lists are recursively duplicated so `old(x)` snapshots are
     /// immune to later mutation. Scalars are copied.
     pub fn deep_clone(&self) -> Value {
-        match self {
-            Value::List(rc) => {
-                let items: Vec<Value> = rc.borrow().iter().map(|v| v.deep_clone()).collect();
-                Value::list(items)
-            }
-            other => other.clone(),
+        if let Some(vals) =
+            self.with_list(|items| items.iter().map(|v| v.deep_clone()).collect::<Vec<Value>>())
+        {
+            Value::list(vals)
+        } else {
+            self.clone()
         }
+    }
+}
+
+impl Drop for Value {
+    #[inline]
+    fn drop(&mut self) {
+        if self.is_handle() {
+            unsafe { Rc::decrement_strong_count(self.handle_ptr()) }
+        }
+    }
+}
+
+impl Clone for Value {
+    #[inline]
+    fn clone(&self) -> Value {
+        if self.is_handle() {
+            unsafe { Rc::increment_strong_count(self.handle_ptr()) }
+        }
+        Value(self.0)
     }
 }
 
@@ -149,19 +366,28 @@ pub fn unary(op: UnOp, a: &Value, span: Span) -> Result<Value, crate::error::Hel
             let b = a.expect_bool(span, "operand of 'not'")?;
             Ok(Value::Bool(!b))
         }
-        UnOp::Neg => match a {
-            Value::Int(v) => match v.checked_neg() {
-                Some(r) => Ok(Value::Int(r)),
-                None => overflow(span, "-"),
-            },
-            Value::Float(v) => Ok(Value::Float(-v)),
-            Value::Bool(b) => Ok(Value::Int(-(*b as i64))),
-            other => err(
+        UnOp::Neg => {
+            if a.is_imm_int() {
+                return match a.imm_int().checked_neg() {
+                    Some(r) => Ok(Value::Int(r)),
+                    None => overflow(span, "-"),
+                };
+            }
+            if a.is_double() {
+                return Ok(Value::Float(-f64::from_bits(a.0)));
+            }
+            if let Some(b) = a.as_i64() {
+                return match b.checked_neg() {
+                    Some(r) => Ok(Value::Int(r)),
+                    None => overflow(span, "-"),
+                };
+            }
+            err(
                 ErrorKind::Type,
                 span,
-                format!("unary '-' expects a number, got {}", other.type_name()),
-            ),
-        },
+                format!("unary '-' expects a number, got {}", a.type_name()),
+            )
+        }
     }
 }
 
@@ -197,54 +423,69 @@ fn overflow(span: Span, op: &str) -> Result<Value, crate::error::HelixError> {
 
 fn arith(a: &Value, b: &Value, span: Span, op: ArithOp) -> Result<Value, crate::error::HelixError> {
     let sym = op.symbol();
-    match (a, b) {
-        // String/string and list/list concatenation.
-        (Value::Str(x), Value::Str(y)) if matches!(op, ArithOp::Add) => {
-            let mut s = String::with_capacity(x.len() + y.len());
-            s.push_str(x);
-            s.push_str(y);
-            Ok(Value::Str(s.into()))
+    if matches!(op, ArithOp::Add) {
+        // String/string concatenation.
+        if a.is_handle() && b.is_handle() {
+            if let Some(s) = a
+                .with_str(|x| {
+                    b.with_str(|y| {
+                        let mut s = String::with_capacity(x.len() + y.len());
+                        s.push_str(x);
+                        s.push_str(y);
+                        s
+                    })
+                })
+                .flatten()
+            {
+                return Ok(Value::heap(HeapCell::Str(s)));
+            }
         }
-        (Value::List(x), Value::List(y)) if matches!(op, ArithOp::Add) => {
-            let mut items = x.borrow().clone();
-            items.extend(y.borrow().iter().cloned());
-            Ok(Value::list(items))
+        // List/list concatenation.
+        if a.is_list_cell() && b.is_list_cell() {
+            let items = a.with_list(|x| {
+                b.with_list(|y| {
+                    let mut items = x.clone();
+                    items.extend(y.iter().cloned());
+                    items
+                })
+            })
+            .flatten();
+            return Ok(Value::list(items.unwrap_or_default()));
         }
-        // List replication: [0.0] * n. Elements are aliased, as in Python.
-        (Value::List(x), _) | (_, Value::List(x)) if matches!(op, ArithOp::Mul) => {
-            let n = match (a, b) {
-                (_, Value::List(_)) => a.as_i64(),
-                _ => b.as_i64(),
-            };
-            let n = match n {
-                Some(n) if n >= 0 => n as usize,
-                Some(n) => {
-                    return err(
-                        ErrorKind::Type,
-                        span,
-                        format!("list replication count must be non-negative, got {n}"),
-                    )
-                }
-                None => {
-                    return err(
-                        ErrorKind::Type,
-                        span,
-                        format!("list replication requires an int count, got '{}'", {
-                            if matches!(b, Value::List(_)) { a.type_name() } else { b.type_name() }
-                        }),
-                    )
-                }
-            };
-            let items = if x.borrow().is_empty() {
-                Vec::new()
-            } else {
-                let elem = x.borrow()[0].clone();
-                vec![elem; n]
-            };
-            Ok(Value::list(items))
-        }
-        _ => numeric_arith(a, b, span, op, sym),
     }
+    // List replication: [0.0] * n. Elements are aliased, as in Python.
+    if matches!(op, ArithOp::Mul) && (a.is_list_cell() || b.is_list_cell()) {
+        let (list_side, count_side) = if a.is_list_cell() { (a, b) } else { (b, a) };
+        let n = match count_side.as_i64() {
+            Some(n) if n >= 0 => n as usize,
+            Some(n) => {
+                return err(
+                    ErrorKind::Type,
+                    span,
+                    format!("list replication count must be non-negative, got {n}"),
+                )
+            }
+            None => {
+                return err(
+                    ErrorKind::Type,
+                    span,
+                    format!("list replication requires an int count, got '{}'", count_side.type_name()),
+                )
+            }
+        };
+        let items = list_side
+            .with_list(|l| {
+                if l.is_empty() {
+                    Vec::new()
+                } else {
+                    let elem = l[0].clone();
+                    vec![elem; n]
+                }
+            })
+            .unwrap_or_default();
+        return Ok(Value::list(items));
+    }
+    numeric_arith(a, b, span, op, sym)
 }
 
 fn numeric_arith(
@@ -369,32 +610,32 @@ fn compare(op: BinOp, a: &Value, b: &Value, span: Span) -> Result<Value, crate::
             _ => Value::Bool(false),
         }
     };
-    match (a, b) {
-        (Value::Str(x), Value::Str(y)) => Ok(ordering(x.as_ref().cmp(y.as_ref()))),
-        _ => {
-            let x = a.as_f64();
-            let y = b.as_f64();
-            match (x, y) {
-                (Some(x), Some(y)) => {
-                    // Integer-exact when both are ints, else float compare.
-                    if let (Some(xi), Some(yi)) = (a.as_i64(), b.as_i64()) {
-                        Ok(ordering(xi.cmp(&yi)))
-                    } else {
-                        Ok(ordering(x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)))
-                    }
-                }
-                _ => err(
-                    ErrorKind::Type,
-                    span,
-                    format!(
-                        "cannot order '{}' and '{}' with '{}'",
-                        a.type_name(),
-                        b.type_name(),
-                        op.as_str()
-                    ),
-                ),
+    if a.is_handle() && b.is_handle() {
+        if let Some(ord) = a.with_str(|x| b.with_str(|y| x.cmp(y))).flatten() {
+            return Ok(ordering(ord));
+        }
+    }
+    let x = a.as_f64();
+    let y = b.as_f64();
+    match (x, y) {
+        (Some(x), Some(y)) => {
+            // Integer-exact when both are ints, else float compare.
+            if let (Some(xi), Some(yi)) = (a.as_i64(), b.as_i64()) {
+                Ok(ordering(xi.cmp(&yi)))
+            } else {
+                Ok(ordering(x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)))
             }
         }
+        _ => err(
+            ErrorKind::Type,
+            span,
+            format!(
+                "cannot order '{}' and '{}' with '{}'",
+                a.type_name(),
+                b.type_name(),
+                op.as_str()
+            ),
+        ),
     }
 }
 
@@ -402,28 +643,49 @@ fn compare(op: BinOp, a: &Value, b: &Value, span: Span) -> Result<Value, crate::
 /// (1 == 1.0 is true; True == 1 is true). Unlike ordering, equality between
 /// different kinds is simply false, not an error.
 pub fn values_equal(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Int(x), Value::Int(y)) => x == y,
-        (Value::Float(x), Value::Float(y)) => x == y,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Int(_), Value::Float(_))
-        | (Value::Float(_), Value::Int(_))
-        | (Value::Bool(_), Value::Float(_))
-        | (Value::Float(_), Value::Bool(_))
-        | (Value::Int(_), Value::Bool(_))
-        | (Value::Bool(_), Value::Int(_)) => match (a.as_f64(), b.as_f64()) {
-            (Some(x), Some(y)) => x == y,
-            _ => false,
-        },
-        (Value::Str(x), Value::Str(y)) => x == y,
-        (Value::None, Value::None) => true,
-        (Value::List(x), Value::List(y)) => {
-            let xs = x.borrow();
-            let ys = y.borrow();
-            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(p, q)| values_equal(p, q))
+    if a.is_num() && b.is_num() {
+        if a.is_bool() && b.is_bool() {
+            return a.0 == b.0;
         }
-        _ => false,
+        if !a.is_double() && !b.is_double() && !a.is_bool() && !b.is_bool() {
+            return a.as_i64() == b.as_i64();
+        }
+        // Any float involvement: f64 comparison (NaN is unequal to itself).
+        return a.as_f64() == b.as_f64();
     }
+    if a.is_handle() && b.is_handle() {
+        let same_kind = a.with_cell(|c| std::mem::discriminant(c))
+            == b.with_cell(|c| std::mem::discriminant(c));
+        if !same_kind {
+            return false;
+        }
+        if let Some(eq) = a.with_str(|x| b.with_str(|y| x == y)).flatten() {
+            return eq;
+        }
+        if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
+            return x == y;
+        }
+        let (la, lb) = (a.with_list(|l| l.len()), b.with_list(|l| l.len()));
+        if let (Some(la), Some(lb)) = (la, lb) {
+            if la != lb {
+                return false;
+            }
+            return (0..la).all(|i| {
+                let va = a.with_list(|l| l[i].clone());
+                let vb = b.with_list(|l| l[i].clone());
+                match (va, vb) {
+                    (Some(x), Some(y)) => values_equal(&x, &y),
+                    _ => false,
+                }
+            });
+        }
+        return false;
+    }
+    if !a.is_num() && !b.is_num() && !a.is_handle() && !b.is_handle() {
+        // None == None; nothing else is left.
+        return a.0 == b.0;
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -436,23 +698,28 @@ pub fn index_value(
     idx: &Value,
     span: Span,
 ) -> Result<Value, crate::error::HelixError> {
-    match obj {
-        Value::List(items) => {
-            let len = items.borrow().len();
-            let i = idx.check_index(len, span)?;
-            Ok(items.borrow()[i].clone())
-        }
-        Value::Str(s) => {
-            let len = s.chars().count();
-            let i = idx.check_index(len, span)?;
-            Ok(Value::Str(s.chars().nth(i).unwrap().to_string().into()))
-        }
-        other => err(
-            ErrorKind::Type,
-            span,
-            format!("{} is not indexable", other.type_name()),
-        ),
+    if obj.is_list_cell() {
+        return obj
+            .with_list(|items| {
+                let i = idx.check_index(items.len(), span)?;
+                Ok(items[i].clone())
+            })
+            .expect("is_list_cell checked");
     }
+    if obj.is_handle() {
+        if let Some(r) = obj.with_str(|s| {
+            let len = s.chars().count();
+            idx.check_index(len, span)
+                .map(|i| Value::Str(s.chars().nth(i).unwrap().to_string().into()))
+        }) {
+            return r;
+        }
+    }
+    err(
+        ErrorKind::Type,
+        span,
+        format!("{} is not indexable", obj.type_name()),
+    )
 }
 
 /// `obj[index] = value`.
@@ -462,19 +729,17 @@ pub fn index_assign(
     value: Value,
     span: Span,
 ) -> Result<(), crate::error::HelixError> {
-    match obj {
-        Value::List(items) => {
-            let len = items.borrow().len();
-            let i = idx.check_index(len, span)?;
-            items.borrow_mut()[i] = value;
-            Ok(())
-        }
-        other => err(
-            ErrorKind::Type,
-            span,
-            format!("cannot index-assign into {}", other.type_name()),
-        ),
+    if let Some(r) = obj.with_list_mut(|items| {
+        let len = items.len();
+        idx.check_index(len, span).map(|i| items[i] = value)
+    }) {
+        return r;
     }
+    err(
+        ErrorKind::Type,
+        span,
+        format!("cannot index-assign into {}", obj.type_name()),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -490,23 +755,29 @@ pub fn format_repr(v: &Value) -> String {
 }
 
 fn format_inner(v: &Value, repr: bool) -> String {
-    match v {
-        Value::Int(i) => i.to_string(),
-        Value::Float(f) => python_repr_float(*f),
-        Value::Bool(b) => if *b { "True" } else { "False" }.to_string(),
-        Value::None => "None".to_string(),
-        Value::Str(s) => {
-            if repr {
-                format!("'{s}'")
-            } else {
-                s.to_string()
-            }
+    if v.is_imm_int() {
+        return v.imm_int().to_string();
+    }
+    if v.is_double() {
+        return python_repr_float(f64::from_bits(v.0));
+    }
+    if v.is_bool() {
+        return if (v.0 & INT_PAYLOAD) == BOOL_TRUE { "True" } else { "False" }.to_string();
+    }
+    if v.is_handle() {
+        if let Some(s) = v.with_str(|s| s.to_string()) {
+            return if repr { format!("'{s}'") } else { s };
         }
-        Value::List(items) => {
-            let inner: Vec<String> = items.borrow().iter().map(|x| format_inner(x, true)).collect();
-            format!("[{}]", inner.join(", "))
+        if let Some(items) =
+            v.with_list(|l| l.iter().map(|x| format_inner(x, true)).collect::<Vec<String>>())
+        {
+            return format!("[{}]", items.join(", "));
+        }
+        if let Some(i) = v.as_i64() {
+            return i.to_string();
         }
     }
+    "None".to_string()
 }
 
 /// Python-style float repr: shortest round-trip digits, switching to

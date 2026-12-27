@@ -1138,34 +1138,32 @@ fn contract_violation(contract: &ContractChunk, fname: &str) -> crate::error::He
 #[inline]
 fn slot_index(slots: &[Value], obj: u16, idx: u16, span: Span) -> VResult<Value> {
     // The caller has already run the uninit checks in generic order; this
-    // helper only avoids the Rc clones.
+    // helper only avoids cloning the operands.
     let objv = &slots[obj as usize];
     let idxv = &slots[idx as usize];
-    match (objv, idxv) {
-        (Value::List(items), iv) if iv.as_i64().is_some() => {
-            let items = items.borrow();
-            let i = iv.check_index(items.len(), span)?;
-            Ok(items[i].clone())
-        }
-        _ => {
-            let o2 = objv.clone();
-            let i2 = idxv.clone();
-            fast_index(&o2, &i2, span)
-        }
+    if objv.is_list_cell() && idxv.as_i64().is_some() {
+        return objv
+            .with_list(|items| {
+                let i = idxv.check_index(items.len(), span)?;
+                Ok(items[i].clone())
+            })
+            .expect("is_list_cell checked");
     }
+    fast_index(objv, idxv, span)
 }
 
 
 #[inline]
 fn fast_index(obj: &Value, idx: &Value, span: Span) -> VResult<Value> {
-    match (obj, idx) {
-        (Value::List(items), i) if i.as_i64().is_some() => {
-            let items = items.borrow();
-            let i = i.check_index(items.len(), span)?;
-            Ok(items[i].clone())
-        }
-        _ => value::index_value(obj, idx, span),
+    if obj.is_list_cell() && idx.as_i64().is_some() {
+        return obj
+            .with_list(|items| {
+                let i = idx.check_index(items.len(), span)?;
+                Ok(items[i].clone())
+            })
+            .expect("is_list_cell checked");
     }
+    value::index_value(obj, idx, span)
 }
 
 /// Scalar fast path shared by the VM and the fused slot ops: `None` means
@@ -1179,13 +1177,14 @@ fn scalar_binop(
     span: Span,
 ) -> Option<VResult<Value>> {
     use crate::ast::BinOp as B;
-    Some(match (l, r) {
-        (Value::Float(x), Value::Float(y)) => match op {
+    if l.is_double() && r.is_double() {
+        let (x, y) = (l.double_bits(), r.double_bits());
+        return Some(match op {
             B::Add => Ok(Value::Float(x + y)),
             B::Sub => Ok(Value::Float(x - y)),
             B::Mul => Ok(Value::Float(x * y)),
             B::Div => {
-                if *y == 0.0 {
+                if y == 0.0 {
                     return Some(err(
                         ErrorKind::ZeroDivision,
                         span,
@@ -1194,22 +1193,25 @@ fn scalar_binop(
                 }
                 Ok(Value::Float(x / y))
             }
-            B::Lt => Ok(Value::Bool(lt_f64(*x, *y))),
-            B::Le => Ok(Value::Bool(le_f64(*x, *y))),
-            B::Gt => Ok(Value::Bool(lt_f64(*y, *x))),
-            B::Ge => Ok(Value::Bool(le_f64(*y, *x))),
+            B::Lt => Ok(Value::Bool(lt_f64(x, y))),
+            B::Le => Ok(Value::Bool(le_f64(x, y))),
+            B::Gt => Ok(Value::Bool(lt_f64(y, x))),
+            B::Ge => Ok(Value::Bool(le_f64(y, x))),
             _ => return None,
-        },
-        (Value::Int(x), Value::Int(y)) => match op {
-            B::Add => match x.checked_add(*y) {
+        });
+    }
+    if l.is_imm_int() && r.is_imm_int() {
+        let (x, y) = (l.imm_int_bits(), r.imm_int_bits());
+        return Some(match op {
+            B::Add => match x.checked_add(y) {
                 Some(v) => Ok(Value::Int(v)),
                 None => err(ErrorKind::Overflow, span, "integer overflow in '+'"),
             },
-            B::Sub => match x.checked_sub(*y) {
+            B::Sub => match x.checked_sub(y) {
                 Some(v) => Ok(Value::Int(v)),
                 None => err(ErrorKind::Overflow, span, "integer overflow in '-'"),
             },
-            B::Mul => match x.checked_mul(*y) {
+            B::Mul => match x.checked_mul(y) {
                 Some(v) => Ok(Value::Int(v)),
                 None => err(ErrorKind::Overflow, span, "integer overflow in '*'"),
             },
@@ -1220,9 +1222,9 @@ fn scalar_binop(
             B::Eq => Ok(Value::Bool(x == y)),
             B::Ne => Ok(Value::Bool(x != y)),
             _ => return None,
-        },
-        _ => return None,
-    })
+        });
+    }
+    None
 }
 
 /// Fused CmpLocalJump opcode -> BinOp (0 Lt, 1 Gt, 2 Le, 3 Ge).

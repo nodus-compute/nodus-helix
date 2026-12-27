@@ -86,15 +86,19 @@ pub fn call(
         );
     }
     match id {
-        BuiltinId::Len => match &args[0] {
-            Value::List(items) => Ok(Value::Int(items.borrow().len() as i64)),
-            Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
-            other => err(
-                ErrorKind::Type,
-                span,
-                format!("len() expects a list or str, got {}", other.type_name()),
-            ),
-        },
+        BuiltinId::Len => {
+            if let Some(n) = args[0].with_list(|items| items.len() as i64) {
+                Ok(Value::Int(n))
+            } else if let Some(n) = args[0].with_str(|s| s.chars().count() as i64) {
+                Ok(Value::Int(n))
+            } else {
+                err(
+                    ErrorKind::Type,
+                    span,
+                    format!("len() expects a list or str, got {}", args[0].type_name()),
+                )
+            }
+        }
         BuiltinId::Print => {
             let line = args
                 .iter()
