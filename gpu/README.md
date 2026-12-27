@@ -1,8 +1,10 @@
 # Stage 6 — GPU differential runs (pilot kernels vs the Helix VM)
 
-**Status: prepared, not yet run.** The Lambda box (RTX 6000) was unreachable
-when this kit was written (ssh timeout, 100% packet loss). `gpu/differential.sh`
-runs the whole check in one command once the box is back.
+**Status: RUN — PASSED.** The original box (68.209.104.183) was terminated on cost
+grounds; the Captain provided a replacement (RTX A6000, ubuntu@68.209.104.245,
+torch 2.7.0 / triton 3.3.0 / CUDA 12.8). `gpu/differential.sh` ran there on
+2026-12-27: fixed input AND a 4096-element seeded-random round (seed 20261227)
+both **byte-identical** to the Helix VM reference.
 
 ## What is claimed here — and what is not
 
