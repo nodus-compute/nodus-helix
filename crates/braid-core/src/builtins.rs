@@ -1,0 +1,192 @@
+//! Builtins. Kept deliberately small: `print` is the I/O surface; the math
+//! helpers exist because the kernel corpus needs them (softmax needs `exp`,
+//! contracts need `len`). Both backends call these directly.
+
+use crate::error::{err, ErrorKind};
+use crate::span::Span;
+use crate::value::Value;
+use std::cell::RefCell;
+use std::fmt::Write as _;
+use std::rc::Rc;
+
+/// Shared print sink; both backends route `print` through one of these so
+/// their stdout bytes match exactly.
+pub type SharedSink = Rc<RefCell<dyn FnMut(&str)>>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltinId {
+    Len,
+    Print,
+    Min,
+    Max,
+    Abs,
+    Exp,
+    Log,
+    Sqrt,
+}
+
+pub const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
+    ("len", BuiltinId::Len),
+    ("print", BuiltinId::Print),
+    ("min", BuiltinId::Min),
+    ("max", BuiltinId::Max),
+    ("abs", BuiltinId::Abs),
+    ("exp", BuiltinId::Exp),
+    ("log", BuiltinId::Log),
+    ("sqrt", BuiltinId::Sqrt),
+];
+
+pub fn lookup(name: &str) -> Option<BuiltinId> {
+    BUILTIN_NAMES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, id)| *id)
+}
+
+pub fn name_of(id: BuiltinId) -> &'static str {
+    BUILTIN_NAMES
+        .iter()
+        .find(|(_, i)| *i == id)
+        .map(|(n, _)| *n)
+        .unwrap()
+}
+
+/// Arity constraint for a builtin (print is variadic).
+pub fn arity_of(id: BuiltinId) -> (usize, usize) {
+    match id {
+        BuiltinId::Print => (0, usize::MAX),
+        BuiltinId::Len => (1, 1),
+        BuiltinId::Min | BuiltinId::Max | BuiltinId::Abs => (2, 2),
+        BuiltinId::Exp | BuiltinId::Log | BuiltinId::Sqrt => (1, 1),
+    }
+}
+
+/// Output sink shared by both backends so stdout bytes match exactly.
+/// (See `SharedSink` above.)
+
+pub fn call(
+    id: BuiltinId,
+    args: &[Value],
+    span: Span,
+    sink: &SharedSink,
+) -> Result<Value, crate::error::BraidError> {
+    let (lo, hi) = arity_of(id);
+    if args.len() < lo || args.len() > hi {
+        let name = name_of(id);
+        let expected = if lo == hi {
+            format!("{lo}")
+        } else {
+            format!("at least {lo}")
+        };
+        return err(
+            ErrorKind::Type,
+            span,
+            format!("{name}() takes {expected} argument(s), found {}", args.len()),
+        );
+    }
+    match id {
+        BuiltinId::Len => match &args[0] {
+            Value::List(items) => Ok(Value::Int(items.borrow().len() as i64)),
+            Value::Str(s) => Ok(Value::Int(s.chars().count() as i64)),
+            other => err(
+                ErrorKind::Type,
+                span,
+                format!("len() expects a list or str, got {}", other.type_name()),
+            ),
+        },
+        BuiltinId::Print => {
+            let line = args
+                .iter()
+                .map(crate::value::format_value)
+                .collect::<Vec<_>>()
+                .join(" ");
+            (sink.borrow_mut())(&format!("{line}\n"));
+            Ok(Value::None)
+        }
+        BuiltinId::Min => min_max(args, span, true),
+        BuiltinId::Max => min_max(args, span, false),
+        BuiltinId::Abs => match args[0].as_i64() {
+            Some(i) => match i.checked_abs() {
+                Some(r) => Ok(Value::Int(r)),
+                None => err(ErrorKind::Overflow, span, "integer overflow in abs()"),
+            },
+            None => match args[0].as_f64() {
+                Some(x) => Ok(Value::Float(x.abs())),
+                None => err(
+                    ErrorKind::Type,
+                    span,
+                    format!("abs() expects a number, got {}", args[0].type_name()),
+                ),
+            },
+        },
+        BuiltinId::Exp => match args[0].as_f64() {
+            Some(x) => {
+                let r = x.exp();
+                if r.is_infinite() {
+                    return err(ErrorKind::Overflow, span, "math range error in exp()");
+                }
+                Ok(Value::Float(r))
+            }
+            None => err(
+                ErrorKind::Type,
+                span,
+                format!("exp() expects a number, got {}", args[0].type_name()),
+            ),
+        },
+        BuiltinId::Log => match args[0].as_f64() {
+            Some(x) if x <= 0.0 => err(ErrorKind::Type, span, "math domain error in log()"),
+            Some(x) => Ok(Value::Float(x.ln())),
+            None => err(
+                ErrorKind::Type,
+                span,
+                format!("log() expects a number, got {}", args[0].type_name()),
+            ),
+        },
+        BuiltinId::Sqrt => match args[0].as_f64() {
+            Some(x) if x < 0.0 => err(ErrorKind::Type, span, "math domain error in sqrt()"),
+            Some(x) => Ok(Value::Float(x.sqrt())),
+            None => err(
+                ErrorKind::Type,
+                span,
+                format!("sqrt() expects a number, got {}", args[0].type_name()),
+            ),
+        },
+    }
+}
+
+fn min_max(args: &[Value], span: Span, want_min: bool) -> Result<Value, crate::error::BraidError> {
+    let (a, b) = (&args[0], &args[1]);
+    let name = if want_min { "min" } else { "max" };
+    let (x, y) = match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => (x, y),
+        _ => {
+            return err(
+                ErrorKind::Type,
+                span,
+                format!("{}() expects numbers, got {} and {}", name, a.type_name(), b.type_name()),
+            )
+        }
+    };
+    let _ = (x, y);
+    // Integer-exact when both are ints; otherwise float compare. The chosen
+    // operand is returned as-is (so min(1, 2.5) is the int 1, as in Python).
+    let pick_a = if let (Some(xi), Some(yi)) = (a.as_i64(), b.as_i64()) {
+        if want_min {
+            xi <= yi
+        } else {
+            xi >= yi
+        }
+    } else if want_min {
+        x <= y
+    } else {
+        x >= y
+    };
+    Ok(if pick_a { a.clone() } else { b.clone() })
+}
+
+/// Format a value the way the disassembler and error messages show it.
+pub fn debug_value(v: &Value) -> String {
+    let mut s = String::new();
+    let _ = write!(s, "{}", crate::value::format_repr(v));
+    s
+}

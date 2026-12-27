@@ -1,0 +1,21 @@
+//! Braid core: lexer, parser, contracts, tree-walking evaluator, bytecode
+//! compiler, and stack VM. One AST, two backends, one set of value semantics.
+
+pub mod ast;
+pub mod builtins;
+pub mod compile;
+pub mod dis;
+pub mod error;
+pub mod interp;
+pub mod lexer;
+pub mod mutate;
+pub mod parser;
+pub mod program;
+pub mod span;
+pub mod token;
+pub mod value;
+pub mod vm;
+
+pub use error::{BraidError, ClauseKind, ErrorKind};
+pub use interp::Limits;
+pub use program::{disassemble, run_program_ast, run_source, Backend};

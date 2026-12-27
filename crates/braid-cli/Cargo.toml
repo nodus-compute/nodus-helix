@@ -1,0 +1,13 @@
+[package]
+name = "braid-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The `braid` command: run, run --vm, dis."
+
+[[bin]]
+name = "braid"
+path = "src/main.rs"
+
+[dependencies]
+braid-core = { path = "../braid-core" }
