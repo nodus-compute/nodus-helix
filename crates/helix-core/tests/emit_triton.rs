@@ -4,6 +4,8 @@
 //! reason, and the committed gpu/emitted files are exactly what the emitter
 //! produces.
 
+mod common;
+
 use helix_core::emit::EmitError;
 use helix_core::emit_triton::{emit_triton, validate_triton, TRITON_BOUNDARY_HEADER};
 
@@ -45,6 +47,26 @@ fn validator_rejects_tampered_output() {
     assert!(validate_triton(&good.replace("def relu_kernel(", "def relu_kernel((")).is_err());
     assert!(validate_triton(&good.replace(TRITON_BOUNDARY_HEADER, "# no header")).is_err());
     assert!(validate_triton(&good.replace("sys.exit(main())", "pass")).is_err());
+}
+
+#[test]
+fn committed_references_match_the_vm_on_the_committed_inputs() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
+    for kernel in ["relu", "dot", "softmax", "matmul"] {
+        for case in ["fixed", "random"] {
+            let driver = std::fs::read_to_string(format!(
+                "{dir}/gpu/triton_inputs/{kernel}_{case}.hx"
+            ))
+            .unwrap_or_else(|e| panic!("{kernel}_{case}.hx: {e}"));
+            let expected = std::fs::read_to_string(format!(
+                "{dir}/gpu/reference/{kernel}_triton_{case}.expected"
+            ))
+            .unwrap_or_else(|e| panic!("{kernel}_{case}.expected: {e}"));
+            let out = common::run_backend(&driver, helix_core::Backend::Vm)
+                .unwrap_or_else(|e| panic!("{kernel}_{case}: {e}"));
+            assert_eq!(out, expected, "{kernel}_{case}: reference is stale");
+        }
+    }
 }
 
 #[test]
