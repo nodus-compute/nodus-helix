@@ -451,10 +451,10 @@ pub fn bump_first_zero_init_inside_if(kernel: &mut FunctionDef, name: &str) -> R
                     for arm in arms.iter_mut() {
                         for j in 0..arm.body.len() {
                             let hit = match &mut arm.body[j] {
-                                Stmt::Assign { target, value, .. } => target == name,
+                                Stmt::Assign { target, .. } => target == name,
                                 // `out[i] = 0.0` is an index assignment whose
                                 // target object is the name.
-                                Stmt::IndexAssign { obj, value, .. } => {
+                                Stmt::IndexAssign { obj, .. } => {
                                     matches!(obj, Expr::Name { name: n, .. } if n == name)
                                 }
                                 _ => false,

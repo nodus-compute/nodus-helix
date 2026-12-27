@@ -1,6 +1,6 @@
 //! Bytecode compiler: AST → chunks for the stack VM.
 //!
-//! The instruction set is deliberately small (34 opcodes). Contract clauses
+//! The instruction set is deliberately small (36 opcodes). Contract clauses
 //! compile into their own chunks, executed in a prologue (`requires`) and at
 //! every `Ret` (`ensures`), so the VM enforces exactly what the evaluator
 //! enforces, at exactly the same program points, with the same error spans.
