@@ -57,9 +57,14 @@ without a label is treated as L0.
    eliminates it.
 7. **External effects.** `print`, timing, and anything non-deterministic
    are outside every static rung; they are runtime-only forever.
-8. **No execution path from emitted IR yet.** Helix emits MLIR text; it
-   does not compile, run, or GPU-execute it. No claim in this repo may
-   imply otherwise.
+8. **Emitted GPU kernels: elementwise only for bit-exactness.** Helix
+   emits MLIR text (not compiled or run) and, since N2, Triton kernels for
+   four fp64 templates (elementwise, dot, softmax, matmul) that execute on
+   a GPU box in `gpu/triton_differential.sh`. The byte-identical claim
+   covers the elementwise kernel only; reduction kernels reorder
+   floating-point adds on the GPU and are compared with a tolerance, never
+   claimed byte-identical. Contracts are checked host-side by `helix run`,
+   never on the GPU. No claim in this repo may imply otherwise.
 9. **Labels are as good as their gate.** The honesty of L1/L2 labels is
    enforced by tests in this repo; if a test is deleted, the label is
    unaudited. The mutation harness is the canary.

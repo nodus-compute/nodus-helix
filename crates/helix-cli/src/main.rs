@@ -70,6 +70,9 @@ const USAGE: &str = "usage:
   helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM)
   helix check [--json] <file.hx>  static contract discharge (Z3): VERIFIED / CHECKED / UNSUPPORTED
   helix dis <file.hx>           print the compiled bytecode
+  helix emit [--triton] <file.hx>
+                                emit MLIR (scalar i64 fragment) or Triton
+                                (elementwise/reduction fp64 kernels)
   helix bench [--warmup N] [--runs N] [--only <substr>]
                                 regenerate the benchmark tables
   helix --help                   show this help";
@@ -181,16 +184,34 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             }
         }
         "emit" => {
-            let file = match it.next() {
-                Some(f) => f.clone(),
+            let mut triton = false;
+            let mut file: Option<String> = None;
+            while let Some(arg) = it.next() {
+                match arg.as_str() {
+                    "--triton" => triton = true,
+                    other if other.starts_with("--") => {
+                        return Err(CliError::Usage(format!("unknown flag '{other}' for emit")))
+                    }
+                    other => {
+                        if file.is_some() {
+                            return Err(CliError::Usage("emit: expected exactly one file".into()));
+                        }
+                        file = Some(other.to_string());
+                    }
+                }
+            }
+            let file = match file {
+                Some(f) => f,
                 None => return Err(CliError::Usage("emit: missing file".into())),
             };
-            if it.next().is_some() {
-                return Err(CliError::Usage("emit: expected exactly one file".into()));
-            }
             let src = std::fs::read_to_string(&file)
                 .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
-            match helix_core::emit::emit_mlir(&src) {
+            let result = if triton {
+                helix_core::emit_triton::emit_triton(&src)
+            } else {
+                helix_core::emit::emit_mlir(&src)
+            };
+            match result {
                 Ok(text) => {
                     print!("{text}");
                     Ok(())
@@ -201,6 +222,9 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 Err(EmitError::Boundary { function, reason }) => Err(CliError::Emit(format!(
                     "emit boundary: function '{function}': {reason}"
                 ))),
+                Err(EmitError::Validation(reason)) => {
+                    Err(CliError::Emit(format!("emit validation: {reason}")))
+                }
             }
         }
         other => Err(CliError::Usage(format!("unknown command '{other}'"))),

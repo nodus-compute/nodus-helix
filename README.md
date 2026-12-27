@@ -438,6 +438,14 @@ Design notes:
 
 Verification: the emitted module parses and canonicalizes under LLVM's `mlir-opt` — e.g. the emitted `clamp` reduces to the canonical `arith.maxsi`/`arith.minsi` idiom. Emission shares the evaluator's parser and scope rule (`collect_assigned_names`), so what is emitted is the same fragment the Lean refinement (stage 3) machine-checks; loops sit outside both boundaries by design.
 
+## Triton emission (declared boundary, N2)
+
+`helix emit --triton <file.hx>` lowers the four shipped kernel templates to Triton (Python) kernels plus a small driver, consuming the same parsed AST that feeds the MLIR emitter. The emitted file carries its own boundary header, and the structural validator (`validate_triton`) checks the output before it is printed: boundary header, `@triton.jit` kernel signature, `tl.load`/`tl.store`/`mask` skeleton, balanced delimiters, no dynamic-execution constructs, and the driver entry point.
+
+* **Inside** (emitted): elementwise kernels over fp64 lists (`out = [0.0] * n; while i < n: out[i] = <expr of xs[i]>`, including an `if`/`else` per element — `relu`); dot-product reductions (`acc = 0.0; while i < n: acc = acc + a[i] * b[i]` — `dot`); softmax (max scan, `sum exp(x - m)`, then `exp(x - m) / s`); matmul (the triple loop over `A[r][k] * B[k][c]`).
+* **Outside** (rejected with a named reason): scalar/control-flow functions (`clamp`, `bsearch`), integer kernels, user calls, and anything that is not one of the four templates. Contracts are checked host-side by `helix run`, never on the GPU, and are not emitted.
+* **Claim under test** (`gpu/triton_differential.sh`, run on the GPU box): the emitted elementwise kernel's output is **byte-identical** to the Helix VM reference on the same input (IEEE-754 elementwise fp64 ops are exact and deterministic); the emitted reduction kernels are compared with a **tolerance** (max relative error < 1e-12) and are never claimed byte-identical, because GPU tree-reductions reorder floating-point adds. The committed `gpu/emitted/*.py` files are exactly what `helix emit --triton` produces (a test enforces it), and the reference outputs are captured from `helix run --vm` on the same inputs.
+
 ## Grammar
 
 Informal EBNF; `+`/`*` are repetition as usual. Indentation defines blocks; tabs in indentation are rejected.
@@ -507,7 +515,7 @@ Out of scope by design, listed here so nobody has to guess:
 
 * **No static discharge beyond the fragment.** `helix check` proves what the bounded fragment covers and labels the rest CHECKED or UNSUPPORTED with reasons; nothing outside a Z3 `unsat` is ever called verified. Runtime checking is never removed.
 * **No machine-checked refinement beyond the loop-free fragment.** Evaluator/VM agreement is differential-tested on the whole language; the Lean development (proofs/lean, no `sorry`) refines the *loop-free* fragment only—skip, assignment, sequencing, if/else over i64 — and provably catches an injected compiler bug. Loops are outside the L3 boundary by declaration, not by silence. (THREAT_MODEL.md, "Known holes" #5.)
-* **No GPU execution, and no native codegen.** `helix emit` produces MLIR *text* inside a declared boundary (L4): nothing compiles, runs, or GPU-executes it yet. The emitter is trusted tooling with a stated boundary, not a verified backend. (THREAT_MODEL.md, "Known holes" #8.)
+* **No GPU execution of the MLIR text, and no bit-exact claim for GPU reductions.** `helix emit` produces MLIR *text* inside a declared boundary (L4): nothing compiles or runs that MLIR yet. `helix emit --triton` (N2) emits Triton kernels for four fp64 templates that do run on a GPU box (`gpu/triton_differential.sh`); the byte-identical claim covers the elementwise kernel only, while reduction kernels (dot, softmax, matmul) reorder floating-point adds on the GPU and are compared with a tolerance. Contracts are checked host-side by `helix run`, never on the GPU. Both emitters are trusted tooling with stated boundaries, not verified backends. (THREAT_MODEL.md, "Known holes" #8.)
 * **No performance claims beyond the measured tables.** The benchmark section above states exactly what was measured, on what machine, under what contention; the VM beats the tree-walking evaluator by the published ratios and sits at parity with CPython on dot while trailing on matmul and softmax. No claim outruns its table.
 * **No ownership system**, no borrow checking, no concurrency.
 * **No package manager, macros, or module system** beyond one file = one module.

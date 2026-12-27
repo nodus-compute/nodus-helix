@@ -34,6 +34,8 @@ pub enum EmitError {
     Syntax(HelixError),
     /// The source parsed but a function sits outside the emit boundary.
     Boundary { function: String, reason: String },
+    /// The emitted text failed the structural validator.
+    Validation(String),
 }
 
 
