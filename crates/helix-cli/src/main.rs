@@ -44,9 +44,12 @@ fn main() -> ExitCode {
             eprintln!("{}", helix_core::error::render_error_full(&err.error, &src, &err.file));
             ExitCode::from(2)
         }
-        Err(CliError::Runtime(err, file)) => {
+        Err(CliError::Runtime(err, file, note)) => {
             let src = std::fs::read_to_string(&file).unwrap_or_default();
             eprintln!("{}", helix_core::error::render_error_full(&err, &src, &file));
+            if let Some(n) = note {
+                eprintln!("{n}");
+            }
             ExitCode::from(1)
         }
         Err(CliError::Emit(msg)) => {
@@ -68,7 +71,7 @@ struct ReportedSyntax {
 enum CliError {
     Usage(String),
     Syntax(ReportedSyntax),
-    Runtime(helix_core::HelixError, String),
+    Runtime(helix_core::HelixError, String, Option<String>),
     Emit(String),
     Io(String),
 }
@@ -222,8 +225,12 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             }
             let src = std::fs::read_to_string(&file)
                 .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
-            match helix_core::program::disassemble(&src) {
+            let (program, report, plan, bounds) = compile_checked(&src, &file)?;
+            let statuses = helix_check::function_statuses(&report, &plan);
+            let bounds_plan = bounds_plan_for(&bounds);
+            match helix_core::disassemble_with_plans(&src, &plan, &bounds_plan, &statuses) {
                 Ok(text) => {
+                    let _ = program;
                     print!("{text}");
                     Ok(())
                 }
@@ -365,7 +372,16 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
                     error: e,
                 }))
             } else {
-                Err(CliError::Runtime(e, file.to_string()))
+                let note = e.contract.as_ref().and_then(|info| {
+                    helix_check::clause_note(
+                        &report,
+                        &plan,
+                        &info.function,
+                        info.clause,
+                        info.ordinal,
+                    )
+                });
+                Err(CliError::Runtime(e, file.to_string(), note))
             }
         }
     }

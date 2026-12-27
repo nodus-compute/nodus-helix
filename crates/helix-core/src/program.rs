@@ -131,3 +131,19 @@ pub fn disassemble(src: &str) -> Result<String, HelixError> {
     let module = compile::compile(&program, src);
     Ok(crate::dis::disassemble_source(&module, src))
 }
+
+/// Compile with the elision plans and return the disassembly listing with
+/// each function's verification status in its header.
+pub fn disassemble_with_plans(
+    src: &str,
+    verified: &crate::verify::VerifiedClauses,
+    bounds: &crate::verify::BoundsElision,
+    statuses: &std::collections::HashMap<String, String>,
+) -> Result<String, HelixError> {
+    let tokens = crate::lexer::lex(src)?;
+    let program = parser::parse(tokens)?;
+    let module = compile::compile_with_plans(&program, src, verified, bounds);
+    Ok(crate::dis::disassemble_source_with_status(
+        &module, src, statuses,
+    ))
+}

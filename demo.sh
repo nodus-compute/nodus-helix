@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
 # Helix end-to-end demo: every verification rung, honestly labeled.
 #
+# Verification is the compiler's default: helix run / bench / build run the
+# Z3 discharge pass at compile time, print the per-clause rung report, and
+# compile VERIFIED, total clauses out of the runtime checks.
+#
 #   L1 runtime-checked   helix run / helix run --vm / the mutation harness
-#   L2 statically discharged   helix check (Z3)
+#   L2 statically discharged   compile-time Z3 discharge + helix check
 #   L3 proof-assistant-refined   proofs/lean (Lean 4, no sorry)
 #   L4 backend-trust boundary declared   helix emit (MLIR)
 #
@@ -26,22 +30,22 @@ HELIX() { cargo run -q -p helix-cli -- "$@"; }
 
 step() { printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 
-step "1/7  L1 runtime floor — the evaluator runs the kernel, contracts enforced"
+step "1/8  L1 runtime floor — the evaluator runs the kernel, contracts enforced"
 HELIX run examples/dot.hx || exit 1
 
-step "2/7  L1 differential agreement — same program on the bytecode VM"
+step "2/8  L1 differential agreement — same program on the bytecode VM"
 HELIX run --vm examples/dot.hx || exit 1
 
-step "3/7  the compiler's view — helix dis (bytecode listing)"
+step "3/8  the compiler's view — helix dis (bytecode listing, verified status in the header)"
 HELIX dis examples/clamp.hx | head -14
 
-step "4/7  L2 static discharge — Z3 labels: VERIFIED / CHECKED / UNSUPPORTED"
+step "4/8  L2 static discharge — Z3 labels: VERIFIED / CHECKED / UNSUPPORTED"
 HELIX check examples/dot.hx || exit 1
 
-step "5/7  L1 honesty gate — the mutation harness (seeded bugs must be caught)"
+step "5/8  L1 honesty gate — the mutation harness (seeded bugs must be caught)"
 cargo test -q -p helix-core --test mutation_harness 2>&1 | tail -2
 
-step "6/7  L3 machine-checked refinement — Lean 4, no sorry, mutant caught"
+step "6/8  L3 machine-checked refinement — Lean 4, no sorry, mutant caught"
 if command -v lake >/dev/null 2>&1; then
   (cd proofs/lean && lake build >/dev/null 2>&1) || { echo "lake build failed"; exit 1; }
   TMP_AX="/tmp/helix-axioms-$$.lean"
@@ -52,7 +56,7 @@ else
   echo "(lake not found — skipping the Lean rung; see proofs/lean/README.md)"
 fi
 
-step "7/7  L4 declared boundary — helix emit, parsed by mlir-opt"
+step "7/8  L4 declared boundary — helix emit, parsed by mlir-opt"
 OUT="/tmp/helix-emit-$$.mlir"
 HELIX emit examples/clamp.hx > "$OUT" || exit 1
 head -9 "$OUT"
@@ -65,5 +69,22 @@ elif [ -x /opt/homebrew/opt/llvm/bin/mlir-opt ]; then
 else
   echo "(mlir-opt not found — emitted file kept at $OUT; parse it with any MLIR toolchain)"
 fi
+
+step "8/8  the language defending its own code — a clause the solver cannot prove stays checked, and the runtime catches the violation"
+BAD="/tmp/helix-unproven-$$.hx"
+cat > "$BAD" <<'HX'
+@requires(n > 0)
+def f(n):
+    return n
+
+print(f(0))
+HX
+echo "-- helix check: the solver cannot prove n > 0 for the call f(0) --"
+HELIX check "$BAD" || true
+echo "-- helix run: the compile log says the clause is kept at runtime; the runtime catches it --"
+HELIX run "$BAD" 2>&1 | tail -6
+RC=${PIPESTATUS[0]}
+echo "(helix run exit code: $RC — the contract violation is the language defending its own code)"
+rm -f "$BAD"
 
 printf '\nDone. Rung meanings: THREAT_MODEL.md. Emitted boundary: the header of the emitted file.\n'

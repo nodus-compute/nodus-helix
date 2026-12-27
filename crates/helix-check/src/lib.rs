@@ -2717,6 +2717,108 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
     }
 }
 
+/// Per-function verification identity for tool output (V3): the clause
+/// counts and the plain-language label shown in `helix dis`, error notes,
+/// and bench headers.
+#[derive(Clone, Debug)]
+pub struct FnStatus {
+    pub name: String,
+    pub verified: usize,
+    pub elided: usize,
+    pub checked: usize,
+    pub unsupported: usize,
+    pub total: usize,
+}
+
+impl FnStatus {
+    /// Plain label: `unchecked (no contracts)`, `VERIFIED 2/2 (elided)`,
+    /// `1/2 VERIFIED (1 elided), 1 kept at runtime`, ...
+    pub fn label(&self) -> String {
+        if self.total == 0 {
+            return "unchecked (no contracts)".to_string();
+        }
+        if self.verified == self.total && self.elided == self.total {
+            return format!("VERIFIED {}/{} (elided)", self.verified, self.total);
+        }
+        if self.verified == 0 {
+            let mut parts = Vec::new();
+            if self.checked > 0 {
+                parts.push(format!("{} CHECKED", self.checked));
+            }
+            if self.unsupported > 0 {
+                parts.push(format!("{} UNSUPPORTED", self.unsupported));
+            }
+            return format!("0/{} VERIFIED, kept at runtime ({})", self.total, parts.join(", "));
+        }
+        let kept = self.total - self.elided;
+        format!(
+            "{}/{} VERIFIED ({} elided), {} kept at runtime",
+            self.verified, self.total, self.elided, kept
+        )
+    }
+}
+
+/// Per-function status map (function name -> label) for tool output.
+pub fn function_statuses(
+    report: &CheckReport,
+    plan: &VerifiedClauses,
+) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for f in &report.functions {
+        let mut st = FnStatus {
+            name: f.name.clone(),
+            verified: 0,
+            elided: 0,
+            checked: 0,
+            unsupported: 0,
+            total: f.clauses.len(),
+        };
+        for c in &f.clauses {
+            match c.status {
+                DischargeStatus::Verified => st.verified += 1,
+                DischargeStatus::Checked { .. } => st.checked += 1,
+                DischargeStatus::Unsupported { .. } => st.unsupported += 1,
+            }
+            if plan.is_verified(&f.name, c.clause, c.ordinal) {
+                st.elided += 1;
+            }
+        }
+        out.insert(f.name.clone(), st.label());
+    }
+    out
+}
+
+/// One-line note for a runtime contract violation: the function's verified
+/// identity and this clause's rung, so the error says what the compiler
+/// knew about the clause that fired.
+pub fn clause_note(
+    report: &CheckReport,
+    plan: &VerifiedClauses,
+    function: &str,
+    kind: ClauseKind,
+    ordinal: usize,
+) -> Option<String> {
+    let f = report.functions.iter().find(|f| f.name == function)?;
+    let statuses = function_statuses(report, plan);
+    let flabel = statuses.get(function)?;
+    let c = f
+        .clauses
+        .iter()
+        .find(|c| c.clause == kind && c.ordinal == ordinal)?;
+    let rung = match &c.status {
+        DischargeStatus::Verified if plan.is_verified(function, kind, ordinal) => {
+            "VERIFIED and elided".to_string()
+        }
+        DischargeStatus::Verified => "VERIFIED but not total, kept at runtime".to_string(),
+        DischargeStatus::Checked { .. } => "CHECKED, kept at runtime".to_string(),
+        DischargeStatus::Unsupported { .. } => "UNSUPPORTED, kept at runtime".to_string(),
+    };
+    Some(format!(
+        "note: '{}' is {}; this clause is {}",
+        function, flabel, rung
+    ))
+}
+
 /// Build the elision plan from a discharge report: only clauses whose
 /// verdict is VERIFIED (Z3 returned unsat for the negated obligation in
 /// this same compile) may have their runtime check compiled out.

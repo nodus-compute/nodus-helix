@@ -17,15 +17,29 @@ use crate::span::SourceMap;
 pub fn disassemble(module: &CompiledModule) -> String {
     // Line resolution needs source text; spans are absolute byte offsets, so
     // the caller supplies the source via `disassemble_source`.
-    dis_chunks(module, None)
+    dis_chunks(module, None, None)
 }
 
 /// Disassemble with source lines resolved (preferred output).
 pub fn disassemble_source(module: &CompiledModule, src: &str) -> String {
-    dis_chunks(module, Some(src))
+    dis_chunks(module, Some(src), None)
 }
 
-fn dis_chunks(module: &CompiledModule, src: Option<&str>) -> String {
+/// Disassemble with each function's verification status shown in its header
+/// (`== fn dot (3 locals) [1/2 VERIFIED (1 elided), 1 kept at runtime] ==`).
+pub fn disassemble_source_with_status(
+    module: &CompiledModule,
+    src: &str,
+    statuses: &std::collections::HashMap<String, String>,
+) -> String {
+    dis_chunks(module, Some(src), Some(statuses))
+}
+
+fn dis_chunks(
+    module: &CompiledModule,
+    src: Option<&str>,
+    statuses: Option<&std::collections::HashMap<String, String>>,
+) -> String {
     let mut out = String::new();
     let map = src.map(SourceMap::new);
     let line_of = |span: crate::span::Span| -> Option<usize> {
@@ -37,7 +51,14 @@ fn dis_chunks(module: &CompiledModule, src: Option<&str>) -> String {
         out.push_str(&render_chunk(main, &line_of));
     }
     for proto in &module.funcs {
-        out.push_str(&chunk_header(&proto.body, &format!("fn {}", proto.name)));
+        let status = statuses
+            .and_then(|m| m.get(&proto.name))
+            .map(|s| format!(" [{s}]"))
+            .unwrap_or_default();
+        out.push_str(&chunk_header(
+            &proto.body,
+            &format!("fn {}{}", proto.name, status),
+        ));
         out.push_str(&render_chunk(&proto.body, &line_of));
         for contract in &proto.contracts {
             let name = format!(

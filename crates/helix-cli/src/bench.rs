@@ -354,6 +354,7 @@ pub fn run_bench(
     // build the elision plan (VERIFIED clauses lose their runtime checks).
     let mut plans: Vec<VerifiedClauses> = Vec::with_capacity(selected.len());
     let mut bounds_plans: Vec<BoundsElision> = Vec::with_capacity(selected.len());
+    let mut statuses: Vec<String> = Vec::with_capacity(selected.len());
     for (name, src) in &selected {
         let program = parse_src(src);
         let report = helix_check::check_program(&program, src);
@@ -374,6 +375,17 @@ pub fn run_bench(
         eprintln!("== {name} ==");
         eprint!("{}", helix_check::render_compile_log(&report, src, &plan));
         eprint!("{}", bounds_report.render());
+        let fstatus = helix_check::function_statuses(&report, &plan);
+        let mut labels: Vec<String> = fstatus
+            .iter()
+            .map(|(f, s)| format!("{f}: {s}"))
+            .collect();
+        labels.sort();
+        statuses.push(if labels.is_empty() {
+            "unchecked (no contracts)".to_string()
+        } else {
+            labels.join("; ")
+        });
         plans.push(plan);
         bounds_plans.push(bounds);
     }
@@ -559,9 +571,10 @@ pub fn run_bench(
     report.push_str(
         "_All four columns run the kernel body without contract evaluation;\ncontract costs are measured separately below._\n\n",
     );
-    report.push_str("| kernel | Helix evaluator | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython |\n");
-    report.push_str("|---|---|---|---|---|---|\n");
-    for r in rows.iter().filter(|r| r.name.contains("scaled")) {
+    report.push_str("| kernel | verification | Helix evaluator | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython |\n");
+    report.push_str("|---|---|---|---|---|---|---|\n");
+    for (ri, r) in rows.iter().enumerate().filter(|(_, r)| r.name.contains("scaled")) {
+        let vstatus = &statuses[ri];
         let py = r.py_us.map(|v| format!("{:.1} µs", v)).unwrap_or_else(|| "—".into());
         let np = r
             .numpy_us
@@ -573,8 +586,9 @@ pub fn run_bench(
             None => "—".into(),
         };
         report.push_str(&format!(
-            "| {} | {:.1} [{:.1}–{:.1}] µs | {:.1} [{:.1}–{:.1}] µs | {} | {} | {} |\n",
+            "| {} | {} | {:.1} [{:.1}–{:.1}] µs | {:.1} [{:.1}–{:.1}] µs | {} | {} | {} |\n",
             r.name,
+            vstatus,
             r.eval_us, r.eval_iqr.0, r.eval_iqr.1,
             r.vm_us, r.vm_iqr.0, r.vm_iqr.1,
             py, np, ratio
@@ -583,26 +597,35 @@ pub fn run_bench(
 
     // Toy drivers: the full example files as shipped.
     report.push_str("\n### Example drivers as shipped (toy sizes)\n\n");
-    report.push_str("| kernel | Helix evaluator | Helix VM | VM speedup over evaluator |\n");
-    report.push_str("|---|---|---|---|\n");
-    for r in rows.iter().filter(|r| !r.name.contains("scaled")) {
+    report.push_str("| kernel | verification | Helix evaluator | Helix VM | VM speedup over evaluator |\n");
+    report.push_str("|---|---|---|---|---|\n");
+    for (ri, r) in rows.iter().enumerate().filter(|(_, r)| !r.name.contains("scaled")) {
+        let speedup = if r.vm_us > 0.0 {
+            format!("{:.2}×", r.eval_us / r.vm_us)
+        } else {
+            "—".to_string()
+        };
         report.push_str(&format!(
-            "| {} | {:.1} [{:.1}–{:.1}] µs | {:.1} [{:.1}–{:.1}] µs | {:.2}× |\n",
+            "| {} | {} | {:.1} [{:.1}–{:.1}] µs | {:.1} [{:.1}–{:.1}] µs | {} |\n",
             r.name,
+            statuses[ri],
             r.eval_us, r.eval_iqr.0, r.eval_iqr.1,
             r.vm_us, r.vm_iqr.0, r.vm_iqr.1,
-            r.eval_us / r.vm_us
+            speedup
         ));
     }
 
     // Contract overhead, isolated.
     report.push_str("\n### Contract overhead, isolated (default compile: VERIFIED clauses elided by the Z3 discharge; CHECKED/UNSUPPORTED kept at runtime; compared against the same binary with clauses stripped from the AST)\n\n");
-    report.push_str("| kernel | evaluator with / without | VM with / without | overhead evaluator | overhead VM |\n");
-    report.push_str("|---|---|---|---|---|\n");
-    for r in &rows {
+    report.push_str("| kernel | verification | evaluator with / without | VM with / without | overhead evaluator | overhead VM |\n");
+    report.push_str("|---|---|---|---|---|---|\n");
+    for (ri, r) in rows.iter().enumerate() {
         match (r.eval_contracted_us, r.vm_contracted_us) {
             (Some(ec), Some(vc)) => {
                 let pct = |c: f64, nc: f64| -> String {
+                    if nc <= 0.0 {
+                        return "—".to_string();
+                    }
                     let p = (c / nc - 1.0) * 100.0;
                     if p < 0.0 {
                         "within noise".to_string()
@@ -611,8 +634,9 @@ pub fn run_bench(
                     }
                 };
                 report.push_str(&format!(
-                    "| {} | {:.1} / {:.1} µs | {:.1} / {:.1} µs | {} | {} |\n",
+                    "| {} | {} | {:.1} / {:.1} µs | {:.1} / {:.1} µs | {} | {} |\n",
                     r.name,
+                    statuses[ri],
                     ec,
                     r.eval_nc_us,
                     vc,
@@ -623,8 +647,9 @@ pub fn run_bench(
             }
             _ => {
                 report.push_str(&format!(
-                    "| {} | (not runnable within the 50M step budget at this size) | — | — | — |\n",
-                    r.name
+                    "| {} | {} | (not runnable within the 50M step budget at this size) | — | — | — |\n",
+                    r.name,
+                    statuses[ri]
                 ));
             }
         }
