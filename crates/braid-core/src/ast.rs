@@ -142,6 +142,7 @@ pub enum Expr {
     Int { value: i64, span: Span },
     Float { value: f64, span: Span },
     Bool { value: bool, span: Span },
+    None_ { span: Span },
     Str { value: String, span: Span },
     Name { name: String, span: Span },
     List { items: Vec<Expr>, span: Span },
@@ -167,6 +168,7 @@ impl Expr {
             Expr::Int { span, .. }
             | Expr::Float { span, .. }
             | Expr::Bool { span, .. }
+            | Expr::None_ { span }
             | Expr::Str { span, .. }
             | Expr::Name { span, .. }
             | Expr::List { span, .. }
@@ -187,6 +189,7 @@ impl Expr {
             Expr::Int { .. }
             | Expr::Float { .. }
             | Expr::Bool { .. }
+            | Expr::None_ { .. }
             | Expr::Str { .. }
             | Expr::Name { .. }
             | Expr::Old { .. } => Vec::new(),
@@ -273,6 +276,7 @@ fn collect_expr(expr: &Expr, names: &mut BTreeSet<String>) {
         Expr::Int { .. }
         | Expr::Float { .. }
         | Expr::Bool { .. }
+        | Expr::None_ { .. }
         | Expr::Str { .. }
         | Expr::Name { .. }
         | Expr::Old { .. } => {}

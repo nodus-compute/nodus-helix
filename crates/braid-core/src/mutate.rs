@@ -142,8 +142,8 @@ fn walk_expr_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> bool) -> bool
         return true;
     }
     match expr {
-        Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::Str { .. }
-        | Expr::Name { .. } | Expr::Old { .. } => false,
+        Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::None_ { .. }
+        | Expr::Str { .. } | Expr::Name { .. } | Expr::Old { .. } => false,
         Expr::List { items, .. } => {
             for item in items {
                 if walk_expr_mut(item, f) {

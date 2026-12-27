@@ -1,0 +1,167 @@
+//! Differential tests: the bytecode VM must behave exactly like the
+//! tree-walking evaluator — same stdout bytes, same errors, byte-identical
+//! diagnostics — across a corpus covering every language feature, every
+//! contract mechanism, and every example kernel.
+
+mod common;
+
+use braid_core::{disassemble, Backend};
+use common::run_backend;
+
+const CORPUS: &[&str] = &[
+    // Arithmetic, precedence, division semantics.
+    "print(1 + 2 * 3 - 4 // 2)\nprint(7 / 2)\nprint(-7 // 2)\nprint(-7 % 3)\nprint(2.5 * 4 + 0.5)\n",
+    // Unary and comparison.
+    "print(-3 + 1)\nprint(3 > 2)\nprint(3 <= 3)\nprint(2 == 2.0)\nprint(True == 1)\nprint(1 != 2)\n",
+    // Booleans and short-circuit (including division guarded by `and`).
+    "n = 0\nprint(n != 0 and 10 / n > 1)\nprint(True and False)\nprint(False or True)\nprint(not False)\nprint(1 > 2 implies 2 > 1)\n",
+    // Strict bool errors.
+    "if 1:\n    pass\n",
+    "x = 1 and 2\n",
+    // If/elif/else.
+    "x = 7\nif x < 5:\n    print(\"low\")\nelif x == 7:\n    print(\"seven\")\nelse:\n    print(\"high\")\n",
+    // While with early return.
+    "def first_neg(xs):\n    i = 0\n    while i < len(xs):\n        if xs[i] < 0:\n            return xs[i]\n        i = i + 1\n    return None\n\nprint(first_neg([1, -2, 3]))\nprint(first_neg([1, 2]))\n",
+    // Lists: literals, indexing, index assignment, concat, replication.
+    "xs = [1, 2, 3]\nxs[0] = 10\nprint(xs)\nprint(xs + [4])\nprint([0] * 3)\nprint(len([]))\nprint([1.5])\n",
+    // Bounds errors.
+    "xs = [1]\nprint(xs[1])\n",
+    "xs = [1]\nxs[5] = 0\n",
+    // Zero division.
+    "print(1 / 0)\n",
+    "print(5 // (2 - 2))\n",
+    // Overflow.
+    "print(9223372036854775807 + 1)\n",
+    // Strings.
+    "print(\"ab\" + \"cd\")\nprint(len(\"abcd\"))\nprint(\"abc\"[2])\n",
+    // Functions: params, returns, None default, recursion.
+    "def f(a, b):\n    return a * b\n\nprint(f(6, 7))\nprint(f(6))\n",
+    "def fib(n):\n    if n < 2:\n        return n\n    return fib(n - 1) + fib(n - 2)\n\nprint(fib(10))\n",
+    // Name errors.
+    "print(missing)\n",
+    "def f():\n    print(zzz)\n    zzz = 1\n\nf()\n",
+    // Globals read from functions; local writes.
+    "g = 5\n\ndef f():\n    return g + 1\n\nprint(f())\n",
+    // Builtin errors.
+    "print(len(3))\n",
+    "print(sqrt(-1.0))\n",
+    "print(exp(1000.0))\n",
+    "print(min(1, \"a\"))\n",
+    // Functions not first-class; redefinition; call-before-def.
+    "def f():\n    return 1\n\nx = f\n",
+    "def f():\n    return 1\nf = 2\nprint(f)\n",
+    "print(g(1))\n\ndef g(x):\n    return x\n",
+    // Print formatting.
+    "print(1.0)\nprint(1e20)\nprint(1e-5)\nprint(True)\nprint(None)\nprint([1, \"a\", 2.5])\nprint()\n",
+    // Contracts: requires, ensures, old, binders, ordinals.
+    "@requires(n > 0)\ndef f(n):\n    return n\n\nprint(f(0))\n",
+    "@requires(n > 0)\ndef f(n):\n    return n\n\nprint(f(-1))\n",
+    "@ensures(result > 0)\ndef f(n):\n    return 0\n\nprint(f(1))\n",
+    "@requires(len(xs) == n)\n@requires(n >= 0)\n@ensures(result == sum(i, 0, n, xs[i]))\ndef total(xs, n):\n    acc = 0\n    i = 0\n    while i < n:\n        acc = acc + xs[i]\n        i = i + 1\n    return acc\n\nprint(total([1, 2, 3], 3))\nprint(total([1, 2], 3))\n",
+    "@ensures(result == old(x) + x)\ndef f(x):\n    x = x + 1\n    return x\n\nprint(f(1))\n",
+    "@ensures(result == old(x))\ndef f(x):\n    x = x + 1\n    return x\n\nprint(f(1))\n",
+    "@requires(old(x) > 0)\ndef f(x):\n    return x\n\nprint(f(1))\n",
+    "@ensures(old(zz) > 0)\ndef f(x):\n    return x\n\nprint(f(1))\n",
+    "@requires(result > 0)\ndef f(x):\n    return x\n\nprint(f(1))\n",
+    "@requires(forall(i, 0, n, xs[i] >= 0.0))\n@ensures(result == sum(i, 0, n, xs[i]))\ndef total(xs, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + xs[i]\n        i = i + 1\n    return acc\n\nprint(total([1.0, -2.0], 2))\n",
+    "@ensures(result == maxof(i, 0, len(xs), xs[i]))\ndef biggest(xs):\n    best = xs[0]\n    i = 1\n    while i < len(xs):\n        if xs[i] > best:\n            best = xs[i]\n        i = i + 1\n    return best\n\nprint(biggest([3, 9, 2]))\n",
+    "@ensures(result == maxof(i, 0, 0, xs[i]))\ndef f(xs):\n    return 0.0\n\nprint(f([1.0]))\n",
+    // Contract: user calls forbidden.
+    "def h(x):\n    return x\n\n@ensures(result == h(x))\ndef f(x):\n    return x\n\nprint(f(1))\n",
+    // Contract: non-bool condition.
+    "@requires(1)\ndef f(x):\n    return x\n\nprint(f(1))\n",
+    // Contract with a global read.
+    "k = 2.0\n@ensures(result == x * k)\ndef f(x):\n    return x\n\nprint(f(3.0))\n",
+    // Multiple ensures clauses; ordinal numbering.
+    "@ensures(result > 0)\n@ensures(result < 1)\ndef f(x):\n    return x\n\nprint(f(2.0))\n",
+    // Deep snapshot aliasing: old() immune to in-body mutation of lists.
+    "@ensures(result[0] == old(xs)[0])\ndef f(xs):\n    xs[0] = 99\n    return [1]\n\nprint(f([5]))\n",
+    // Index-assignment evaluation order: RHS first.
+    "xs = [1, 2]\nxs[0] = xs[5]\n",
+    "xs = [1, 2]\nxs[9] = xs[0]\n",
+    // Recursion limit, identically on both backends.
+    "def r(n):\n    return r(n + 1)\n\nprint(r(0))\n",
+    // None literal.
+    "print(None)\nx = None\nprint(x == None)\n",
+    // Empty program and pass/whitespace handling.
+    "\n\n\n",
+    "def f():\n    pass\n\nf()\nprint(\"done\")\n",
+    // Comments and blank lines.
+    "# header\nx = 1  # trailing\n\n# blank above\nprint(x)\n",
+];
+
+#[test]
+fn vm_matches_evaluator_on_corpus() {
+    for (i, src) in CORPUS.iter().enumerate() {
+        let interp = run_backend(src, Backend::Interp);
+        let vm = run_backend(src, Backend::Vm);
+        match (&interp, &vm) {
+            (Ok(a), Ok(b)) => {
+                assert_eq!(a, b, "corpus[{i}] outputs differ:\n{src}");
+            }
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "corpus[{i}] errors differ:\n{src}\ninterp: {a}\nvm: {b}");
+                assert!(!a.is_empty());
+            }
+            (Ok(a), Err(b)) => panic!("corpus[{i}] evaluator ok ({a:?}) but VM failed:\n{b}\n{src}"),
+            (Err(a), Ok(b)) => panic!("corpus[{i}] evaluator failed:\n{a}\nbut VM ok ({b:?})\n{src}"),
+        }
+    }
+}
+
+#[test]
+fn vm_matches_evaluator_on_examples() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("examples dir")
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            if p.extension()?.to_str()? == "bra" {
+                Some(p.file_name().unwrap().to_string_lossy().to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    assert!(names.len() >= 6, "expected the six example kernels");
+    for name in &names {
+        let path = format!("{dir}/{name}");
+        let src = std::fs::read_to_string(&path).unwrap();
+        let interp = run_backend(&src, Backend::Interp);
+        let vm = run_backend(&src, Backend::Vm);
+        match (&interp, &vm) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "{name}: outputs differ"),
+            (Err(a), Err(b)) => assert_eq!(a, b, "{name}: errors differ"),
+            _ => panic!("{name}: one backend failed: {interp:?} vs {vm:?}"),
+        }
+        assert!(!interp.unwrap_or_default().trim().is_empty(), "{name}: no output");
+    }
+}
+
+#[test]
+fn disassembly_renders_every_opcode_shape() {
+    let src = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../examples/softmax.bra"
+    ))
+    .unwrap();
+    let text = disassemble(&src).expect("dis");
+    // Module, function, and contract chunks all appear.
+    assert!(text.contains("== <module>"), "{text}");
+    assert!(text.contains("== fn softmax"), "{text}");
+    assert!(text.contains("== contract softmax requires #1"), "{text}");
+    assert!(text.contains("== contract softmax ensures #1"), "{text}");
+    assert!(text.contains("== contract softmax ensures #2"), "{text}");
+    // A representative spread of opcodes with arguments and comments.
+    for op in [
+        "LoadName", "StoreName", "LoadLocal", "StoreLocal", "MakeList", "GetIndex", "SetIndex",
+        "Call", "Jump", "JumpIfFalsePop", "BoolCheck", "Ret", "MakeFunc",
+    ] {
+        assert!(text.contains(op), "missing {op} in disassembly:\n{text}");
+    }
+    // Constants and slot tables render.
+    assert!(text.contains("consts:"), "{text}");
+    assert!(text.contains("slots:"), "{text}");
+    assert!(text.contains("Str \"exp\""), "{text}");
+}

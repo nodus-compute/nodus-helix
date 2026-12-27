@@ -24,7 +24,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Limits {
         Limits {
-            max_call_depth: 256,
+            max_call_depth: 64,
             max_steps: 50_000_000,
         }
     }
@@ -285,6 +285,7 @@ impl<'src> Interp<'src> {
             Expr::Int { value, .. } => Ok(Value::Int(*value)),
             Expr::Float { value, .. } => Ok(Value::Float(*value)),
             Expr::Bool { value, .. } => Ok(Value::Bool(*value)),
+            Expr::None_ { .. } => Ok(Value::None),
             Expr::Str { value, .. } => Ok(Value::Str(value.as_str().into())),
             Expr::Name { name, span } => self.load_name(name, frame, *span),
             Expr::List { items, .. } => {

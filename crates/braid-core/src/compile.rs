@@ -477,6 +477,7 @@ impl FnCompiler {
             Expr::Int { value, span } => self.konst(chunk, Const::Int(*value), *span),
             Expr::Float { value, span } => self.konst(chunk, Const::Float(*value), *span),
             Expr::Bool { value, span } => self.konst(chunk, Const::Bool(*value), *span),
+            Expr::None_ { span } => self.konst(chunk, Const::None, *span),
             Expr::Str { value, span } => self.konst(chunk, Const::Str(value.as_str().into()), *span),
             Expr::Name { name, span } => self.compile_name_load(chunk, name, *span),
             Expr::List { items, span } => {

@@ -16,6 +16,7 @@ pub enum Keyword {
     Not,
     True,
     False,
+    None_,
     Implies,
 }
 
@@ -34,6 +35,7 @@ impl Keyword {
             "not" => Keyword::Not,
             "True" => Keyword::True,
             "False" => Keyword::False,
+            "None" => Keyword::None_,
             "implies" => Keyword::Implies,
             _ => return None,
         })
@@ -53,6 +55,7 @@ impl Keyword {
             Keyword::Not => "not",
             Keyword::True => "True",
             Keyword::False => "False",
+            Keyword::None_ => "None",
             Keyword::Implies => "implies",
         }
     }

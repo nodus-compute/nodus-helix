@@ -145,8 +145,13 @@ impl<'s> Lexer<'s> {
                 Ok(())
             }
             b'\n' => {
+                let nl = self.pos;
                 self.pos += 1;
-                self.emit_newline()
+                if self.bracket_depth == 0 {
+                    self.push(Tok::Newline, Span::new(nl, nl + 1));
+                    self.at_line_start = true;
+                }
+                Ok(())
             }
             b'#' => {
                 // Consume the comment up to (not including) the newline; the

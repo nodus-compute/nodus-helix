@@ -119,7 +119,16 @@ impl Parser {
             Tok::Kw(kw) => match kw {
                 Keyword::If => self.parse_if(),
                 Keyword::While => self.parse_while(),
-                Keyword::Def => self.parse_def(vec![]),
+                Keyword::Def => {
+                    if !top_level {
+                        return err(
+                            ErrorKind::Parse,
+                            self.peek().span,
+                            "nested function definitions are not supported; define functions at the top level",
+                        );
+                    }
+                    self.parse_def(vec![])
+                }
                 Keyword::Return => {
                     let kw_tok = self.bump();
                     if !top_level {
@@ -560,6 +569,7 @@ impl Parser {
             Tok::Str(v) => Ok(Expr::Str { value: v, span: tok.span }),
             Tok::Kw(Keyword::True) => Ok(Expr::Bool { value: true, span: tok.span }),
             Tok::Kw(Keyword::False) => Ok(Expr::Bool { value: false, span: tok.span }),
+            Tok::Kw(Keyword::None_) => Ok(Expr::None_ { span: tok.span }),
             Tok::Ident(name) => {
                 if matches!(self.peek_kind(), Tok::LParen) {
                     self.bump();
