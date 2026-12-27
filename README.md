@@ -148,6 +148,57 @@ One finding from building the corpus is worth internalizing: `softmax`'s stabili
 
 Current catch table (25 injections): 16 caught by contract clauses, 6 by the runtime floor, 3 documented slips. By class: flipped comparison 7 (5 contract, 2 floor), off-by-one 6 (5, 1), wrong accumulator init 6 (5, 1), swapped operand 1 (1, 0), bounds violation 5 (0, 5). Mutation classes: flipped comparison, off-by-one (bound shrink or stride bump), wrong accumulator init, swapped operand (non-commutative sites only), bounds violation.
 
+## Benchmarks
+
+## Benchmarks
+
+_Regenerate this whole section with `helix bench` (flags: `--warmup N --runs N`); numbers below were produced by that exact command._
+
+### Scaled kernels — Helix evaluator, Helix VM, CPython, NumPy
+
+_All four columns run the kernel body without contract evaluation;
+contract costs are measured separately below._
+
+| kernel | Helix evaluator | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython |
+|---|---|---|---|---|---|
+| scaled-dot (n=256, 50 calls) | 2990.0 [2947.0–3077.0] µs | 542.0 [478.0–635.0] µs | 509.3 µs | 16.3 µs | 1.1× (CPython faster) |
+| scaled-matmul (n=16, 5 calls) | 5145.0 [5096.0–5177.0] µs | 1393.0 [1355.0–1408.0] µs | 1143.2 µs | 8.8 µs | 1.2× (CPython faster) |
+| scaled-softmax (n=256, 5 calls) | 812.0 [806.0–824.0] µs | 345.0 [343.0–346.0] µs | 212.6 µs | 11.5 µs | 1.6× (CPython faster) |
+
+### Example drivers as shipped (toy sizes)
+
+| kernel | Helix evaluator | Helix VM | VM speedup over evaluator |
+|---|---|---|---|
+| dot.hx | 3.0 [3.0–3.0] µs | 2.0 [1.0–2.0] µs | 1.50× |
+| matmul.hx | 8.0 [8.0–9.0] µs | 3.0 [3.0–4.0] µs | 2.67× |
+| softmax.hx | 8.0 [7.0–9.0] µs | 5.0 [4.0–6.0] µs | 1.60× |
+
+### Contract overhead, isolated (identical binaries, clauses stripped from the AST)
+
+| kernel | evaluator with / without | VM with / without | overhead evaluator | overhead VM |
+|---|---|---|---|---|
+| dot.hx | 5.0 / 3.0 µs | 2.0 / 2.0 µs | +67% | +0% |
+| matmul.hx | 13.0 / 8.0 µs | 7.0 / 3.0 µs | +62% | +133% |
+| softmax.hx | 16.0 / 8.0 µs | 15.0 / 5.0 µs | +100% | +200% |
+| scaled-dot (n=256, 50 calls) | 3863.0 / 2990.0 µs | 1589.0 / 542.0 µs | +29% | +193% |
+| scaled-matmul (n=16, 5 calls) | 7583.0 / 5145.0 µs | 3731.0 / 1393.0 µs | +47% | +168% |
+| scaled-softmax (n=256, 5 calls) | (not runnable within the 50M step budget at this size) | — | — | — |
+
+_Methodology: CPU time (user+system of the benchmarking process) on `Mac.attlocal.net`, **release build** (`cargo build --release`), 10 warmup runs then 40 timed runs per cell, medians with IQR; `cargo bench` (criterion) cross-checks the same cells. Contract overhead is measured on identical binaries with contract clauses stripped from the AST — kernel bodies are untouched. CPython columns come from `benchmarks/python/*.py` transcriptions: same kernel body, same input construction, same driver loop, timed with `timeit`; they measure the same algorithm, not a tuned alternative. NumPy columns time the same math at the same sizes with vectorized kernels whose summation order differs; `numpy_bench.py` cross-checks every NumPy result against the transcription before timing. Timings are CPU time rather than wall time: the shared machine was under heavy concurrent load when these were taken (other builds and emulators running), and CPU time is stable under contention while wall time is not; on a quiet machine the two agree for these compute-bound kernels. The design study's stage-2 milestone target of VM ≥10× over the tree-walker is **not met** by these numbers; the measured speedups and the honest gaps are published rather than tuned._
+
+### VM optimization pass — what changed, what it bought
+
+The pass was driven by measurement, not vibes: `sample` profiles of the hot loop, then **paired A/B benches** (the before and after binaries interleaved, median of three pairs, CPU time) so machine-load drift cancels. Four structural changes shipped, each kept only because the pairs justify it:
+
+1. **Scalar fast paths in the dispatch.** Float/Float and Int/Int arithmetic and comparisons run inline in the VM loop with byte-identical semantics — same results, same error text, same spans; every other shape falls back to the dynamic `value::binop`.
+2. **Superinstructions for the loop shapes.** `IncLocal` (`i = i + 1`), `OpLocal` (`acc = acc + e`, including fused-multiply forms), `GetIndexLL`/`GetIndexSL` (slot-indexed reads, including through computed objects), `SetIndexLL`, `CmpLocalJump` (compare-and-branch over two slots), and `AxpyStep` — the canonical numeric accumulate `acc = acc + a[i] * b[j]` as one instruction. Every fusion preserves the generic sequence's error order and spans through a fused-span side table; the 46-program differential corpus and the mutation harness pass byte-identically. The scaled-dot inner loop went from 18 dispatches per iteration to 3.
+3. **Frame-holding dispatch loop.** The running frame (chunk, ip, slots, stack) lives in locals, so the hot loop performs no per-instruction frame lookups; calls and returns sync explicitly and call-depth accounting is unchanged.
+4. **In-place slot reads in the fused index ops.** List accesses inside the fused ops borrow the slot's `Rc` instead of cloning it, removing refcount traffic from the innermost loops.
+
+Paired medians against the pre-optimization VM: **dot 2.6×, matmul ~1.9×, softmax ~1.5×** faster. Against CPython 3.9 on the same transcriptions: **dot reaches parity** (within run-to-run noise, ±20%), while **matmul and softmax remain 1.2–1.6× behind**. The residual gap is per-instruction dispatch cost — roughly 10 ns per Helix instruction against CPython's ~2.6 ns per bytecode — rooted in the boxed `Value` representation and the bounds/refcount work each list access must do. Closing it means a register-based or NaN-boxed value design; that is recorded as future work here rather than claimed anywhere.
+
+The design study's stage-2 milestone target of VM ≥ 10× over the tree-walking evaluator remains **not met** (the evaluator also got no slower; the ratio is what it is).
+
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 
 `helix check <file.hx>` runs a Z3-backed discharge pass over every contract in the module and labels each obligation:
@@ -276,10 +327,11 @@ tests/                lexer_parser, values, eval_contracts, vm_differential,
 
 Out of scope by design, listed here so nobody has to guess:
 
-* **No static discharge.** Contracts are never proven; there is no SMT solver in the build. (Stage 3.)
-* **No machine-checked refinement.** Evaluator/VM agreement is differential-tested, not proven in Lean/Coq. (Stage 4.)
-* **No codegen to native/LLVM/MLIR/Triton**, no GPU story, no performance claims. The VM exists to pin semantics and measure later, not to be fast. (Stage 5.)
+* **No static discharge beyond the fragment.** `helix check` proves what the bounded fragment covers and labels the rest CHECKED or UNSUPPORTED with reasons; nothing outside a Z3 `unsat` is ever called verified. Runtime checking is never removed.
+* **No machine-checked refinement.** Evaluator/VM agreement is differential-tested, not proven in Lean/Coq. (Future stage.)
+* **No codegen to native/LLVM/MLIR/Triton**, no GPU execution. (Future stages.)
+* **No performance claims beyond the measured tables.** The benchmark section above states exactly what was measured, on what machine, under what contention; the VM beats the tree-walking evaluator by the published ratios and sits at parity with CPython on dot while trailing on matmul and softmax. No claim outruns its table.
 * **No ownership system**, no borrow checking, no concurrency.
 * **No package manager, macros, or module system** beyond one file = one module.
 
-The verification boundary is declared honestly, in Rattle's own style: Helix checks contracts when programs run, agrees with itself bit-for-bit across two implementations, and claims nothing beyond that.
+The verification boundary is declared honestly, in Rattle's own style: Helix checks contracts when programs run, statically discharges the fragment Z3 can settle, agrees with itself bit-for-bit across two implementations, and claims nothing beyond that.

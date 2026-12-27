@@ -155,8 +155,10 @@ fn disassembly_renders_every_opcode_shape() {
     assert!(text.contains("== contract softmax ensures #2"), "{text}");
     // A representative spread of opcodes with arguments and comments.
     for op in [
-        "LoadName", "StoreName", "LoadLocal", "StoreLocal", "MakeList", "GetIndex", "SetIndex",
+        "LoadName", "StoreName", "LoadLocal", "StoreLocal", "MakeList", "GetIndex",
         "Call", "Jump", "JumpIfFalsePop", "BoolCheck", "Ret", "MakeFunc",
+        // Fused superinstructions (this kernel exercises all five shapes).
+        "IncLocal", "OpLocal", "GetIndexLL", "SetIndexLL", "CmpLocalJump",
     ] {
         assert!(text.contains(op), "missing {op} in disassembly:\n{text}");
     }
@@ -164,4 +166,12 @@ fn disassembly_renders_every_opcode_shape() {
     assert!(text.contains("consts:"), "{text}");
     assert!(text.contains("slots:"), "{text}");
     assert!(text.contains("Str \"exp\""), "{text}");
+
+    // The stacked-object fused index appears where an inner index reads a
+    // slot while the object itself was just computed (`A[r][k]`).
+    let matmul_src =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/matmul.hx"))
+            .unwrap();
+    let matmul_text = disassemble(&matmul_src).expect("dis matmul");
+    assert!(matmul_text.contains("GetIndexSL"), "{matmul_text}");
 }

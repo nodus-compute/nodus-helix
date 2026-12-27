@@ -87,6 +87,45 @@ pub enum Instr {
     BoolCheck(u16),
     /// pop; require an int; error `"range bound must be an int, got {type}"`.
     AssertInt,
+    /// `x = x + 1` in function scope: read slot (error at the extra span if
+    /// never assigned), add 1 with the exact generic `+` semantics, store.
+    IncLocal { slot: u16, sp: u16 },
+    /// `x = x OP e` in function scope (OP in {+,-,*}): compile e, then read
+    /// slot, apply OP with the exact generic semantics, store.
+    OpLocal { op: u8, slot: u16, sp: u16 },
+    /// `a[i]` where both names are function-scope slots: read both (errors
+    /// at the two extra spans if never assigned), index with the exact
+    /// generic GetIndex semantics.
+    GetIndexLL { obj: u16, idx: u16, sp: u16 },
+    /// `E[i]` where the index name is a slot and the object was just
+    /// computed onto the stack: pop the object, read the index slot
+    /// (error at the extra span if never assigned), index with the exact
+    /// generic GetIndex semantics.
+    GetIndexSL { idx: u16, sp: u16 },
+    /// The axpy-shaped accumulator `acc = acc + a[i] * b[j]` when all five
+    /// names are slots: reads acc, a, i, b, j in the generic order (errors
+    /// at the fused spans), computes `a[i] * b[j]` with the exact generic
+    /// Mul semantics (span carried in the fused table), then stores
+    /// `acc + product` with the exact generic Add semantics. Rounding is
+    /// identical to the generic sequence: the product is rounded before
+    /// the add, exactly as separate Mul and Add instructions round.
+    AxpyStep {
+        acc: u16,
+        a: u16,
+        ia: u16,
+        b: u16,
+        ib: u16,
+        sp: u16,
+    },
+    /// `a[i] = e` where both names are slots: value is below on the stack;
+    /// read both slots (errors at the two extra spans), index-assign.
+    SetIndexLL { obj: u16, idx: u16, sp: u16 },
+    /// `a OP b` over two slots fused with the conditional jump (OP in
+    /// {<,>,<=,>=}): reads both (errors at the two extra spans), compares
+    /// with the exact generic semantics (the result is always a bool, so
+    /// the dropped BoolCheck could never fire), jumps to `target` when
+    /// false.
+    CmpLocalJump { op: u8, a: u16, b: u16, sp: u16, target: u32 },
     /// Raise a runtime error (kind name) with the message constant.
     FailName(u16),
     /// Raise a runtime error (kind type) with the message constant.
@@ -111,6 +150,11 @@ pub struct Chunk {
     pub nlocals: u16,
     /// Name of each slot, for precise read-before-assign errors.
     pub slot_names: Vec<String>,
+    /// Extra spans for fused (super)instructions: uninit-read spans that the
+    /// generic instruction sequence would have carried. Fused instructions
+    /// index into this table; their own span (in `spans`) is the span of the
+    /// operation itself, exactly as the generic sequence used.
+    pub fused_spans: Vec<Span>,
 }
 
 impl Chunk {
@@ -122,6 +166,7 @@ impl Chunk {
             consts: Vec::new(),
             nlocals: 0,
             slot_names: Vec::new(),
+            fused_spans: Vec::new(),
         }
     }
 }
@@ -334,6 +379,155 @@ impl FnCompiler {
         chunk.spans.push(span);
     }
 
+    /// If the last three instructions are `LoadLocal a, LoadLocal b, OP`
+    /// (OP = GetIndex or SetIndex), replace them with the fused slot-pair
+    /// form built by `make`. The two LoadLocals' spans move into the fused
+    /// span table so uninit-read errors keep their exact positions.
+    fn fuse_pair_loads(
+        &mut self,
+        chunk: &mut Chunk,
+        make: impl Fn(u16, u16, u16) -> Instr,
+    ) {
+        let n = chunk.code.len();
+        if n < 3 {
+            return;
+        }
+        let opcode = &chunk.code[n - 1];
+        if !matches!(opcode, Instr::GetIndex | Instr::SetIndex) {
+            return;
+        }
+        let obj = match &chunk.code[n - 3] {
+            Instr::LoadLocal(o) => *o,
+            _ => {
+                // Object is a computed stack value; fuse the index load
+                // only (GetIndexSL). Not available for SetIndex, whose
+                // stack layout has the value on top.
+                if !matches!(opcode, Instr::GetIndex) {
+                    return;
+                }
+                let idx = match &chunk.code[n - 2] {
+                    Instr::LoadLocal(i) => *i,
+                    _ => return,
+                };
+                let idx_span = chunk.spans[n - 2];
+                let span = chunk.spans[n - 1];
+                let sp = chunk.fused_spans.len() as u16;
+                chunk.fused_spans.push(idx_span);
+                chunk.code.truncate(n - 2);
+                chunk.spans.truncate(n - 2);
+                self.emit(chunk, Instr::GetIndexSL { idx, sp }, span);
+                return;
+            }
+        };
+        let idx = match &chunk.code[n - 2] {
+            Instr::LoadLocal(i) => *i,
+            _ => return,
+        };
+        let obj_span = chunk.spans[n - 3];
+        let idx_span = chunk.spans[n - 2];
+        let span = chunk.spans[n - 1];
+        let sp = chunk.fused_spans.len() as u16;
+        chunk.fused_spans.push(obj_span);
+        chunk.fused_spans.push(idx_span);
+        chunk.code.truncate(n - 3);
+        chunk.spans.truncate(n - 3);
+        self.emit(chunk, make(obj, idx, sp), span);
+    }
+
+    /// If the last emitted instruction is `Mul` and the pending local op is
+    /// arithmetic, fold the product into the store: `x = x OP (a * b)`
+    /// compiles to [a, b, OpLocalMul { op, slot }] with slot updated as
+    /// `slot OP (a*b)` — identical to the generic [.., a, b, Mul, OpLocal]
+    /// sequence because both round `a*b` before applying OP.
+    fn take_mul_shape(&mut self, chunk: &mut Chunk) -> Option<Span> {
+        if matches!(chunk.code.last(), Some(Instr::Mul)) {
+            let span = chunk.spans.pop().unwrap();
+            chunk.code.pop();
+            Some(span)
+        } else {
+            None
+        }
+    }
+
+    /// `acc = acc + a[i] * b[j]` with acc, a, i, b, j all function-scope
+    /// slots: returns the four operand slots plus the read spans in the
+    /// generic error order (acc, a, ia, b, ib).
+    fn axpy_shape(
+        &self,
+        acc: &str,
+        e: &Expr,
+        acc_span: Span,
+    ) -> Option<(u16, u16, u16, u16, [Span; 8])> {
+        let Expr::Binary { op: BinOp::Mul, left, right, .. } = e else {
+            return None;
+        };
+        let Expr::Index { obj: ao, index: ai, .. } = left.as_ref() else {
+            return None;
+        };
+        let Expr::Index { obj: bo, index: bi, .. } = right.as_ref() else {
+            return None;
+        };
+        let (Expr::Name { name: an, span: asp }, Expr::Name { name: ain, span: aisp }) =
+            (ao.as_ref(), ai.as_ref())
+        else {
+            return None;
+        };
+        let (Expr::Name { name: bn, span: bsp }, Expr::Name { name: bin_, span: bidi }) =
+            (bo.as_ref(), bi.as_ref())
+        else {
+            return None;
+        };
+        let acc_slot = self.slots.get(acc).copied()?;
+        let a = self.slots.get(an).copied()?;
+        let ia = self.slots.get(ain).copied()?;
+        let b = self.slots.get(bn).copied()?;
+        let ib = self.slots.get(bin_).copied()?;
+        // Side-table spans in the generic error order: a, ia, a[i] (index
+        // errors), b, ib, b[j], acc, then the multiply itself. The add's
+        // errors use the instruction's own span, exactly as the generic
+        // OpLocal did.
+        let _ = acc_slot;
+        Some((
+            a,
+            ia,
+            b,
+            ib,
+            [*asp, *aisp, left.span(), *bsp, *bidi, right.span(), acc_span, e.span()],
+        ))
+    }
+
+    /// If the trailing instructions are `LoadLocal a, LoadLocal b, CMP`
+    /// with CMP in {Lt, Gt, Le, Ge}, drop them and return the fused
+    /// compare-over-slots shape. The caller emits `CmpLocalJump` (fusing
+    /// the conditional jump) or re-emits the generic sequence when the
+    /// jump site is not a plain false-jump.
+    fn take_lt_shape(&mut self, chunk: &mut Chunk) -> Option<(u8, u16, u16, u16, Span)> {
+        let n = chunk.code.len();
+        if n < 3 {
+            return None;
+        }
+        let op = match &chunk.code[n - 1] {
+            Instr::Lt => 0u8,
+            Instr::Gt => 1,
+            Instr::Le => 2,
+            Instr::Ge => 3,
+            _ => return None,
+        };
+        let (a, b) = match (&chunk.code[n - 3], &chunk.code[n - 2]) {
+            (Instr::LoadLocal(a), Instr::LoadLocal(b)) => (*a, *b),
+            _ => return None,
+        };
+        let a_span = chunk.spans[n - 3];
+        let b_span = chunk.spans[n - 2];
+        let span = chunk.spans[n - 1];
+        let sp = chunk.fused_spans.len() as u16;
+        chunk.fused_spans.push(a_span);
+        chunk.fused_spans.push(b_span);
+        chunk.code.truncate(n - 3);
+        chunk.spans.truncate(n - 3);
+        Some((op, a, b, sp, span))
+    }
+
     fn konst(&mut self, chunk: &mut Chunk, c: Const, span: Span) {
         let idx = self.const_index(chunk, c);
         self.emit(chunk, Instr::Const(idx), span);
@@ -360,6 +554,7 @@ impl FnCompiler {
             | Instr::JumpIfFalseOrPop(t)
             | Instr::JumpIfTrueOrPop(t)
             | Instr::JumpIfTruePop(t) => *t = target,
+            Instr::CmpLocalJump { target: t, .. } => *t = target,
             other => unreachable!("patch on non-jump: {other:?}"),
         }
     }
@@ -377,6 +572,104 @@ impl FnCompiler {
                 self.emit(chunk, Instr::Pop, expr.span());
             }
             Stmt::Assign { target, value, span } => {
+                // Superinstructions for the accumulator shapes every
+                // counting loop uses. Fusion is only sound when the target
+                // is an existing slot (an unknown name must keep the generic
+                // path's compile-time name error).
+                if !self.is_module {
+                    if let Expr::Binary { op, left, right, .. } = value {
+                        if let Expr::Name { name: lname, span: lspan } = left.as_ref() {
+                            if lname == target {
+                                if let Some(&slot) = self.slots.get(target) {
+                                    let sp = {
+                                        let s = chunk.fused_spans.len() as u16;
+                                        chunk.fused_spans.push(*lspan);
+                                        s
+                                    };
+                                    match (op, right.as_ref()) {
+                                        (BinOp::Add, Expr::Int { value: 1, .. }) => {
+                                            self.emit(
+                                                chunk,
+                                                Instr::IncLocal { slot, sp },
+                                                value.span(),
+                                            );
+                                            return;
+                                        }
+                                        (BinOp::Add, e) => {
+                                            if let Some(axpy) =
+                                                self.axpy_shape(target, e, *lspan)
+                                            {
+                                                let (a, ia, b, ib, spans8) = axpy;
+                                                let sp = chunk.fused_spans.len() as u16;
+                                                for s in spans8 {
+                                                    chunk.fused_spans.push(s);
+                                                }
+                                                self.emit(
+                                                    chunk,
+                                                    Instr::AxpyStep {
+                                                        acc: slot,
+                                                        a,
+                                                        ia,
+                                                        b,
+                                                        ib,
+                                                        sp,
+                                                    },
+                                                    value.span(),
+                                                );
+                                                return;
+                                            }
+                                            self.compile_expr(chunk, e);
+                                            let mul_span = self.take_mul_shape(chunk);
+                                            let op = if mul_span.is_some() { 3 } else { 0 };
+                                            if let Some(ms) = mul_span {
+                                                chunk.fused_spans.push(ms);
+                                            }
+                                            self.emit(
+                                                chunk,
+                                                Instr::OpLocal { op, slot, sp },
+                                                value.span(),
+                                            );
+                                            return;
+                                        }
+                                        (BinOp::Sub, e) => {
+                                            self.compile_expr(chunk, e);
+                                            let mul_span = self.take_mul_shape(chunk);
+                                            let op = if mul_span.is_some() { 4 } else { 1 };
+                                            if let Some(ms) = mul_span {
+                                                chunk.fused_spans.push(ms);
+                                            }
+                                            self.emit(
+                                                chunk,
+                                                Instr::OpLocal { op, slot, sp },
+                                                value.span(),
+                                            );
+                                            return;
+                                        }
+                                        (BinOp::Mul, e) => {
+                                            self.compile_expr(chunk, e);
+                                            let mul_span = self.take_mul_shape(chunk);
+                                            let op = if mul_span.is_some() { 5 } else { 2 };
+                                            if let Some(ms) = mul_span {
+                                                chunk.fused_spans.push(ms);
+                                            }
+                                            self.emit(
+                                                chunk,
+                                                Instr::OpLocal { op, slot, sp },
+                                                value.span(),
+                                            );
+                                            return;
+                                        }
+                                        _ => {
+                                            // Not a fused shape; drop the
+                                            // extra span again.
+                                            chunk.fused_spans.truncate(sp as usize);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 self.compile_expr(chunk, value);
                 if self.is_module {
                     let idx = self.str_const(chunk, target);
@@ -393,6 +686,9 @@ impl FnCompiler {
                 self.compile_expr(chunk, obj);
                 self.compile_expr(chunk, index);
                 self.emit(chunk, Instr::SetIndex, *span);
+                self.fuse_pair_loads(chunk, |obj, idx, sp| {
+                    Instr::SetIndexLL { obj, idx, sp }
+                });
             }
             Stmt::If { arms, else_body, .. } => {
                 let mut end_jumps: Vec<u32> = Vec::new();
@@ -403,12 +699,23 @@ impl FnCompiler {
                         self.patch(chunk, at, target);
                     }
                     self.compile_expr(chunk, &arm.cond);
-                    let if_cond_idx = self.str_const(chunk, "if condition");
-                    self.emit(chunk, Instr::BoolCheck(if_cond_idx), arm.cond.span());
-                    let false_jump = {
-                        let at = self.here(chunk);
-                        self.emit(chunk, Instr::JumpIfFalsePop(0), arm.cond.span());
-                        at
+                    let false_jump = match self.take_lt_shape(chunk) {
+                        Some((op, a, b, sp, lt_span)) => {
+                            let at = self.here(chunk);
+                            self.emit(
+                                chunk,
+                                Instr::CmpLocalJump { op, a, b, sp, target: 0 },
+                                lt_span,
+                            );
+                            at
+                        }
+                        None => {
+                            let if_cond_idx = self.str_const(chunk, "if condition");
+                            self.emit(chunk, Instr::BoolCheck(if_cond_idx), arm.cond.span());
+                            let at = self.here(chunk);
+                            self.emit(chunk, Instr::JumpIfFalsePop(0), arm.cond.span());
+                            at
+                        }
                     };
                     next_patch = Some(false_jump);
                     for s in &arm.body {
@@ -434,10 +741,24 @@ impl FnCompiler {
             Stmt::While { cond, body, span } => {
                 let loop_start = self.here(chunk);
                 self.compile_expr(chunk, cond);
-                let while_cond_idx = self.str_const(chunk, "while condition");
-                self.emit(chunk, Instr::BoolCheck(while_cond_idx), cond.span());
-                let false_jump = self.here(chunk);
-                self.emit(chunk, Instr::JumpIfFalsePop(0), cond.span());
+                let false_jump = match self.take_lt_shape(chunk) {
+                    Some((op, a, b, sp, lt_span)) => {
+                        let at = self.here(chunk);
+                        self.emit(
+                            chunk,
+                            Instr::CmpLocalJump { op, a, b, sp, target: 0 },
+                            lt_span,
+                        );
+                        at
+                    }
+                    None => {
+                        let while_cond_idx = self.str_const(chunk, "while condition");
+                        self.emit(chunk, Instr::BoolCheck(while_cond_idx), cond.span());
+                        let at = self.here(chunk);
+                        self.emit(chunk, Instr::JumpIfFalsePop(0), cond.span());
+                        at
+                    }
+                };
                 for s in body {
                     self.compile_stmt(chunk, s);
                 }
@@ -564,6 +885,9 @@ impl FnCompiler {
                 self.compile_expr(chunk, obj);
                 self.compile_expr(chunk, index);
                 self.emit(chunk, Instr::GetIndex, *span);
+                self.fuse_pair_loads(chunk, |obj, idx, sp| {
+                    Instr::GetIndexLL { obj, idx, sp }
+                });
             }
             Expr::Old { name, span } => {
                 // Legal only in ensures chunks where an `old:<name>` slot

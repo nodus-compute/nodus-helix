@@ -273,6 +273,7 @@ version = "0.1.0"
 dependencies = [
  "helix-check",
  "helix-core",
+ "libc",
 ]
 
 [[package]]

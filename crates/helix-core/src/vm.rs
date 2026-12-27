@@ -47,6 +47,119 @@ pub struct Vm {
     steps: u64,
 }
 
+
+/// The running frame, held in locals by the dispatch loop.
+struct FrameState {
+    chunk: Rc<Chunk>,
+    ip: usize,
+    slots: Vec<Value>,
+    init: Vec<bool>,
+    stack: Vec<Value>,
+    is_module: bool,
+    proto: Option<Rc<FnProto>>,
+    old: Option<Vec<Value>>,
+}
+
+/// Move the top frame out of the frame vector into the fast loop's locals.
+fn take_top(frames: &mut Vec<CallFrame>) -> FrameState {
+    let f = frames.pop().expect("frame under fast loop");
+    let (is_module, proto, old) = match f.kind {
+        FrameKind::Module => (true, None, None),
+        FrameKind::Function { proto, old_snapshots } => (false, Some(proto), old_snapshots),
+    };
+    FrameState {
+        chunk: f.chunk,
+        ip: f.ip,
+        slots: f.slots,
+        init: f.init,
+        stack: f.stack,
+        is_module,
+        proto,
+        old,
+    }
+}
+
+fn rebuild_kind(fr: &mut FrameState) -> FrameKind {
+    if fr.is_module {
+        FrameKind::Module
+    } else {
+        FrameKind::Function {
+            proto: fr.proto.clone().expect("function frame proto"),
+            old_snapshots: fr.old.take(),
+        }
+    }
+}
+
+/// Pop two values, apply one binary op with the fast scalar path and the
+/// dynamic fallback, push the result.
+#[inline]
+fn binop_stack(stack: &mut Vec<Value>, span: Span, op: crate::ast::BinOp) -> VResult<()> {
+    let r = stack.pop().unwrap_or(Value::None);
+    let l = stack.pop().unwrap_or(Value::None);
+    let v = match scalar_binop(op, &l, &r, span) {
+        Some(res) => res?,
+        None => value::binop(op, &l, &r, span)?,
+    };
+    stack.push(v);
+    Ok(())
+}
+
+/// Raise the exact uninit-name error a generic LoadLocal would, without
+/// producing a value.
+#[inline]
+fn check_slot_init(
+    init: &[bool],
+    slot: u16,
+    read_span: Span,
+    strict: bool,
+    slot_names: &[String],
+) -> VResult<()> {
+    let s = slot as usize;
+    let uninit = if strict {
+        s >= init.len() || !init[s]
+    } else {
+        !init.get(s).copied().unwrap_or(true)
+    };
+    if uninit {
+        let name = slot_names.get(s).cloned().unwrap_or_default();
+        return err(
+            ErrorKind::Name,
+            read_span,
+            format!("name '{name}' is not defined"),
+        );
+    }
+    Ok(())
+}
+
+/// Fused-op shared machinery: read a slot with the exact uninit error the
+/// generic LoadLocal would raise (`strict_init` is the contract loop's
+/// stricter shape check).
+#[inline]
+fn fused_slot_value(
+    slots: &[Value],
+    init: &[bool],
+    strict_init: bool,
+    slot_names: &[String],
+    slot: u16,
+    read_span: Span,
+) -> VResult<Value> {
+    let s = slot as usize;
+    let uninit = if strict_init {
+        s >= init.len() || !init[s]
+    } else {
+        !init.get(s).copied().unwrap_or(true)
+    };
+    if uninit {
+        let name = slot_names.get(s).cloned().unwrap_or_default();
+        return err(
+            ErrorKind::Name,
+            read_span,
+            format!("name '{name}' is not defined"),
+        );
+    }
+    Ok(slots[s].clone())
+}
+
 impl Vm {
     pub fn new(
         src: &str,
@@ -78,156 +191,196 @@ impl Vm {
             stack: Vec::new(),
             kind: FrameKind::Module,
         });
+        // The running frame lives in `fr`; `self.frames` holds only the
+        // enclosing frames. Cold operations (calls, returns, frame end)
+        // sync `fr` back before touching `self.frames`, so call depth and
+        // contract behavior are exactly those of the frame-per-instruction
+        // loop this replaced.
+        let mut fr = take_top(&mut self.frames);
         loop {
-            let Some(frame) = self.frames.last() else {
-                return Ok(Value::None);
-            };
-            if frame.ip >= frame.chunk.code.len() {
-                let result = frame.stack.last().cloned().unwrap_or(Value::None);
-                self.frames.pop();
-                if self.frames.is_empty() {
-                    return Ok(result);
+            if fr.ip >= fr.chunk.code.len() {
+                let result = fr.stack.last().cloned().unwrap_or(Value::None);
+                match self.frames.last_mut() {
+                    None => return Ok(result),
+                    Some(caller) => caller.stack.push(result),
                 }
-                self.frames.last_mut().unwrap().stack.push(result);
+                fr = take_top(&mut self.frames);
                 continue;
             }
             let (instr, span) = {
-                let f = self.frames.last().unwrap();
-                (f.chunk.code[f.ip], f.chunk.spans[f.ip])
+                let chunk = &fr.chunk;
+                (chunk.code[fr.ip], chunk.spans[fr.ip])
             };
-            self.tick(span)?;
-            self.frames.last_mut().unwrap().ip += 1;
+            self.steps += 1;
+            if self.steps > self.limits.max_steps {
+                return err(
+                    ErrorKind::StepBudget,
+                    span,
+                    "step budget exceeded (possible infinite loop)",
+                );
+            }
+            fr.ip += 1;
             match instr {
                 Instr::Const(idx) => {
-                    let v = self.const_value(idx);
-                    self.push(v);
+                    fr.stack.push(match &fr.chunk.consts[idx as usize] {
+                        Const::Int(v) => Value::Int(*v),
+                        Const::Float(v) => Value::Float(*v),
+                        Const::Bool(v) => Value::Bool(*v),
+                        Const::Str(s) => Value::Str(s.clone()),
+                        Const::None => Value::None,
+                    });
                 }
-                Instr::Null => self.push(Value::None),
+                Instr::Null => fr.stack.push(Value::None),
                 Instr::LoadLocal(slot) => {
                     let s = slot as usize;
                     // Hot path: one bounds check + clone. The slot-name
                     // lookup (a String clone) is paid only on the error path.
-                    let f = self.frames.last().unwrap();
-                    if !f.init.get(s).copied().unwrap_or(true) {
-                        let name = f.chunk.slot_names.get(s).cloned().unwrap_or_default();
+                    if !fr.init.get(s).copied().unwrap_or(true) {
+                        let name = fr
+                            .chunk
+                            .slot_names
+                            .get(s)
+                            .cloned()
+                            .unwrap_or_default();
                         return err(
                             ErrorKind::Name,
                             span,
                             format!("name '{name}' is not defined"),
                         );
                     }
-                    let v = f.slots[s].clone();
-                    self.push(v);
+                    let v = fr.slots[s].clone();
+                    fr.stack.push(v);
                 }
                 Instr::StoreLocal(slot) => {
-                    let v = self.pop();
-                    let f = self.frames.last_mut().unwrap();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     let s = slot as usize;
-                    while f.slots.len() <= s {
-                        f.slots.push(Value::None);
-                        f.init.push(false);
+                    while fr.slots.len() <= s {
+                        fr.slots.push(Value::None);
+                        fr.init.push(false);
                     }
-                    f.slots[s] = v;
-                    f.init[s] = true;
+                    fr.slots[s] = v;
+                    fr.init[s] = true;
                 }
                 Instr::LoadName(idx) => {
-                    let name = self.str_of(idx).to_string();
-                    let v = self.load_dynamic(&name, span)?;
-                    self.push(v);
+                    let name = const_str(&fr.chunk.consts, idx);
+                    if self.functions.contains_key(name) {
+                        return err(
+                            ErrorKind::Type,
+                            span,
+                            format!(
+                                "function '{name}' cannot be used as a value; functions are not first-class"
+                            ),
+                        );
+                    }
+                    if let Some(v) = self.globals.get(name) {
+                        let v = v.clone();
+                        fr.stack.push(v);
+                    } else if builtins::lookup(name).is_some() {
+                        return err(
+                            ErrorKind::Type,
+                            span,
+                            format!("builtin '{name}' cannot be used as a value; call it"),
+                        );
+                    } else {
+                        return err(
+                            ErrorKind::Name,
+                            span,
+                            format!("name '{name}' is not defined"),
+                        );
+                    }
                 }
                 Instr::StoreName(idx) => {
-                    let name = self.str_of(idx).to_string();
-                    let v = self.pop();
+                    let name = const_str(&fr.chunk.consts, idx).to_string();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     self.functions.remove(&name);
                     self.globals.insert(name, v);
                 }
                 Instr::MakeList(n) => {
-                    let f = self.frames.last_mut().unwrap();
-                    let len = f.stack.len();
-                    let items = f.stack.split_off(len - n as usize);
-                    f.stack.push(Value::list(items));
+                    let len = fr.stack.len();
+                    let items = fr.stack.split_off(len - n as usize);
+                    fr.stack.push(Value::list(items));
                 }
                 Instr::GetIndex => {
-                    let idx = self.pop();
-                    let obj = self.pop();
-                    let v = value::index_value(&obj, &idx, span)?;
-                    self.push(v);
+                    let idx = fr.stack.pop().unwrap_or(Value::None);
+                    let obj = fr.stack.pop().unwrap_or(Value::None);
+                    let v = fast_index(&obj, &idx, span)?;
+                    fr.stack.push(v);
                 }
                 Instr::SetIndex => {
                     // Stack holds [value, obj, index] (RHS compiled first).
-                    let idx = self.pop();
-                    let obj = self.pop();
-                    let val = self.pop();
+                    let idx = fr.stack.pop().unwrap_or(Value::None);
+                    let obj = fr.stack.pop().unwrap_or(Value::None);
+                    let val = fr.stack.pop().unwrap_or(Value::None);
                     value::index_assign(&obj, &idx, val, span)?;
                 }
                 Instr::Pop => {
-                    self.pop();
+                    fr.stack.pop();
                 }
-                Instr::Add => self.arith(span, crate::ast::BinOp::Add)?,
-                Instr::Sub => self.arith(span, crate::ast::BinOp::Sub)?,
-                Instr::Mul => self.arith(span, crate::ast::BinOp::Mul)?,
-                Instr::Div => self.arith(span, crate::ast::BinOp::Div)?,
-                Instr::FloorDiv => self.arith(span, crate::ast::BinOp::FloorDiv)?,
-                Instr::Mod => self.arith(span, crate::ast::BinOp::Mod)?,
-                Instr::Eq => self.arith(span, crate::ast::BinOp::Eq)?,
-                Instr::Ne => self.arith(span, crate::ast::BinOp::Ne)?,
-                Instr::Lt => self.arith(span, crate::ast::BinOp::Lt)?,
-                Instr::Le => self.arith(span, crate::ast::BinOp::Le)?,
-                Instr::Gt => self.arith(span, crate::ast::BinOp::Gt)?,
-                Instr::Ge => self.arith(span, crate::ast::BinOp::Ge)?,
+                Instr::Add => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Add)?,
+                Instr::Sub => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Sub)?,
+                Instr::Mul => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Mul)?,
+                Instr::Div => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Div)?,
+                Instr::FloorDiv => {
+                    binop_stack(&mut fr.stack, span, crate::ast::BinOp::FloorDiv)?
+                }
+                Instr::Mod => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Mod)?,
+                Instr::Eq => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Eq)?,
+                Instr::Ne => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Ne)?,
+                Instr::Lt => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Lt)?,
+                Instr::Le => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Le)?,
+                Instr::Gt => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Gt)?,
+                Instr::Ge => binop_stack(&mut fr.stack, span, crate::ast::BinOp::Ge)?,
                 Instr::Neg => {
-                    let v = self.pop();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     let r = value::unary(crate::ast::UnOp::Neg, &v, span)?;
-                    self.push(r);
+                    fr.stack.push(r);
                 }
                 Instr::Not => {
-                    let v = self.pop();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     let r = value::unary(crate::ast::UnOp::Not, &v, span)?;
-                    self.push(r);
+                    fr.stack.push(r);
                 }
-                Instr::Jump(t) => {
-                    self.frames.last_mut().unwrap().ip = t as usize;
-                }
+                Instr::Jump(t) => fr.ip = t as usize,
                 Instr::JumpIfFalsePop(t) => {
-                    let v = self.pop();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     if !v.expect_bool(span, "condition")? {
-                        self.frames.last_mut().unwrap().ip = t as usize;
+                        fr.ip = t as usize;
                     }
                 }
                 Instr::JumpIfFalseOrPop(t) => {
-                    let v = self.peek();
+                    let v = fr.stack.last().cloned().unwrap_or(Value::None);
                     let b = v.expect_bool(span, "condition")?;
                     if !b {
-                        self.frames.last_mut().unwrap().ip = t as usize;
+                        fr.ip = t as usize;
                     } else {
-                        self.pop();
+                        fr.stack.pop();
                     }
                 }
                 Instr::JumpIfTrueOrPop(t) => {
-                    let v = self.peek();
+                    let v = fr.stack.last().cloned().unwrap_or(Value::None);
                     let b = v.expect_bool(span, "condition")?;
                     if b {
-                        self.frames.last_mut().unwrap().ip = t as usize;
+                        fr.ip = t as usize;
                     } else {
-                        self.pop();
+                        fr.stack.pop();
                     }
                 }
                 Instr::JumpIfTruePop(t) => {
-                    let v = self.pop();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     if v.expect_bool(span, "condition")? {
-                        self.frames.last_mut().unwrap().ip = t as usize;
+                        fr.ip = t as usize;
                     }
                 }
                 Instr::BoolCheck(ctx_idx) => {
-                    let ctx = self.str_of(ctx_idx).to_string();
-                    let v = self.pop();
+                    let ctx = const_str(&fr.chunk.consts, ctx_idx).to_string();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     let b = v.expect_bool(span, &ctx)?;
-                    self.push(Value::Bool(b));
+                    fr.stack.push(Value::Bool(b));
                 }
                 Instr::AssertInt => {
-                    let v = self.pop();
+                    let v = fr.stack.pop().unwrap_or(Value::None);
                     match v.as_i64() {
-                        Some(i) => self.push(Value::Int(i)),
+                        Some(i) => fr.stack.push(Value::Int(i)),
                         None => {
                             return err(
                                 ErrorKind::Type,
@@ -238,15 +391,15 @@ impl Vm {
                     }
                 }
                 Instr::FailName(idx) => {
-                    let msg = self.str_of(idx).to_string();
+                    let msg = const_str(&fr.chunk.consts, idx).to_string();
                     return err(ErrorKind::Name, span, msg);
                 }
                 Instr::FailType(idx) => {
-                    let msg = self.str_of(idx).to_string();
+                    let msg = const_str(&fr.chunk.consts, idx).to_string();
                     return err(ErrorKind::Type, span, msg);
                 }
                 Instr::MakeFunc(idx) => {
-                    let name = self.str_of(idx).to_string();
+                    let name = const_str(&fr.chunk.consts, idx).to_string();
                     let idx = *self
                         .module
                         .func_index
@@ -256,134 +409,223 @@ impl Vm {
                     self.functions.insert(name, proto);
                 }
                 Instr::Call(name_idx, argc) => {
-                    let name = self.str_of(name_idx).to_string();
-                    let args = self.pop_args(argc as usize);
+                    let name = const_str(&fr.chunk.consts, name_idx).to_string();
+                    let len = fr.stack.len();
+                    let args = fr.stack.split_off(len - argc as usize);
+                    // Sync the caller back, call, then lift the callee into
+                    // the fast loop.
+                    self.frames.push(CallFrame {
+                        chunk: fr.chunk.clone(),
+                        ip: fr.ip,
+                        slots: std::mem::take(&mut fr.slots),
+                        init: std::mem::take(&mut fr.init),
+                        stack: std::mem::take(&mut fr.stack),
+                        kind: rebuild_kind(&mut fr),
+                    });
                     self.call(&name, args, span)?;
+                    fr = take_top(&mut self.frames);
                 }
                 Instr::Ret => {
-                    let result = self
-                        .frames
-                        .last_mut()
-                        .unwrap()
-                        .stack
-                        .pop()
-                        .unwrap_or(Value::None);
-                    let frame = self.frames.pop().unwrap();
-                    match frame.kind {
-                        FrameKind::Module => return Ok(result),
-                        FrameKind::Function {
-                            proto,
-                            old_snapshots,
-                        } => {
-                            let result =
-                                self.check_ensures(&proto, &frame.slots, result, old_snapshots)?;
-                            if self.frames.is_empty() {
-                                return Ok(result);
+                    let result = fr.stack.pop().unwrap_or(Value::None);
+                    if fr.is_module {
+                        return Ok(result);
+                    }
+                    let proto = fr.proto.clone().expect("function frame proto");
+                    let old = fr.old.take();
+                    let result = self.check_ensures(&proto, &fr.slots, result, old)?;
+                    match self.frames.last_mut() {
+                        None => return Ok(result),
+                        Some(caller) => caller.stack.push(result),
+                    }
+                    fr = take_top(&mut self.frames);
+                }
+                Instr::IncLocal { slot, sp } => {
+                    let read_span = fr.chunk.fused_spans[sp as usize];
+                    let lhs = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        slot,
+                        read_span,
+                    )?;
+                    let one = Value::Int(1);
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &lhs, &one, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &lhs, &one, span)?,
+                    };
+                    let s = slot as usize;
+                    while fr.slots.len() <= s {
+                        fr.slots.push(Value::None);
+                        fr.init.push(false);
+                    }
+                    fr.slots[s] = v;
+                    fr.init[s] = true;
+                }
+                Instr::OpLocal { op, slot, sp } => {
+                    let read_span = fr.chunk.fused_spans[sp as usize];
+                    let lhs = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        slot,
+                        read_span,
+                    )?;
+                    let v = match op {
+                        3..=5 => {
+                            // Fused multiply: stack holds [a, b] (Mul not
+                            // yet applied); the extra fused span carries the
+                            // multiplication's own span for its errors.
+                            let mul_span = fr.chunk.fused_spans[sp as usize + 1];
+                            let b = fr.stack.pop().unwrap_or(Value::None);
+                            let a = fr.stack.pop().unwrap_or(Value::None);
+                            let product = match scalar_binop(
+                                crate::ast::BinOp::Mul,
+                                &a,
+                                &b,
+                                mul_span,
+                            ) {
+                                Some(res) => res?,
+                                None => value::binop(crate::ast::BinOp::Mul, &a, &b, mul_span)?,
+                            };
+                            let binop = local_op(op % 3);
+                            match scalar_binop(binop, &lhs, &product, span) {
+                                Some(res) => res?,
+                                None => value::binop(binop, &lhs, &product, span)?,
                             }
-                            self.frames.last_mut().unwrap().stack.push(result);
                         }
+                        _ => {
+                            let rhs = fr.stack.pop().unwrap_or(Value::None);
+                            let binop = local_op(op);
+                            match scalar_binop(binop, &lhs, &rhs, span) {
+                                Some(res) => res?,
+                                None => value::binop(binop, &lhs, &rhs, span)?,
+                            }
+                        }
+                    };
+                    let s = slot as usize;
+                    while fr.slots.len() <= s {
+                        fr.slots.push(Value::None);
+                        fr.init.push(false);
+                    }
+                    fr.slots[s] = v;
+                    fr.init[s] = true;
+                }
+                Instr::GetIndexLL { obj, idx, sp } => {
+                    let obj_span = fr.chunk.fused_spans[sp as usize];
+                    let idx_span = fr.chunk.fused_spans[sp as usize + 1];
+                    check_slot_init(&fr.init, obj, obj_span, false, &fr.chunk.slot_names)?;
+                    check_slot_init(&fr.init, idx, idx_span, false, &fr.chunk.slot_names)?;
+                    let v = slot_index(&fr.slots, obj, idx, span)?;
+                    fr.stack.push(v);
+                }
+                Instr::GetIndexSL { idx, sp } => {
+                    let idx_span = fr.chunk.fused_spans[sp as usize];
+                    let obj = fr.stack.pop().unwrap_or(Value::None);
+                    let index = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        idx,
+                        idx_span,
+                    )?;
+                    let v = fast_index(&obj, &index, span)?;
+                    fr.stack.push(v);
+                }
+                Instr::SetIndexLL { obj, idx, sp } => {
+                    let obj_span = fr.chunk.fused_spans[sp as usize];
+                    let idx_span = fr.chunk.fused_spans[sp as usize + 1];
+                    let val = fr.stack.pop().unwrap_or(Value::None);
+                    let list = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        obj,
+                        obj_span,
+                    )?;
+                    let index = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        idx,
+                        idx_span,
+                    )?;
+                    value::index_assign(&list, &index, val, span)?;
+                }
+                Instr::AxpyStep { acc, a, ia, b, ib, sp } => {
+                    let t = &fr.chunk.fused_spans[sp as usize..sp as usize + 8];
+                    // Uninit checks in the generic error order, then in-place
+                    // reads: no Rc clones for the two lists.
+                    check_slot_init(&fr.init, a, t[0], false, &fr.chunk.slot_names)?;
+                    check_slot_init(&fr.init, ia, t[1], false, &fr.chunk.slot_names)?;
+                    let va = slot_index(&fr.slots, a, ia, t[2])?;
+                    check_slot_init(&fr.init, b, t[3], false, &fr.chunk.slot_names)?;
+                    check_slot_init(&fr.init, ib, t[4], false, &fr.chunk.slot_names)?;
+                    let vb = slot_index(&fr.slots, b, ib, t[5])?;
+                    let accv = fused_slot_value(
+                        &fr.slots, &fr.init, false, &fr.chunk.slot_names, acc, t[6],
+                    )?;
+                    let product = match scalar_binop(crate::ast::BinOp::Mul, &va, &vb, t[7]) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Mul, &va, &vb, t[7])?,
+                    };
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &accv, &product, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &accv, &product, span)?,
+                    };
+                    let s = acc as usize;
+                    fr.slots[s] = v;
+                    fr.init[s] = true;
+                }
+                Instr::CmpLocalJump { op, a, b, sp, target } => {
+                    let a_span = fr.chunk.fused_spans[sp as usize];
+                    let b_span = fr.chunk.fused_spans[sp as usize + 1];
+                    let lhs = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        a,
+                        a_span,
+                    )?;
+                    let rhs = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        b,
+                        b_span,
+                    )?;
+                    let binop = cmp_op(op);
+                    let cond = match scalar_binop(binop, &lhs, &rhs, span) {
+                        Some(res) => res?,
+                        None => value::binop(binop, &lhs, &rhs, span)?,
+                    };
+                    if !cond.expect_bool(span, "condition")? {
+                        fr.ip = target as usize;
                     }
                 }
             }
         }
     }
 
-    fn tick(&mut self, span: Span) -> VResult<()> {
-        self.steps += 1;
-        if self.steps > self.limits.max_steps {
-            return err(
-                ErrorKind::StepBudget,
-                span,
-                "step budget exceeded (possible infinite loop)",
-            );
-        }
-        Ok(())
-    }
 
-    fn const_value(&self, idx: u16) -> Value {
-        let consts = &self.frames.last().unwrap().chunk.consts;
-        match &consts[idx as usize] {
-            Const::Int(v) => Value::Int(*v),
-            Const::Float(v) => Value::Float(*v),
-            Const::Bool(v) => Value::Bool(*v),
-            Const::Str(s) => Value::Str(s.clone()),
-            Const::None => Value::None,
-        }
-    }
-
-    fn str_of(&self, idx: u16) -> &str {
-        let consts = &self.frames.last().unwrap().chunk.consts;
-        match &consts[idx as usize] {
-            Const::Str(s) => s.as_ref(),
-            _ => panic!("constant is not a string"),
-        }
-    }
 
     fn push(&mut self, v: Value) {
         self.frames.last_mut().unwrap().stack.push(v);
     }
 
-    fn peek(&mut self) -> Value {
-        self.frames
-            .last()
-            .unwrap()
-            .stack
-            .last()
-            .cloned()
-            .unwrap_or(Value::None)
-    }
 
-    fn pop(&mut self) -> Value {
-        self.frames
-            .last_mut()
-            .unwrap()
-            .stack
-            .pop()
-            .unwrap_or(Value::None)
-    }
 
-    fn pop_args(&mut self, argc: usize) -> Vec<Value> {
-        let f = self.frames.last_mut().unwrap();
-        let len = f.stack.len();
-        f.stack.split_off(len - argc)
-    }
 
-    fn arith(&mut self, span: Span, op: crate::ast::BinOp) -> VResult<()> {
-        let f = self.frames.last_mut().unwrap();
-        let r = f.stack.pop().unwrap_or(Value::None);
-        let l = f.stack.pop().unwrap_or(Value::None);
-        let v = value::binop(op, &l, &r, span)?;
-        f.stack.push(v);
-        Ok(())
-    }
 
-    /// Dynamic name load in a function/module frame: functions (as values)
-    /// error, then globals, then builtin-as-value error, then NameError.
-    fn load_dynamic(&self, name: &str, span: Span) -> VResult<Value> {
-        if self.functions.contains_key(name) {
-            return err(
-                ErrorKind::Type,
-                span,
-                format!("function '{name}' cannot be used as a value; functions are not first-class"),
-            );
-        }
-        if let Some(v) = self.globals.get(name) {
-            return Ok(v.clone());
-        }
-        if builtins::lookup(name).is_some() {
-            return err(
-                ErrorKind::Type,
-                span,
-                format!("builtin '{name}' cannot be used as a value; call it"),
-            );
-        }
-        err(
-            ErrorKind::Name,
-            span,
-            format!("name '{name}' is not defined"),
-        )
-    }
-
+    /// Apply a fused slot op: shared shape-checking for the superinstructions
+    /// so the main loop and the contract loop stay byte-identical to the
+    /// generic instruction sequences they replace.
     fn call(&mut self, name: &str, args: Vec<Value>, span: Span) -> VResult<()> {
         if let Some(id) = builtins::lookup(name) {
             let v = builtins::call(id, &args, span, &self.sink)?;
@@ -491,7 +733,14 @@ impl Vm {
             }
             let instr = chunk.code[ip];
             let span = chunk.spans[ip];
-            self.tick(span)?;
+            self.steps += 1;
+            if self.steps > self.limits.max_steps {
+                return err(
+                    ErrorKind::StepBudget,
+                    span,
+                    "step budget exceeded (possible infinite loop)",
+                );
+            }
             ip += 1;
             match instr {
                 Instr::Const(idx) => stack.push(match &chunk.consts[idx as usize] {
@@ -557,7 +806,7 @@ impl Vm {
                 Instr::GetIndex => {
                     let idx = stack.pop().unwrap_or(Value::None);
                     let obj = stack.pop().unwrap_or(Value::None);
-                    stack.push(value::index_value(&obj, &idx, span)?);
+                    stack.push(fast_index(&obj, &idx, span)?);
                 }
                 Instr::SetIndex => {
                     // Stack holds [value, obj, index] (RHS compiled first).
@@ -565,6 +814,139 @@ impl Vm {
                     let obj = stack.pop().unwrap_or(Value::None);
                     let val = stack.pop().unwrap_or(Value::None);
                     value::index_assign(&obj, &idx, val, span)?;
+                }
+                Instr::IncLocal { slot, sp } => {
+                    let read_span = chunk.fused_spans[sp as usize];
+                    let lhs = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, slot, read_span,
+                    )?;
+                    let one = Value::Int(1);
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &lhs, &one, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &lhs, &one, span)?,
+                    };
+                    let s = slot as usize;
+                    while slots.len() <= s {
+                        slots.push(Value::None);
+                        init.push(false);
+                    }
+                    slots[s] = v;
+                    init[s] = true;
+                }
+                Instr::OpLocal { op, slot, sp } => {
+                    let read_span = chunk.fused_spans[sp as usize];
+                    let lhs = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, slot, read_span,
+                    )?;
+                    let v = match op {
+                        3..=5 => {
+                            let mul_span = chunk.fused_spans[sp as usize + 1];
+                            let b = stack.pop().unwrap_or(Value::None);
+                            let a = stack.pop().unwrap_or(Value::None);
+                            let product =
+                                match scalar_binop(crate::ast::BinOp::Mul, &a, &b, mul_span) {
+                                    Some(res) => res?,
+                                    None => value::binop(crate::ast::BinOp::Mul, &a, &b, mul_span)?,
+                                };
+                            let binop = local_op(op % 3);
+                            match scalar_binop(binop, &lhs, &product, span) {
+                                Some(res) => res?,
+                                None => value::binop(binop, &lhs, &product, span)?,
+                            }
+                        }
+                        _ => {
+                            let rhs = stack.pop().unwrap_or(Value::None);
+                            let binop = local_op(op);
+                            match scalar_binop(binop, &lhs, &rhs, span) {
+                                Some(res) => res?,
+                                None => value::binop(binop, &lhs, &rhs, span)?,
+                            }
+                        }
+                    };
+                    let s = slot as usize;
+                    while slots.len() <= s {
+                        slots.push(Value::None);
+                        init.push(false);
+                    }
+                    slots[s] = v;
+                    init[s] = true;
+                }
+                Instr::GetIndexLL { obj, idx, sp } => {
+                    let obj_span = chunk.fused_spans[sp as usize];
+                    let idx_span = chunk.fused_spans[sp as usize + 1];
+                    let list = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, obj, obj_span,
+                    )?;
+                    let index = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, idx, idx_span,
+                    )?;
+                    stack.push(fast_index(&list, &index, span)?);
+                }
+                Instr::SetIndexLL { obj, idx, sp } => {
+                    let obj_span = chunk.fused_spans[sp as usize];
+                    let idx_span = chunk.fused_spans[sp as usize + 1];
+                    let val = stack.pop().unwrap_or(Value::None);
+                    let list = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, obj, obj_span,
+                    )?;
+                    let index = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, idx, idx_span,
+                    )?;
+                    value::index_assign(&list, &index, val, span)?;
+                }
+                Instr::AxpyStep { acc, a, ia, b, ib, sp } => {
+                    let t = &chunk.fused_spans[sp as usize..sp as usize + 8];
+                    let list_a =
+                        fused_slot_value(&slots, &init, true, &chunk.slot_names, a, t[0])?;
+                    let index_a =
+                        fused_slot_value(&slots, &init, true, &chunk.slot_names, ia, t[1])?;
+                    let va = fast_index(&list_a, &index_a, t[2])?;
+                    let list_b =
+                        fused_slot_value(&slots, &init, true, &chunk.slot_names, b, t[3])?;
+                    let index_b =
+                        fused_slot_value(&slots, &init, true, &chunk.slot_names, ib, t[4])?;
+                    let vb = fast_index(&list_b, &index_b, t[5])?;
+                    let accv =
+                        fused_slot_value(&slots, &init, true, &chunk.slot_names, acc, t[6])?;
+                    let product = match scalar_binop(crate::ast::BinOp::Mul, &va, &vb, t[7]) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Mul, &va, &vb, t[7])?,
+                    };
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &accv, &product, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &accv, &product, span)?,
+                    };
+                    let s = acc as usize;
+                    while slots.len() <= s {
+                        slots.push(Value::None);
+                        init.push(false);
+                    }
+                    slots[s] = v;
+                    init[s] = true;
+                }
+                Instr::CmpLocalJump { op, a, b, sp, target } => {
+                    let a_span = chunk.fused_spans[sp as usize];
+                    let b_span = chunk.fused_spans[sp as usize + 1];
+                    let lhs =
+                        fused_slot_value(&slots, &init, true, &chunk.slot_names, a, a_span)?;
+                    let rhs =
+                        fused_slot_value(&slots, &init, true, &chunk.slot_names, b, b_span)?;
+                    let binop = cmp_op(op);
+                    let cond = match scalar_binop(binop, &lhs, &rhs, span) {
+                        Some(res) => res?,
+                        None => value::binop(binop, &lhs, &rhs, span)?,
+                    };
+                    if !cond.expect_bool(span, "condition")? {
+                        ip = target as usize;
+                    }
+                }
+                Instr::GetIndexSL { idx, sp } => {
+                    let idx_span = chunk.fused_spans[sp as usize];
+                    let obj = stack.pop().unwrap_or(Value::None);
+                    let index = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, idx, idx_span,
+                    )?;
+                    stack.push(fast_index(&obj, &index, span)?);
                 }
                 Instr::Pop => {
                     stack.pop();
@@ -746,3 +1128,132 @@ fn contract_violation(contract: &ContractChunk, fname: &str) -> crate::error::He
         expr_text: contract.expr_text.to_string(),
     })
 }
+
+/// List index with one RefCell borrow when the shape is (list, int-like);
+/// falls back to the full dynamic path otherwise. Semantics are exactly
+/// `value::index_value`.
+/// Index a list held in a slot without cloning its `Rc`: the borrow lives
+/// only long enough to copy the element out. Falls back to `fast_index`
+/// (same semantics) for any non-(list, int-like) shape.
+#[inline]
+fn slot_index(slots: &[Value], obj: u16, idx: u16, span: Span) -> VResult<Value> {
+    // The caller has already run the uninit checks in generic order; this
+    // helper only avoids the Rc clones.
+    let objv = &slots[obj as usize];
+    let idxv = &slots[idx as usize];
+    match (objv, idxv) {
+        (Value::List(items), iv) if iv.as_i64().is_some() => {
+            let items = items.borrow();
+            let i = iv.check_index(items.len(), span)?;
+            Ok(items[i].clone())
+        }
+        _ => {
+            let o2 = objv.clone();
+            let i2 = idxv.clone();
+            fast_index(&o2, &i2, span)
+        }
+    }
+}
+
+
+#[inline]
+fn fast_index(obj: &Value, idx: &Value, span: Span) -> VResult<Value> {
+    match (obj, idx) {
+        (Value::List(items), i) if i.as_i64().is_some() => {
+            let items = items.borrow();
+            let i = i.check_index(items.len(), span)?;
+            Ok(items[i].clone())
+        }
+        _ => value::index_value(obj, idx, span),
+    }
+}
+
+/// Scalar fast path shared by the VM and the fused slot ops: `None` means
+/// the dynamic binop must take over (lists, strings, bools, mixed coercions);
+/// `Some` carries exactly `value::binop`'s result or error.
+#[inline]
+fn scalar_binop(
+    op: crate::ast::BinOp,
+    l: &Value,
+    r: &Value,
+    span: Span,
+) -> Option<VResult<Value>> {
+    use crate::ast::BinOp as B;
+    Some(match (l, r) {
+        (Value::Float(x), Value::Float(y)) => match op {
+            B::Add => Ok(Value::Float(x + y)),
+            B::Sub => Ok(Value::Float(x - y)),
+            B::Mul => Ok(Value::Float(x * y)),
+            B::Div => {
+                if *y == 0.0 {
+                    return Some(err(
+                        ErrorKind::ZeroDivision,
+                        span,
+                        "float division by zero",
+                    ));
+                }
+                Ok(Value::Float(x / y))
+            }
+            B::Lt => Ok(Value::Bool(lt_f64(*x, *y))),
+            B::Le => Ok(Value::Bool(le_f64(*x, *y))),
+            B::Gt => Ok(Value::Bool(lt_f64(*y, *x))),
+            B::Ge => Ok(Value::Bool(le_f64(*y, *x))),
+            _ => return None,
+        },
+        (Value::Int(x), Value::Int(y)) => match op {
+            B::Add => match x.checked_add(*y) {
+                Some(v) => Ok(Value::Int(v)),
+                None => err(ErrorKind::Overflow, span, "integer overflow in '+'"),
+            },
+            B::Sub => match x.checked_sub(*y) {
+                Some(v) => Ok(Value::Int(v)),
+                None => err(ErrorKind::Overflow, span, "integer overflow in '-'"),
+            },
+            B::Mul => match x.checked_mul(*y) {
+                Some(v) => Ok(Value::Int(v)),
+                None => err(ErrorKind::Overflow, span, "integer overflow in '*'"),
+            },
+            B::Lt => Ok(Value::Bool(x < y)),
+            B::Le => Ok(Value::Bool(x <= y)),
+            B::Gt => Ok(Value::Bool(x > y)),
+            B::Ge => Ok(Value::Bool(x >= y)),
+            B::Eq => Ok(Value::Bool(x == y)),
+            B::Ne => Ok(Value::Bool(x != y)),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Fused CmpLocalJump opcode -> BinOp (0 Lt, 1 Gt, 2 Le, 3 Ge).
+fn cmp_op(op: u8) -> crate::ast::BinOp {
+    match op {
+        0 => crate::ast::BinOp::Lt,
+        1 => crate::ast::BinOp::Gt,
+        2 => crate::ast::BinOp::Le,
+        _ => crate::ast::BinOp::Ge,
+    }
+}
+
+/// OpLocal opcode -> arithmetic BinOp (0 Add, 1 Sub, 2 Mul; 3..5 are the
+/// fused-multiply forms of the same three).
+fn local_op(op: u8) -> crate::ast::BinOp {
+    match op {
+        0 | 3 => crate::ast::BinOp::Add,
+        1 | 4 => crate::ast::BinOp::Sub,
+        _ => crate::ast::BinOp::Mul,
+    }
+}
+
+/// Float comparison with the same NaN fallback as `value::compare`:
+/// unordered compares equal, so `NaN < x` is false and `NaN <= x` is false.
+fn lt_f64(a: f64, b: f64) -> bool {
+    a.partial_cmp(&b).map(|o| o == std::cmp::Ordering::Less).unwrap_or(false)
+}
+
+fn le_f64(a: f64, b: f64) -> bool {
+    a.partial_cmp(&b)
+        .map(|o| o != std::cmp::Ordering::Greater)
+        .unwrap_or(true)
+}
+

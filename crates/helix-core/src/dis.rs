@@ -139,6 +139,42 @@ fn format_instr(instr: &Instr) -> String {
         Instr::MakeFunc(a) => ("MakeFunc", Some(a.to_string())),
         Instr::Call(n, argc) => ("Call", Some(format!("{n}, {argc}"))),
         Instr::Ret => ("Ret", None),
+        Instr::IncLocal { slot, sp } => ("IncLocal", Some(format!("{slot}, sp{sp}"))),
+        Instr::OpLocal { op, slot, sp } => (
+            "OpLocal",
+            Some(format!("{}, {}, sp{}", match op {
+                0 => "Add",
+                1 => "Sub",
+                2 => "Mul",
+                3 => "Add*Mul",
+                4 => "Sub*Mul",
+                _ => "Mul*Mul",
+            }, slot, sp)),
+        ),
+        Instr::GetIndexLL { obj, idx, sp } => {
+            ("GetIndexLL", Some(format!("{obj}, {idx}, sp{sp}")))
+        }
+        Instr::SetIndexLL { obj, idx, sp } => {
+            ("SetIndexLL", Some(format!("{obj}, {idx}, sp{sp}")))
+        }
+        Instr::CmpLocalJump { op, a, b, sp, target } => (
+            "CmpLocalJump",
+            Some(format!(
+                "{}, {}, {}, sp{} -> {}",
+                match op {
+                    0 => "Lt",
+                    1 => "Gt",
+                    2 => "Le",
+                    _ => "Ge",
+                },
+                a, b, sp, target
+            )),
+        ),
+        Instr::GetIndexSL { idx, sp } => ("GetIndexSL", Some(format!("{idx}, sp{sp}"))),
+        Instr::AxpyStep { acc, a, ia, b, ib, sp } => (
+            "AxpyStep",
+            Some(format!("{acc} += {a}[{ia}] * {b}[{ib}], sp{sp}")),
+        ),
     };
     match arg {
         Some(a) => format!("{name} {a}"),
@@ -155,6 +191,24 @@ fn instr_comment(instr: &Instr, chunk: &crate::compile::Chunk) -> String {
                 .cloned()
                 .unwrap_or_default();
             format!("; {name} ")
+        }
+        Instr::IncLocal { slot, .. } | Instr::OpLocal { slot, .. } => {
+            let name = chunk
+                .slot_names
+                .get(*slot as usize)
+                .cloned()
+                .unwrap_or_default();
+            format!("; {name} ")
+        }
+        Instr::AxpyStep { acc, a, ia, b, ib, .. } => {
+            let n = |s: &u16| chunk.slot_names.get(*s as usize).cloned().unwrap_or_default();
+            format!("; {} = {} + {}[{}] * {}[{}] ", n(acc), n(acc), n(a), n(ia), n(b), n(ib))
+        }
+        Instr::GetIndexLL { obj, idx, .. } | Instr::SetIndexLL { obj, idx, .. }
+        | Instr::CmpLocalJump { a: obj, b: idx, .. } => {
+            let a = chunk.slot_names.get(*obj as usize).cloned().unwrap_or_default();
+            let b = chunk.slot_names.get(*idx as usize).cloned().unwrap_or_default();
+            format!("; {a}[{b}] ")
         }
         Instr::LoadName(idx) | Instr::StoreName(idx) | Instr::MakeFunc(idx) => {
             format!("; {} ", const_str(chunk, *idx))

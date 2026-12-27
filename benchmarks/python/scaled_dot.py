@@ -1,5 +1,6 @@
 # Transcription of the scaled dot driver: n=256 inputs built once, then the
 # kernel called 50 times — the same workload as `helix bench`'s scaled row.
+import time
 import timeit
 
 def dot(a, b, n):
@@ -26,4 +27,4 @@ def once():
     return r
 
 assert once() is not None
-print(timeit.timeit(once, number=20) / 20 * 1e6)
+print(timeit.timeit(once, number=20, timer=time.process_time) / 20 * 1e6)

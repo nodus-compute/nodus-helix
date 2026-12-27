@@ -10,5 +10,6 @@ name = "helix"
 path = "src/main.rs"
 
 [dependencies]
+libc = "0.2"
 helix-core = { path = "../helix-core" }
 helix-check = { path = "../helix-check" }
