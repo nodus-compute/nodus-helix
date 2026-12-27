@@ -752,6 +752,28 @@ impl Vm {
             None
         };
 
+        // Native codegen (P3): at the contract-checked call boundary, run the
+        // compiled function if one exists. On any slow path the native code
+        // returns 1 and the VM body below runs instead, so semantics are
+        // exactly the VM's.
+        if let Some(nf) = crate::native::lookup(&proto) {
+            let arg_bits: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
+            let mut out: u64 = 0;
+            let rc = nf(
+                arg_bits.as_ptr(),
+                arg_bits.len(),
+                &mut out,
+                self.limits.max_steps,
+                &self.sink as *const SharedSink,
+            );
+            if rc == 0 {
+                let result = unsafe { Value::from_bits(out) };
+                let result = self.check_ensures(&proto, &args, result, old_snapshots)?;
+                self.push(result);
+                return Ok(());
+            }
+        }
+
         let mut slots = args;
         let mut init = vec![true; proto.nparams as usize];
         init.resize(proto.body.nlocals as usize, false);

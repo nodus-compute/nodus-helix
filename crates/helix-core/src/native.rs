@@ -1,0 +1,1564 @@
+//! Cranelift native-codegen pilot (performance campaign P3).
+//!
+//! Eligible Helix functions (the arithmetic kernel subset: no user calls, no
+//! globals, no strings, no mutation of argument lists) are compiled to native
+//! code with cranelift and invoked at the contract-checked call boundary: the
+//! VM checks `requires`, calls the native function, and checks `ensures` on
+//! the returned value.
+//!
+//! Execution is speculative. The native code implements only the fast paths
+//! (doubles, in-range immediate ints, in-bounds list indices, no errors) and
+//! bails out to the VM on anything else — an uninitialized slot, a boxed int,
+//! a mixed-type operation, a division by zero, a bounds error, an exhausted
+//! step budget. On bail-out the VM runs the function body itself, so results,
+//! error text, and spans are exactly the VM's. Because eligible functions
+//! never mutate a list that existed before the call (every `SetIndexLL`
+//! targets a list created inside the call), re-running the body after a
+//! bail-out has no observable side effect.
+//!
+//! Values are the same 64-bit NaN-boxed words the VM uses; the native code
+//! manipulates them directly and calls small `extern "C"` runtime helpers for
+//! anything that touches the heap (list indexing, list creation, builtins).
+
+use crate::builtins::{self, BuiltinId, SharedSink};
+use crate::compile::{Chunk, Const, FnProto, Instr};
+use crate::span::Span;
+use crate::value::{self, Value};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
+use cranelift_codegen::ir::types;
+use cranelift_codegen::ir::{
+    AbiParam, Block, Endianness, InstBuilder, MemFlagsData, StackSlotData, StackSlotKind,
+    Value as CValue,
+};
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
+use std::cell::RefCell;
+use std::mem::ManuallyDrop;
+
+/// Native function ABI: `(args, nargs, out, max_steps, sink) -> 0 ok | 1 fallback`.
+pub type NativeFn = extern "C" fn(*const u64, usize, *mut u64, u64, *const SharedSink) -> i64;
+
+const BAND: u64 = value::BITS_BAND;
+const NONINT: u64 = value::BITS_NONINT;
+const INT_PAYLOAD: u64 = value::BITS_INT_PAYLOAD;
+const BOOL_FALSE: u64 = value::BITS_BOOL_FALSE;
+const BOOL_TRUE: u64 = value::BITS_BOOL_TRUE;
+const NONE: u64 = value::BITS_NONE;
+const NEG_NAN_MIN: u64 = value::BITS_NEG_NAN_MIN;
+const POS_NAN: u64 = value::BITS_POS_NAN;
+const RT_ERR: u64 = value::BITS_RT_ERR;
+const UNINIT: u64 = value::BITS_UNINIT;
+
+/// `bitcast` requires an explicit byte order; the host is little-endian.
+#[inline]
+fn bitcast_flags() -> MemFlagsData {
+    MemFlagsData::new().with_endianness(Endianness::Little)
+}
+
+// ---------------------------------------------------------------------------
+// Runtime helpers (called from native code)
+// ---------------------------------------------------------------------------
+
+#[no_mangle]
+pub extern "C" fn helix_rt_clone(b: u64) -> u64 {
+    unsafe { value::bits_clone(b) }
+}
+
+#[no_mangle]
+pub extern "C" fn helix_rt_drop(b: u64) {
+    unsafe { value::bits_drop(b) }
+}
+
+fn binop_from_u64(op: u64) -> Option<crate::ast::BinOp> {
+    use crate::ast::BinOp as B;
+    Some(match op {
+        0 => B::Add,
+        1 => B::Sub,
+        2 => B::Mul,
+        3 => B::Div,
+        4 => B::FloorDiv,
+        5 => B::Mod,
+        6 => B::Eq,
+        7 => B::Ne,
+        8 => B::Lt,
+        9 => B::Le,
+        10 => B::Gt,
+        11 => B::Ge,
+        _ => return None,
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn helix_rt_binop(op: u64, a: u64, b: u64) -> u64 {
+    let Some(binop) = binop_from_u64(op) else {
+        return RT_ERR;
+    };
+    let av = ManuallyDrop::new(unsafe { Value::from_bits(a) });
+    let bv = ManuallyDrop::new(unsafe { Value::from_bits(b) });
+    match value::binop(binop, &av, &bv, Span::ZERO) {
+        Ok(v) => v.into_bits(),
+        Err(_) => RT_ERR,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn helix_rt_unary(op: u64, a: u64) -> u64 {
+    let av = ManuallyDrop::new(unsafe { Value::from_bits(a) });
+    let uop = match op {
+        0 => crate::ast::UnOp::Neg,
+        _ => crate::ast::UnOp::Not,
+    };
+    match value::unary(uop, &av, Span::ZERO) {
+        Ok(v) => v.into_bits(),
+        Err(_) => RT_ERR,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn helix_rt_index(obj: u64, idx: u64) -> u64 {
+    // Fast path: list + int-like index, one deref of the heap cell.
+    if value::bits_is_handle(obj) {
+        if let Some(i) = value::bits_as_i64(idx) {
+            let cell = unsafe { &*((obj & INT_PAYLOAD) as *const value::HeapCell) };
+            if let value::HeapCell::List(items) = cell {
+                let items = items.borrow();
+                let len = items.len();
+                if i >= 0 && (i as usize) < len {
+                    return items[i as usize].clone().into_bits();
+                }
+                return RT_ERR;
+            }
+        }
+    }
+    let ov = ManuallyDrop::new(unsafe { Value::from_bits(obj) });
+    let iv = ManuallyDrop::new(unsafe { Value::from_bits(idx) });
+    match value::index_value(&ov, &iv, Span::ZERO) {
+        Ok(v) => v.into_bits(),
+        Err(_) => RT_ERR,
+    }
+}
+
+/// Takes ownership of `val` (moved into the list on success, dropped on error).
+#[no_mangle]
+pub extern "C" fn helix_rt_index_assign(obj: u64, idx: u64, val: u64) -> u64 {
+    let ov = ManuallyDrop::new(unsafe { Value::from_bits(obj) });
+    let iv = ManuallyDrop::new(unsafe { Value::from_bits(idx) });
+    let vv = unsafe { Value::from_bits(val) };
+    match value::index_assign(&ov, &iv, vv, Span::ZERO) {
+        Ok(()) => 0,
+        Err(_) => RT_ERR,
+    }
+}
+
+/// Moves `n` owned values from `ptr` into a new list.
+#[no_mangle]
+pub extern "C" fn helix_rt_make_list(ptr: *const u64, n: usize) -> u64 {
+    let mut items = Vec::with_capacity(n);
+    for i in 0..n {
+        let b = unsafe { *ptr.add(i) };
+        items.push(unsafe { Value::from_bits(b) });
+    }
+    Value::list(items).into_bits()
+}
+
+/// Calls a builtin with `n` owned values at `ptr`; the args are dropped after
+/// the call (they were popped from the native operand stack).
+#[no_mangle]
+pub extern "C" fn helix_rt_builtin(id: u64, ptr: *const u64, n: usize, sink: *const SharedSink) -> u64 {
+    let bid = builtins::from_u8(id as u8);
+    if bid == BuiltinId::Print {
+        for i in 0..n {
+            unsafe { value::bits_drop(*ptr.add(i)) };
+        }
+        return RT_ERR;
+    }
+    let args: &[Value] = unsafe { std::slice::from_raw_parts(ptr as *const Value, n) };
+    let sink_ref: &SharedSink = unsafe { &*sink };
+    let r = builtins::call(bid, args, Span::ZERO, sink_ref);
+    for i in 0..n {
+        unsafe { value::bits_drop(*ptr.add(i)) };
+    }
+    match r {
+        Ok(v) => v.into_bits(),
+        Err(_) => RT_ERR,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Engine and cache
+// ---------------------------------------------------------------------------
+
+struct Engine {
+    modules: Vec<JITModule>,
+}
+
+thread_local! {
+    static ENGINE: RefCell<Option<Engine>> = const { RefCell::new(None) };
+}
+
+/// Native entry point for `proto`, compiled on first use and cached on the
+/// prototype. `None` when the function is outside the natively compilable
+/// subset.
+pub fn lookup(proto: &FnProto) -> Option<NativeFn> {
+    if native_disabled() {
+        return None;
+    }
+    *proto.native.get_or_init(|| compile_function(proto))
+}
+
+fn native_disabled() -> bool {
+    static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *DISABLED.get_or_init(|| std::env::var_os("HELIX_NO_NATIVE").is_some())
+}
+
+fn layout_ok() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(value::heap_layout_ok)
+}
+
+fn compile_function(proto: &FnProto) -> Option<NativeFn> {
+    if !layout_ok() {
+        return None;
+    }
+    if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+        eprintln!("native: {} eligible={} layout_ok={}", proto.name, eligible(proto), layout_ok());
+    }
+    if !eligible(proto) {
+        return None;
+    }
+    ENGINE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(Engine { modules: Vec::new() });
+        }
+        let engine = guard.as_mut().unwrap();
+        compile_into(engine, proto)
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Eligibility
+// ---------------------------------------------------------------------------
+
+fn eligible(proto: &FnProto) -> bool {
+    let chunk = &proto.body;
+    let nparams = proto.nparams as usize;
+    if chunk.code.is_empty() {
+        return false;
+    }
+    for ins in &chunk.code {
+        match ins {
+            // No writes to parameter slots: the ensures check sees the
+            // parameters' final values, which the native call does not return.
+            Instr::StoreLocal(s)
+            | Instr::OpLocal { slot: s, .. }
+            | Instr::IncLocal { slot: s, .. }
+            | Instr::IncLocalJump { slot: s, .. }
+            | Instr::AxpyStep { acc: s, .. }
+            | Instr::MatmulStep { acc: s, .. } => {
+                if (*s as usize) < nparams {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    for ins in &chunk.code {
+        match ins {
+            Instr::Const(i) => {
+                if matches!(chunk.consts[*i as usize], Const::Str(_)) {
+                    return false;
+                }
+            }
+            Instr::Null
+            | Instr::LoadLocal(_)
+            | Instr::StoreLocal(_)
+            | Instr::MakeList(_)
+            | Instr::Pop
+            | Instr::Add
+            | Instr::Sub
+            | Instr::Mul
+            | Instr::Div
+            | Instr::Neg
+            | Instr::Not
+            | Instr::Eq
+            | Instr::Ne
+            | Instr::Lt
+            | Instr::Le
+            | Instr::Gt
+            | Instr::Ge
+            | Instr::Jump(_)
+            | Instr::JumpIfFalsePop(_)
+            | Instr::JumpIfTruePop(_)
+            | Instr::IncLocal { .. }
+            | Instr::IncLocalJump { .. }
+            | Instr::OpLocal { .. }
+            | Instr::GetIndex
+            | Instr::GetIndexLL { .. }
+            | Instr::GetIndexSL { .. }
+            | Instr::BoolCheck(_)
+            | Instr::SetIndexLL { .. }
+            | Instr::AxpyStep { .. }
+            | Instr::MatmulStep { .. }
+            | Instr::CmpLocalJump { .. }
+            | Instr::CallBuiltin(_, _)
+            | Instr::Ret => {}
+            _ => return false,
+        }
+    }
+    for ins in &chunk.code {
+        if let Instr::CallBuiltin(id, _) = ins {
+            if builtins::from_u8(*id) == BuiltinId::Print {
+                return false;
+            }
+        }
+    }
+    fresh_lists_ok(chunk)
+}
+
+/// Abstract interpretation: every `SetIndexLL` must target a slot that holds
+/// a list created inside this call (never an argument), so a bail-out after
+/// a mutation cannot leave an observable side effect.
+fn fresh_lists_ok(chunk: &Chunk) -> bool {
+    #[derive(Clone, PartialEq)]
+    struct State {
+        slots: Vec<bool>,
+        stack: Vec<bool>,
+    }
+    fn meet(a: &State, b: &State) -> Option<State> {
+        if a.stack.len() != b.stack.len() {
+            return None;
+        }
+        Some(State {
+            slots: a.slots.iter().zip(&b.slots).map(|(x, y)| *x && *y).collect(),
+            stack: a.stack.iter().zip(&b.stack).map(|(x, y)| *x && *y).collect(),
+        })
+    }
+    fn propagate(
+        in_state: &mut [Option<State>],
+        work: &mut Vec<usize>,
+        succs: &[usize],
+        out: &State,
+    ) -> bool {
+        for &s in succs {
+            if s >= in_state.len() {
+                continue;
+            }
+            match &in_state[s] {
+                None => {
+                    in_state[s] = Some(out.clone());
+                    work.push(s);
+                }
+                Some(prev) => match meet(prev, out) {
+                    None => return false,
+                    Some(m) if &m != prev => {
+                        in_state[s] = Some(m);
+                        work.push(s);
+                    }
+                    _ => {}
+                },
+            }
+        }
+        true
+    }
+    let n = chunk.nlocals as usize;
+    let code = &chunk.code;
+    let mut in_state: Vec<Option<State>> = vec![None; code.len()];
+    in_state[0] = Some(State { slots: vec![false; n], stack: Vec::new() });
+    let mut work: Vec<usize> = vec![0];
+    let mut steps = 0usize;
+    while let Some(i) = work.pop() {
+        steps += 1;
+        if steps > 200_000 {
+            return false;
+        }
+        let st = in_state[i].clone().unwrap();
+        let mut out = st.clone();
+        let mut succs: Vec<usize> = Vec::new();
+        let pop = |st: &mut State| -> bool { st.stack.pop().unwrap_or(false) };
+        match &code[i] {
+            Instr::Const(_) | Instr::Null => out.stack.push(false),
+            Instr::LoadLocal(s) => out.stack.push(out.slots[*s as usize]),
+            Instr::StoreLocal(s) => {
+                let v = pop(&mut out);
+                out.slots[*s as usize] = v;
+            }
+            Instr::MakeList(k) => {
+                for _ in 0..*k {
+                    pop(&mut out);
+                }
+                out.stack.push(true);
+            }
+            Instr::Pop => {
+                pop(&mut out);
+            }
+            Instr::Add | Instr::Mul => {
+                let b = pop(&mut out);
+                let a = pop(&mut out);
+                out.stack.push(a || b);
+            }
+            Instr::Sub
+            | Instr::Div
+            | Instr::Eq
+            | Instr::Ne
+            | Instr::Lt
+            | Instr::Le
+            | Instr::Gt
+            | Instr::Ge => {
+                pop(&mut out);
+                pop(&mut out);
+                out.stack.push(false);
+            }
+            Instr::Neg | Instr::Not => {
+                pop(&mut out);
+                out.stack.push(false);
+            }
+            Instr::Jump(t) => {
+                if !propagate(&mut in_state, &mut work, &[*t as usize], &out) {
+                    return false;
+                }
+                continue;
+            }
+            Instr::JumpIfFalsePop(t) | Instr::JumpIfTruePop(t) => {
+                pop(&mut out);
+                succs.push(*t as usize);
+                succs.push(i + 1);
+            }
+            Instr::CmpLocalJump { target, .. } => {
+                succs.push(*target as usize);
+                succs.push(i + 1);
+            }
+            Instr::IncLocal { slot, .. } => {
+                out.slots[*slot as usize] = false;
+            }
+            Instr::IncLocalJump { slot, target, .. } => {
+                out.slots[*slot as usize] = false;
+                if !propagate(&mut in_state, &mut work, &[*target as usize], &out) {
+                    return false;
+                }
+                continue;
+            }
+            Instr::OpLocal { op, slot, .. } => {
+                let rhs = pop(&mut out);
+                let rhs2 = if (3..=5).contains(op) { pop(&mut out) } else { false };
+                let lhs = out.slots[*slot as usize];
+                let fresh = matches!(op, 0 | 2 | 3 | 5) && (lhs || rhs || rhs2);
+                out.slots[*slot as usize] = fresh;
+            }
+            Instr::GetIndex => {
+                pop(&mut out);
+                pop(&mut out);
+                out.stack.push(false);
+            }
+            Instr::BoolCheck(_) => {
+                pop(&mut out);
+                out.stack.push(false);
+            }
+            Instr::GetIndexLL { .. } => out.stack.push(false),
+            Instr::GetIndexSL { .. } => {
+                pop(&mut out);
+                out.stack.push(false);
+            }
+            Instr::SetIndexLL { obj, .. } => {
+                pop(&mut out);
+                if !out.slots[*obj as usize] {
+                    return false;
+                }
+            }
+            Instr::AxpyStep { acc, .. } | Instr::MatmulStep { acc, .. } => {
+                out.slots[*acc as usize] = false;
+            }
+            Instr::CallBuiltin(_, argc) => {
+                for _ in 0..*argc {
+                    pop(&mut out);
+                }
+                out.stack.push(false);
+            }
+            Instr::Ret => {
+                pop(&mut out);
+                if !propagate(&mut in_state, &mut work, &[], &out) {
+                    return false;
+                }
+                continue;
+            }
+            _ => return false,
+        }
+        succs.push(i + 1);
+        if !propagate(&mut in_state, &mut work, &succs, &out) {
+            return false;
+        }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Code generation
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Helpers {
+    clone: FuncId,
+    drop: FuncId,
+    binop: FuncId,
+    unary: FuncId,
+    index_assign: FuncId,
+    make_list: FuncId,
+    builtin: FuncId,
+}
+
+struct Emit<'a, 'b, 'c> {
+    b: FunctionBuilder<'a>,
+    module: &'c mut JITModule,
+    slots_base: CValue,
+    nlocals: usize,
+    sp: Variable,
+    loop_var: Variable,
+    temp_base: CValue,
+    fallback: Block,
+    ret_block: Block,
+    blocks: Vec<Block>,
+    chunk: &'b Chunk,
+    out_ptr: CValue,
+    sink_ptr: CValue,
+    max_steps: CValue,
+    helpers: Helpers,
+}
+
+fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
+    let chunk = &proto.body;
+    let nlocals = chunk.nlocals as usize;
+    let nparams = proto.nparams as usize;
+    let ntemps = chunk.code.len() + 2;
+
+    let mut flag_builder = settings::builder();
+    flag_builder.set("use_colocated_libcalls", "false").ok()?;
+    flag_builder.set("is_pic", "false").ok()?;
+    let isa_builder = cranelift_native::builder().ok()?;
+    let isa = isa_builder.finish(settings::Flags::new(flag_builder)).ok()?;
+    let mut jit_builder = JITBuilder::with_isa(isa, default_libcall_names());
+    jit_builder.symbol("helix_rt_clone", helix_rt_clone as *const u8);
+    jit_builder.symbol("helix_rt_drop", helix_rt_drop as *const u8);
+    jit_builder.symbol("helix_rt_binop", helix_rt_binop as *const u8);
+    jit_builder.symbol("helix_rt_unary", helix_rt_unary as *const u8);
+    jit_builder.symbol("helix_rt_index", helix_rt_index as *const u8);
+    jit_builder.symbol("helix_rt_index_assign", helix_rt_index_assign as *const u8);
+    jit_builder.symbol("helix_rt_make_list", helix_rt_make_list as *const u8);
+    jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
+    let mut module = JITModule::new(jit_builder);
+
+    let mut ctx = module.make_context();
+    let mut sig = module.make_signature();
+    for _ in 0..5 {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    ctx.func.signature = sig.clone();
+
+    let mut declare = |name: &str, nparams: usize, ret: bool| -> Option<FuncId> {
+        let mut s = module.make_signature();
+        for _ in 0..nparams {
+            s.params.push(AbiParam::new(types::I64));
+        }
+        if ret {
+            s.returns.push(AbiParam::new(types::I64));
+        }
+        module.declare_function(name, Linkage::Import, &s).ok()
+    };
+    let helpers = Helpers {
+        clone: declare("helix_rt_clone", 1, true)?,
+        drop: declare("helix_rt_drop", 1, false)?,
+        binop: declare("helix_rt_binop", 3, true)?,
+        unary: declare("helix_rt_unary", 2, true)?,
+        index_assign: declare("helix_rt_index_assign", 3, true)?,
+        make_list: declare("helix_rt_make_list", 2, true)?,
+        builtin: declare("helix_rt_builtin", 4, true)?,
+    };
+
+    let func_id = module.declare_function("helix_native", Linkage::Export, &sig).ok()?;
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let params = b.block_params(entry).to_vec();
+    let args_ptr = params[0];
+    let out_ptr = params[2];
+    let max_steps = params[3];
+    let sink_ptr = params[4];
+
+    let sp = b.declare_var(types::I64);
+    let loop_var = b.declare_var(types::I64);
+    let locals_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        (nlocals.max(1) * 8) as u32,
+        3,
+    ));
+    let slots_base = b.ins().stack_addr(types::I64, locals_slot, 0);
+    let temp_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        (ntemps * 8) as u32,
+        3,
+    ));
+    let temp_base = b.ins().stack_addr(types::I64, temp_slot, 0);
+
+    let uninit = b.ins().iconst(types::I64, UNINIT as i64);
+    for i in 0..nlocals {
+        b.ins().store(MemFlagsData::trusted(), uninit, slots_base, (i * 8) as i32);
+    }
+    let zero = b.ins().iconst(types::I64, 0);
+    b.def_var(sp, zero);
+    b.def_var(loop_var, zero);
+
+    for i in 0..nparams {
+        let p = b.ins().load(types::I64, MemFlagsData::trusted(), args_ptr, (i * 8) as i32);
+        let fref = module.declare_func_in_func(helpers.clone, b.func);
+        let call = b.ins().call(fref, &[p]);
+        let c = b.inst_results(call)[0];
+        b.ins().store(MemFlagsData::trusted(), c, slots_base, (i * 8) as i32);
+    }
+
+    let blocks: Vec<Block> = (0..chunk.code.len()).map(|_| b.create_block()).collect();
+    let fallback = b.create_block();
+    let ret_block = b.create_block();
+    b.ins().jump(blocks[0], &[]);
+
+    let mut e = Emit {
+        b,
+        module: &mut module,
+        slots_base,
+        nlocals,
+        sp,
+        loop_var,
+        temp_base,
+        fallback,
+        ret_block,
+        blocks: blocks.clone(),
+        chunk,
+        out_ptr,
+        sink_ptr,
+        max_steps,
+        helpers,
+    };
+    e.emit_all();
+
+    // Fallback block: drop every owned value and return 1.
+    e.b.switch_to_block(fallback);
+    e.drop_all();
+    let one = e.b.ins().iconst(types::I64, 1);
+    e.b.ins().return_(&[one]);
+
+    // Return block: pop the result (or None), store it to *out, drop the
+    // rest, return 0.
+    e.b.switch_to_block(ret_block);
+    let spv = e.b.use_var(e.sp);
+    let is_empty = e.b.ins().icmp_imm(IntCC::Equal, spv, 0);
+    let sp1 = e.b.ins().iadd_imm(spv, -1);
+    let zero = e.b.ins().iconst(types::I64, 0);
+    let safe_sp = e.b.ins().select(is_empty, zero, sp1);
+    let off = e.b.ins().ishl_imm(safe_sp, 3);
+    let addr = e.b.ins().iadd(e.temp_base, off);
+    let loaded = e.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+    let none = e.b.ins().iconst(types::I64, NONE as i64);
+    let result = e.b.ins().select(is_empty, none, loaded);
+    e.b.def_var(e.sp, safe_sp);
+    e.b.ins().store(MemFlagsData::trusted(), result, e.out_ptr, 0);
+    e.drop_all();
+    let zero = e.b.ins().iconst(types::I64, 0);
+    e.b.ins().return_(&[zero]);
+
+    for blk in blocks.iter().chain([&fallback, &ret_block]) {
+        e.b.seal_block(*blk);
+    }
+    e.b.finalize(module.target_config());
+
+    if let Err(e) = module.define_function(func_id, &mut ctx) {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: define_function failed: {e:?}");
+        }
+        return None;
+    }
+    module.clear_context(&mut ctx);
+    if let Err(e) = module.finalize_definitions() {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: finalize failed: {e:?}");
+        }
+        return None;
+    }
+    let code = module.get_finalized_function(func_id);
+    let f: NativeFn = unsafe { std::mem::transmute(code) };
+    engine.modules.push(module);
+    if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+        eprintln!("native: compiled {} -> {:p}", proto.name, code);
+    }
+    Some(f)
+}
+
+impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
+    fn slot(&mut self, i: usize) -> CValue {
+        self.b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.slots_base, (i * 8) as i32)
+    }
+
+    fn set_slot(&mut self, i: usize, v: CValue) {
+        self.b
+            .ins()
+            .store(MemFlagsData::trusted(), v, self.slots_base, (i * 8) as i32);
+    }
+
+    fn push(&mut self, v: CValue) {
+        let sp = self.b.use_var(self.sp);
+        let off = self.b.ins().ishl_imm(sp, 3);
+        let addr = self.b.ins().iadd(self.temp_base, off);
+        self.b.ins().store(MemFlagsData::trusted(), v, addr, 0);
+        let sp1 = self.b.ins().iadd_imm(sp, 1);
+        self.b.def_var(self.sp, sp1);
+    }
+
+    fn pop(&mut self) -> CValue {
+        let sp = self.b.use_var(self.sp);
+        let sp1 = self.b.ins().iadd_imm(sp, -1);
+        self.b.def_var(self.sp, sp1);
+        let off = self.b.ins().ishl_imm(sp1, 3);
+        let addr = self.b.ins().iadd(self.temp_base, off);
+        self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0)
+    }
+
+    fn guard(&mut self, cond: CValue) {
+        let cont = self.b.create_block();
+        self.b.ins().brif(cond, self.fallback, &[], cont, &[]);
+        self.b.switch_to_block(cont);
+        self.b.seal_block(cont);
+    }
+
+    fn guard_err(&mut self, v: CValue) {
+        let is_err = self.b.ins().icmp_imm(IntCC::Equal, v, RT_ERR as i64);
+        self.guard(is_err);
+    }
+
+    fn call(&mut self, which: FuncId, args: &[CValue]) -> CValue {
+        let fref = self.module.declare_func_in_func(which, self.b.func);
+        let call = self.b.ins().call(fref, args);
+        self.b.inst_results(call)[0]
+    }
+
+    fn call_void(&mut self, which: FuncId, args: &[CValue]) {
+        let fref = self.module.declare_func_in_func(which, self.b.func);
+        self.b.ins().call(fref, args);
+    }
+
+    fn drop_if_handle(&mut self, v: CValue) {
+        let is_h = self.is_handle(v);
+        let call_blk = self.b.create_block();
+        let cont = self.b.create_block();
+        self.b.ins().brif(is_h, call_blk, &[], cont, &[]);
+        self.b.switch_to_block(call_blk);
+        self.call_void(self.helpers.drop, &[v]);
+        self.b.ins().jump(cont, &[]);
+        self.b.switch_to_block(cont);
+        self.b.seal_block(call_blk);
+        self.b.seal_block(cont);
+    }
+
+    fn is_double(&mut self, v: CValue) -> CValue {
+        let hi = self.b.ins().ushr_imm(v, 48);
+        self.b.ins().icmp_imm(IntCC::UnsignedLessThan, hi, 0xFFF1)
+    }
+
+    fn is_imm_int(&mut self, v: CValue) -> CValue {
+        let masked = self.b.ins().band_imm(v, (BAND | NONINT) as i64);
+        self.b.ins().icmp_imm(IntCC::Equal, masked, BAND as i64)
+    }
+
+    fn is_handle(&mut self, v: CValue) -> CValue {
+        let masked = self.b.ins().band_imm(v, (BAND | NONINT | 7) as i64);
+        self.b.ins().icmp_imm(IntCC::Equal, masked, (BAND | NONINT) as i64)
+    }
+
+    fn bool_bits(&mut self, cond: CValue) -> CValue {
+        let t = self.b.ins().iconst(types::I64, BOOL_TRUE as i64);
+        let f = self.b.ins().iconst(types::I64, BOOL_FALSE as i64);
+        self.b.ins().select(cond, t, f)
+    }
+
+    fn sext47(&mut self, v: CValue) -> CValue {
+        let sh = self.b.ins().ishl_imm(v, 17);
+        self.b.ins().sshr_imm(sh, 17)
+    }
+
+    fn canon_double(&mut self, bits: CValue) -> CValue {
+        let is_neg_nan =
+            self.b.ins().icmp_imm(IntCC::UnsignedGreaterThanOrEqual, bits, NEG_NAN_MIN as i64);
+        let pos = self.b.ins().iconst(types::I64, POS_NAN as i64);
+        self.b.ins().select(is_neg_nan, pos, bits)
+    }
+
+    fn box_int(&mut self, r: CValue) -> CValue {
+        let masked = self.b.ins().band_imm(r, INT_PAYLOAD as i64);
+        self.b.ins().bor_imm(masked, BAND as i64)
+    }
+
+    fn int_in_range(&mut self, r: CValue) -> CValue {
+        let lo = self.b.ins().iconst(types::I64, -(1i64 << 46));
+        let hi = self.b.ins().iconst(types::I64, 1i64 << 46);
+        let ge = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, r, lo);
+        let lt = self.b.ins().icmp(IntCC::SignedLessThan, r, hi);
+        self.b.ins().band(ge, lt)
+    }
+
+    fn drop_all(&mut self) {
+        for i in 0..self.nlocals {
+            let v = self.slot(i);
+            self.drop_if_handle(v);
+        }
+        let sp = self.b.use_var(self.sp);
+        let idx = self.b.declare_var(types::I64);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        self.b.def_var(idx, zero);
+        let head = self.b.create_block();
+        let body = self.b.create_block();
+        let done = self.b.create_block();
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(head);
+        let i = self.b.use_var(idx);
+        let more = self.b.ins().icmp(IntCC::SignedLessThan, i, sp);
+        self.b.ins().brif(more, body, &[], done, &[]);
+        self.b.switch_to_block(body);
+        let off = self.b.ins().ishl_imm(i, 3);
+        let addr = self.b.ins().iadd(self.temp_base, off);
+        let v = self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+        self.drop_if_handle(v);
+        let i1 = self.b.ins().iadd_imm(i, 1);
+        self.b.def_var(idx, i1);
+        self.b.ins().jump(head, &[]);
+        self.b.switch_to_block(done);
+        self.b.seal_block(head);
+        self.b.seal_block(body);
+        self.b.seal_block(done);
+    }
+
+    fn loop_tick(&mut self) {
+        let c = self.b.use_var(self.loop_var);
+        let c1 = self.b.ins().iadd_imm(c, 1);
+        self.b.def_var(self.loop_var, c1);
+        let over = self.b.ins().icmp(IntCC::UnsignedGreaterThan, c1, self.max_steps);
+        self.guard(over);
+    }
+
+    fn emit_all(&mut self) {
+        let code_len = self.chunk.code.len();
+        for i in 0..code_len {
+            let ins = self.chunk.code[i];
+            self.b.switch_to_block(self.blocks[i]);
+            let next = if i + 1 < code_len { Some(self.blocks[i + 1]) } else { None };
+            self.emit_one(i, ins, next);
+        }
+    }
+
+    fn jump_next(&mut self, next: Option<Block>) {
+        match next {
+            Some(b) => {
+                self.b.ins().jump(b, &[]);
+            }
+            None => {
+                self.b.ins().jump(self.ret_block, &[]);
+            }
+        }
+    }
+
+    fn emit_one(&mut self, i: usize, ins: Instr, next: Option<Block>) {
+        match ins {
+            Instr::Const(idx) => {
+                let c = self.chunk.consts[idx as usize].clone();
+                match c {
+                    Const::Int(v) => {
+                        if v >= -(1i64 << 46) && v < (1i64 << 46) {
+                            let bits = BAND | ((v as u64) & INT_PAYLOAD);
+                            let k = self.b.ins().iconst(types::I64, bits as i64);
+                            self.push(k);
+                        } else {
+                            self.b.ins().jump(self.fallback, &[]);
+                            return;
+                        }
+                    }
+                    Const::Float(f) => {
+                        let mut bits = f.to_bits();
+                        if bits >= NEG_NAN_MIN {
+                            bits = POS_NAN;
+                        }
+                        let k = self.b.ins().iconst(types::I64, bits as i64);
+                        self.push(k);
+                    }
+                    Const::Bool(b) => {
+                        let k = self.b.ins().iconst(
+                            types::I64,
+                            if b { BOOL_TRUE } else { BOOL_FALSE } as i64,
+                        );
+                        self.push(k);
+                    }
+                    Const::None => {
+                        let k = self.b.ins().iconst(types::I64, NONE as i64);
+                        self.push(k);
+                    }
+                    Const::Str(_) => {
+                        self.b.ins().jump(self.fallback, &[]);
+                        return;
+                    }
+                }
+                self.jump_next(next);
+            }
+            Instr::Null => {
+                let k = self.b.ins().iconst(types::I64, NONE as i64);
+                self.push(k);
+                self.jump_next(next);
+            }
+            Instr::LoadLocal(slot) => {
+                let v = self.slot(slot as usize);
+                let is_uninit = self.b.ins().icmp_imm(IntCC::Equal, v, UNINIT as i64);
+                self.guard(is_uninit);
+                let c = self.call(self.helpers.clone, &[v]);
+                self.push(c);
+                self.jump_next(next);
+            }
+            Instr::StoreLocal(slot) => {
+                let v = self.pop();
+                let old = self.slot(slot as usize);
+                self.drop_if_handle(old);
+                self.set_slot(slot as usize, v);
+                self.jump_next(next);
+            }
+            Instr::Pop => {
+                let v = self.pop();
+                self.drop_if_handle(v);
+                self.jump_next(next);
+            }
+            Instr::MakeList(n) => {
+                let sp = self.b.use_var(self.sp);
+                let new_sp = self.b.ins().iadd_imm(sp, -(n as i64));
+                self.b.def_var(self.sp, new_sp);
+                let off = self.b.ins().ishl_imm(new_sp, 3);
+                let ptr = self.b.ins().iadd(self.temp_base, off);
+                let nk = self.b.ins().iconst(types::I64, n as i64);
+                let r = self.call(self.helpers.make_list, &[ptr, nk]);
+                self.guard_err(r);
+                self.push(r);
+                self.jump_next(next);
+            }
+            Instr::Add => self.emit_binop_instr(0, next),
+            Instr::Sub => self.emit_binop_instr(1, next),
+            Instr::Mul => self.emit_binop_instr(2, next),
+            Instr::Div => self.emit_binop_instr(3, next),
+            Instr::Eq => self.emit_binop_instr(6, next),
+            Instr::Ne => self.emit_binop_instr(7, next),
+            Instr::Lt => self.emit_binop_instr(8, next),
+            Instr::Le => self.emit_binop_instr(9, next),
+            Instr::Gt => self.emit_binop_instr(10, next),
+            Instr::Ge => self.emit_binop_instr(11, next),
+            Instr::Neg => {
+                let a = self.pop();
+                let is_d = self.is_double(a);
+                let is_i = self.is_imm_int(a);
+                let fast = self.b.ins().bor(is_d, is_i);
+                let fast_blk = self.b.create_block();
+                let slow_blk = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(fast, fast_blk, &[], slow_blk, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let d_blk = self.b.create_block();
+                let i_blk = self.b.create_block();
+                self.b.ins().brif(is_d, d_blk, &[], i_blk, &[]);
+                self.b.switch_to_block(d_blk);
+                self.b.seal_block(d_blk);
+                let f = self.b.ins().bitcast(types::F64, bitcast_flags(), a);
+                let r = self.b.ins().fneg(f);
+                let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), r);
+                let cb = self.canon_double(rb);
+                self.b.ins().jump(merge, &[cb.into()]);
+                self.b.switch_to_block(i_blk);
+                self.b.seal_block(i_blk);
+                let iv = self.sext47(a);
+                let r = self.b.ins().ineg(iv);
+                let in_range = self.int_in_range(r);
+                let ok = self.b.create_block();
+                self.b.ins().brif(in_range, ok, &[], slow_blk, &[]);
+                self.b.switch_to_block(ok);
+                self.b.seal_block(ok);
+                let b = self.box_int(r);
+                self.b.ins().jump(merge, &[b.into()]);
+                self.b.switch_to_block(slow_blk);
+                self.b.seal_block(slow_blk);
+                let opk = self.b.ins().iconst(types::I64, 0);
+                let s = self.call(self.helpers.unary, &[opk, a]);
+                self.b.ins().jump(merge, &[s.into()]);
+                self.b.switch_to_block(merge);
+                let res = self.b.append_block_param(merge, types::I64);
+                self.b.seal_block(merge);
+                self.guard_err(res);
+                self.drop_if_handle(a);
+                self.push(res);
+                self.jump_next(next);
+            }
+            Instr::Not => {
+                let a = self.pop();
+                let is_t = self.b.ins().icmp_imm(IntCC::Equal, a, BOOL_TRUE as i64);
+                let is_f = self.b.ins().icmp_imm(IntCC::Equal, a, BOOL_FALSE as i64);
+                let is_b = self.b.ins().bor(is_t, is_f);
+                let not_b = self.b.ins().icmp_imm(IntCC::Equal, is_b, 0);
+                self.guard(not_b);
+                let flipped = self.b.ins().bxor_imm(a, 1);
+                self.push(flipped);
+                self.jump_next(next);
+            }
+            Instr::Jump(t) => {
+                if (t as usize) <= i {
+                    self.loop_tick();
+                }
+                self.b.ins().jump(self.blocks[t as usize], &[]);
+            }
+            Instr::JumpIfFalsePop(t) => {
+                let v = self.pop();
+                let is_t = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_TRUE as i64);
+                let is_f = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_FALSE as i64);
+                let is_b = self.b.ins().bor(is_t, is_f);
+                let not_b = self.b.ins().icmp_imm(IntCC::Equal, is_b, 0);
+                self.guard(not_b);
+                let nxt = self.next_block(next);
+                self.b.ins().brif(is_t, nxt, &[], self.blocks[t as usize], &[]);
+            }
+            Instr::JumpIfTruePop(t) => {
+                let v = self.pop();
+                let is_t = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_TRUE as i64);
+                let is_f = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_FALSE as i64);
+                let is_b = self.b.ins().bor(is_t, is_f);
+                let not_b = self.b.ins().icmp_imm(IntCC::Equal, is_b, 0);
+                self.guard(not_b);
+                let nxt = self.next_block(next);
+                self.b.ins().brif(is_t, self.blocks[t as usize], &[], nxt, &[]);
+            }
+            Instr::CmpLocalJump { op, a, b, target, .. } => {
+                let binop = match op {
+                    0 => 8u8,
+                    1 => 10,
+                    2 => 9,
+                    _ => 11,
+                };
+                let va = self.slot(a as usize);
+                let vb = self.slot(b as usize);
+                let nxt = self.next_block(next);
+                self.emit_cmp_jump(binop, va, vb, self.blocks[target as usize], nxt);
+            }
+            Instr::IncLocal { slot, .. } => {
+                self.emit_inc(slot as usize);
+                self.jump_next(next);
+            }
+            Instr::IncLocalJump { slot, target, .. } => {
+                self.emit_inc(slot as usize);
+                if (target as usize) <= i {
+                    self.loop_tick();
+                }
+                self.b.ins().jump(self.blocks[target as usize], &[]);
+            }
+            Instr::OpLocal { op, slot, .. } => {
+                let slot = slot as usize;
+                let lhs = self.slot(slot);
+                let binop = match op {
+                    0 | 3 => 0u8,
+                    1 | 4 => 1,
+                    _ => 2,
+                };
+                let res = if (3..=5).contains(&op) {
+                    let b = self.pop();
+                    let a = self.pop();
+                    let prod = self.emit_double_binop(2, a, b);
+                    self.drop_if_handle(a);
+                    self.drop_if_handle(b);
+                    self.guard_err(prod);
+                    let r = self.emit_double_binop(binop, lhs, prod);
+                    self.drop_if_handle(prod);
+                    self.guard_err(r);
+                    r
+                } else {
+                    let rhs = self.pop();
+                    let r = self.emit_double_binop(binop, lhs, rhs);
+                    self.drop_if_handle(rhs);
+                    self.guard_err(r);
+                    r
+                };
+                let old = self.slot(slot);
+                self.drop_if_handle(old);
+                self.set_slot(slot, res);
+                self.jump_next(next);
+            }
+            Instr::GetIndex => {
+                let ix = self.pop();
+                let o = self.pop();
+                let r = self.emit_index_fast(o, ix);
+                self.drop_if_handle(o);
+                self.drop_if_handle(ix);
+                self.push(r);
+                self.jump_next(next);
+            }
+            Instr::BoolCheck(_) => {
+                let v = self.pop();
+                let is_t = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_TRUE as i64);
+                let is_f = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_FALSE as i64);
+                let is_b = self.b.ins().bor(is_t, is_f);
+                let not_b = self.b.ins().icmp_imm(IntCC::Equal, is_b, 0);
+                self.guard(not_b);
+                self.push(v);
+                self.jump_next(next);
+            }
+            Instr::GetIndexLL { obj, idx, .. } => {
+                let o = self.slot(obj as usize);
+                let ix = self.slot(idx as usize);
+                let r = self.emit_index_fast(o, ix);
+                self.push(r);
+                self.jump_next(next);
+            }
+            Instr::GetIndexSL { idx, .. } => {
+                let o = self.pop();
+                let ix = self.slot(idx as usize);
+                let r = self.emit_index_fast(o, ix);
+                self.drop_if_handle(o);
+                self.push(r);
+                self.jump_next(next);
+            }
+            Instr::SetIndexLL { obj, idx, .. } => {
+                let v = self.pop();
+                let o = self.slot(obj as usize);
+                let ix = self.slot(idx as usize);
+                let r = self.call(self.helpers.index_assign, &[o, ix, v]);
+                self.guard_err(r);
+                self.jump_next(next);
+            }
+            Instr::AxpyStep { acc, a, ia, b, ib, .. } => {
+                let ao = self.slot(a as usize);
+                let ai = self.slot(ia as usize);
+                let va = self.emit_index_fast(ao, ai);
+                let bo = self.slot(b as usize);
+                let bi = self.slot(ib as usize);
+                let vb = self.emit_index_fast(bo, bi);
+                let da = self.is_double(va);
+                let db = self.is_double(vb);
+                let both_d = self.b.ins().band(da, db);
+                let not_both = self.b.ins().icmp_imm(IntCC::Equal, both_d, 0);
+                let fb_blk = self.b.create_block();
+                let fast_blk = self.b.create_block();
+                self.b.ins().brif(not_both, fb_blk, &[], fast_blk, &[]);
+                self.b.switch_to_block(fb_blk);
+                self.b.seal_block(fb_blk);
+                self.drop_if_handle(va);
+                self.drop_if_handle(vb);
+                self.b.ins().jump(self.fallback, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let fa = self.b.ins().bitcast(types::F64, bitcast_flags(), va);
+                let fb = self.b.ins().bitcast(types::F64, bitcast_flags(), vb);
+                let prod = self.b.ins().fmul(fa, fb);
+                let accv = self.slot(acc as usize);
+                let is_d = self.is_double(accv);
+                let not_d = self.b.ins().icmp_imm(IntCC::Equal, is_d, 0);
+                self.guard(not_d);
+                let facc = self.b.ins().bitcast(types::F64, bitcast_flags(), accv);
+                let sum = self.b.ins().fadd(facc, prod);
+                let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), sum);
+                let cb = self.canon_double(rb);
+                self.set_slot(acc as usize, cb);
+                self.jump_next(next);
+            }
+            Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, .. } => {
+                let ao = self.slot(a as usize);
+                let ai = self.slot(ia as usize);
+                let va = self.emit_index_fast(ao, ai);
+                let ibv = self.slot(ib as usize);
+                let va2 = self.emit_index_fast(va, ibv);
+                self.drop_if_handle(va);
+                let bo = self.slot(b as usize);
+                let bi = self.slot(ib2 as usize);
+                let vb = self.emit_index_fast(bo, bi);
+                let icv = self.slot(ic as usize);
+                let vb2 = self.emit_index_fast(vb, icv);
+                self.drop_if_handle(vb);
+                let da = self.is_double(va2);
+                let db = self.is_double(vb2);
+                let both_d = self.b.ins().band(da, db);
+                let not_both = self.b.ins().icmp_imm(IntCC::Equal, both_d, 0);
+                let fb_blk = self.b.create_block();
+                let fast_blk = self.b.create_block();
+                self.b.ins().brif(not_both, fb_blk, &[], fast_blk, &[]);
+                self.b.switch_to_block(fb_blk);
+                self.b.seal_block(fb_blk);
+                self.drop_if_handle(va2);
+                self.drop_if_handle(vb2);
+                self.b.ins().jump(self.fallback, &[]);
+                self.b.switch_to_block(fast_blk);
+                self.b.seal_block(fast_blk);
+                let fa = self.b.ins().bitcast(types::F64, bitcast_flags(), va2);
+                let fb = self.b.ins().bitcast(types::F64, bitcast_flags(), vb2);
+                let prod = self.b.ins().fmul(fa, fb);
+                let accv = self.slot(acc as usize);
+                let is_d = self.is_double(accv);
+                let not_d = self.b.ins().icmp_imm(IntCC::Equal, is_d, 0);
+                self.guard(not_d);
+                let facc = self.b.ins().bitcast(types::F64, bitcast_flags(), accv);
+                let sum = self.b.ins().fadd(facc, prod);
+                let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), sum);
+                let cb = self.canon_double(rb);
+                self.set_slot(acc as usize, cb);
+                self.jump_next(next);
+            }
+            Instr::CallBuiltin(id, argc) => {
+                let sp = self.b.use_var(self.sp);
+                let new_sp = self.b.ins().iadd_imm(sp, -(argc as i64));
+                self.b.def_var(self.sp, new_sp);
+                let off = self.b.ins().ishl_imm(new_sp, 3);
+                let ptr = self.b.ins().iadd(self.temp_base, off);
+                let idk = self.b.ins().iconst(types::I64, id as i64);
+                let nk = self.b.ins().iconst(types::I64, argc as i64);
+                let r = self.call(self.helpers.builtin, &[idk, ptr, nk, self.sink_ptr]);
+                self.guard_err(r);
+                self.push(r);
+                self.jump_next(next);
+            }
+            Instr::Ret => {
+                self.b.ins().jump(self.ret_block, &[]);
+            }
+            _ => {
+                self.b.ins().jump(self.fallback, &[]);
+            }
+        }
+    }
+
+    fn next_block(&mut self, next: Option<Block>) -> Block {
+        match next {
+            Some(b) => b,
+            None => self.ret_block,
+        }
+    }
+
+    fn emit_binop_instr(&mut self, op: u8, next: Option<Block>) {
+        let b = self.pop();
+        let a = self.pop();
+        let r = self.emit_binop(op, a, b);
+        self.drop_if_handle(a);
+        self.drop_if_handle(b);
+        self.guard_err(r);
+        self.push(r);
+        self.jump_next(next);
+    }
+
+    fn emit_inc(&mut self, slot: usize) {
+        let v = self.slot(slot);
+        let is_d = self.is_double(v);
+        let is_i = self.is_imm_int(v);
+        let fast = self.b.ins().bor(is_d, is_i);
+        let not_fast = self.b.ins().icmp_imm(IntCC::Equal, fast, 0);
+        self.guard(not_fast);
+        let d_blk = self.b.create_block();
+        let i_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(is_d, d_blk, &[], i_blk, &[]);
+        self.b.switch_to_block(d_blk);
+        self.b.seal_block(d_blk);
+        let f = self.b.ins().bitcast(types::F64, bitcast_flags(), v);
+        let one = self.b.ins().f64const(1.0);
+        let r = self.b.ins().fadd(f, one);
+        let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), r);
+        let cb = self.canon_double(rb);
+        self.b.ins().jump(merge, &[cb.into()]);
+        self.b.switch_to_block(i_blk);
+        self.b.seal_block(i_blk);
+        let iv = self.sext47(v);
+        let r = self.b.ins().iadd_imm(iv, 1);
+        let in_range = self.int_in_range(r);
+        let ok = self.b.create_block();
+        self.b.ins().brif(in_range, ok, &[], self.fallback, &[]);
+        self.b.switch_to_block(ok);
+        self.b.seal_block(ok);
+        let b = self.box_int(r);
+        self.b.ins().jump(merge, &[b.into()]);
+        self.b.switch_to_block(merge);
+        let res = self.b.append_block_param(merge, types::I64);
+        self.b.seal_block(merge);
+        self.set_slot(slot, res);
+    }
+
+    /// Inlined list-index fast path: obj must be a list handle and idx an
+    /// int-like in bounds; anything else bails out to the VM. Returns an
+    /// owned element (cloned if it is a handle).
+    fn emit_index_fast(&mut self, obj: CValue, idx: CValue) -> CValue {
+        let is_h = self.is_handle(obj);
+        let not_h = self.b.ins().icmp_imm(IntCC::Equal, is_h, 0);
+        self.guard(not_h);
+        let cell_ptr = self.b.ins().band_imm(obj, INT_PAYLOAD as i64);
+        let tag = self.b.ins().load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+        let not_list = self.b.ins().icmp_imm(IntCC::NotEqual, tag, 1);
+        self.guard(not_list);
+        let borrow = self.b.ins().load(types::I64, MemFlagsData::trusted(), cell_ptr, 8);
+        let borrowed_mut = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
+        self.guard(borrowed_mut);
+        let ptr = self.b.ins().load(types::I64, MemFlagsData::trusted(), cell_ptr, 16);
+        let len = self.b.ins().load(types::I64, MemFlagsData::trusted(), cell_ptr, 24);
+        let is_int = self.is_imm_int(idx);
+        let is_t = self.b.ins().icmp_imm(IntCC::Equal, idx, BOOL_TRUE as i64);
+        let is_f = self.b.ins().icmp_imm(IntCC::Equal, idx, BOOL_FALSE as i64);
+        let is_bool = self.b.ins().bor(is_t, is_f);
+        let ok = self.b.ins().bor(is_int, is_bool);
+        let not_ok = self.b.ins().icmp_imm(IntCC::Equal, ok, 0);
+        self.guard(not_ok);
+        let iv = self.sext47(idx);
+        let one = self.b.ins().iconst(types::I64, 1);
+        let zero = self.b.ins().iconst(types::I64, 0);
+        let bv = self.b.ins().select(is_t, one, zero);
+        let i = self.b.ins().select(is_int, iv, bv);
+        let neg = self.b.ins().icmp_imm(IntCC::SignedLessThan, i, 0);
+        let ge = self.b.ins().icmp(IntCC::SignedGreaterThanOrEqual, i, len);
+        let oob = self.b.ins().bor(neg, ge);
+        self.guard(oob);
+        let off = self.b.ins().ishl_imm(i, 3);
+        let addr = self.b.ins().iadd(ptr, off);
+        let elem = self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+        let is_eh = self.is_handle(elem);
+        let call_blk = self.b.create_block();
+        let plain_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(is_eh, call_blk, &[], plain_blk, &[]);
+        self.b.switch_to_block(call_blk);
+        self.b.seal_block(call_blk);
+        let c = self.call(self.helpers.clone, &[elem]);
+        self.b.ins().jump(merge, &[c.into()]);
+        self.b.switch_to_block(plain_blk);
+        self.b.seal_block(plain_blk);
+        self.b.ins().jump(merge, &[elem.into()]);
+        self.b.switch_to_block(merge);
+        let res = self.b.append_block_param(merge, types::I64);
+        self.b.seal_block(merge);
+        res
+    }
+
+    /// Double-only fast path with the generic `rt_binop` slow path: used by
+    /// the fused accumulator instructions, whose hot operands are doubles.
+    fn emit_double_binop(&mut self, op: u8, a: CValue, b: CValue) -> CValue {
+        let da = self.is_double(a);
+        let db = self.is_double(b);
+        let both_d = self.b.ins().band(da, db);
+        let fast_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(both_d, fast_blk, &[], slow_blk, &[]);
+        self.b.switch_to_block(fast_blk);
+        self.b.seal_block(fast_blk);
+        let fa = self.b.ins().bitcast(types::F64, bitcast_flags(), a);
+        let fb = self.b.ins().bitcast(types::F64, bitcast_flags(), b);
+        let r = match op {
+            0 => self.b.ins().fadd(fa, fb),
+            1 => self.b.ins().fsub(fa, fb),
+            2 => self.b.ins().fmul(fa, fb),
+            _ => self.b.ins().fdiv(fa, fb),
+        };
+        let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), r);
+        let cb = self.canon_double(rb);
+        self.b.ins().jump(merge, &[cb.into()]);
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        let opk = self.b.ins().iconst(types::I64, op as i64);
+        let s = self.call(self.helpers.binop, &[opk, a, b]);
+        self.b.ins().jump(merge, &[s.into()]);
+        self.b.switch_to_block(merge);
+        let res = self.b.append_block_param(merge, types::I64);
+        self.b.seal_block(merge);
+        res
+    }
+
+    fn emit_binop(&mut self, op: u8, a: CValue, b: CValue) -> CValue {
+        let da = self.is_double(a);
+        let db = self.is_double(b);
+        let both_d = self.b.ins().band(da, db);
+        let ia_ = self.is_imm_int(a);
+        let ib_ = self.is_imm_int(b);
+        let both_i = self.b.ins().band(ia_, ib_);
+        let fast = self.b.ins().bor(both_d, both_i);
+
+        let fast_blk = self.b.create_block();
+        let slow_blk = self.b.create_block();
+        let merge_blk = self.b.create_block();
+        self.b.ins().brif(fast, fast_blk, &[], slow_blk, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        self.b.seal_block(fast_blk);
+        let d_blk = self.b.create_block();
+        let i_blk = self.b.create_block();
+        let fmerge = self.b.create_block();
+        self.b.ins().brif(both_d, d_blk, &[], i_blk, &[]);
+
+        // Double path.
+        self.b.switch_to_block(d_blk);
+        self.b.seal_block(d_blk);
+        let fa = self.b.ins().bitcast(types::F64, bitcast_flags(), a);
+        let fb = self.b.ins().bitcast(types::F64, bitcast_flags(), b);
+        let d_bits: CValue = match op {
+            0..=3 => {
+                if op == 3 {
+                    let zero = self.b.ins().f64const(0.0);
+                    let is_zero = self.b.ins().fcmp(FloatCC::Equal, fb, zero);
+                    let ok = self.b.create_block();
+                    self.b.ins().brif(is_zero, slow_blk, &[], ok, &[]);
+                    self.b.switch_to_block(ok);
+                    self.b.seal_block(ok);
+                }
+                let r = match op {
+                    0 => self.b.ins().fadd(fa, fb),
+                    1 => self.b.ins().fsub(fa, fb),
+                    2 => self.b.ins().fmul(fa, fb),
+                    _ => self.b.ins().fdiv(fa, fb),
+                };
+                let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), r);
+                self.canon_double(rb)
+            }
+            6..=11 => {
+                let cc = match op {
+                    6 => FloatCC::Equal,
+                    7 => FloatCC::NotEqual,
+                    8 => FloatCC::LessThan,
+                    9 => FloatCC::LessThanOrEqual,
+                    10 => FloatCC::GreaterThan,
+                    _ => FloatCC::GreaterThanOrEqual,
+                };
+                let c = self.b.ins().fcmp(cc, fa, fb);
+                self.bool_bits(c)
+            }
+            _ => unreachable!("binop op out of range"),
+        };
+        self.b.ins().jump(fmerge, &[d_bits.into()]);
+
+        // Int path.
+        self.b.switch_to_block(i_blk);
+        self.b.seal_block(i_blk);
+        let ia = self.sext47(a);
+        let ib = self.sext47(b);
+        let i_bits: CValue = match op {
+            0 | 1 => {
+                let r = if op == 0 {
+                    self.b.ins().iadd(ia, ib)
+                } else {
+                    self.b.ins().isub(ia, ib)
+                };
+                let in_range = self.int_in_range(r);
+                let ok = self.b.create_block();
+                self.b.ins().brif(in_range, ok, &[], slow_blk, &[]);
+                self.b.switch_to_block(ok);
+                self.b.seal_block(ok);
+                self.box_int(r)
+            }
+            2 => {
+                let (r, ov) = self.b.ins().smul_overflow(ia, ib);
+                let in_range = self.int_in_range(r);
+                let not_ov = self.b.ins().icmp_imm(IntCC::Equal, ov, 0);
+                let okc = self.b.ins().band(in_range, not_ov);
+                let ok = self.b.create_block();
+                self.b.ins().brif(okc, ok, &[], slow_blk, &[]);
+                self.b.switch_to_block(ok);
+                self.b.seal_block(ok);
+                self.box_int(r)
+            }
+            3 => {
+                let is_zero = self.b.ins().icmp_imm(IntCC::Equal, ib, 0);
+                let ok = self.b.create_block();
+                self.b.ins().brif(is_zero, slow_blk, &[], ok, &[]);
+                self.b.switch_to_block(ok);
+                self.b.seal_block(ok);
+                let fa = self.b.ins().fcvt_from_sint(types::F64, ia);
+                let fb = self.b.ins().fcvt_from_sint(types::F64, ib);
+                let r = self.b.ins().fdiv(fa, fb);
+                let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), r);
+                self.canon_double(rb)
+            }
+            6..=11 => {
+                let cc = match op {
+                    6 => IntCC::Equal,
+                    7 => IntCC::NotEqual,
+                    8 => IntCC::SignedLessThan,
+                    9 => IntCC::SignedLessThanOrEqual,
+                    10 => IntCC::SignedGreaterThan,
+                    _ => IntCC::SignedGreaterThanOrEqual,
+                };
+                let c = self.b.ins().icmp(cc, ia, ib);
+                self.bool_bits(c)
+            }
+            _ => unreachable!("binop op out of range"),
+        };
+        self.b.ins().jump(fmerge, &[i_bits.into()]);
+
+        self.b.switch_to_block(fmerge);
+        let f_bits = self.b.append_block_param(fmerge, types::I64);
+        self.b.seal_block(fmerge);
+        self.b.ins().jump(merge_blk, &[f_bits.into()]);
+
+        self.b.switch_to_block(slow_blk);
+        self.b.seal_block(slow_blk);
+        let opk = self.b.ins().iconst(types::I64, op as i64);
+        let s_bits = self.call(self.helpers.binop, &[opk, a, b]);
+        self.b.ins().jump(merge_blk, &[s_bits.into()]);
+
+        self.b.switch_to_block(merge_blk);
+        let res = self.b.append_block_param(merge_blk, types::I64);
+        self.b.seal_block(merge_blk);
+        res
+    }
+
+    fn emit_cmp_jump(&mut self, op: u8, a: CValue, b: CValue, target: Block, next: Block) {
+        let da = self.is_double(a);
+        let db = self.is_double(b);
+        let both_d = self.b.ins().band(da, db);
+        let ia_ = self.is_imm_int(a);
+        let ib_ = self.is_imm_int(b);
+        let both_i = self.b.ins().band(ia_, ib_);
+        let fast = self.b.ins().bor(both_d, both_i);
+
+        let fast_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(fast, fast_blk, &[], self.fallback, &[]);
+
+        self.b.switch_to_block(fast_blk);
+        self.b.seal_block(fast_blk);
+        let d_blk = self.b.create_block();
+        let i_blk = self.b.create_block();
+        self.b.ins().brif(both_d, d_blk, &[], i_blk, &[]);
+
+        self.b.switch_to_block(d_blk);
+        self.b.seal_block(d_blk);
+        let fa = self.b.ins().bitcast(types::F64, bitcast_flags(), a);
+        let fb = self.b.ins().bitcast(types::F64, bitcast_flags(), b);
+        let cc = match op {
+            8 => FloatCC::LessThan,
+            9 => FloatCC::LessThanOrEqual,
+            10 => FloatCC::GreaterThan,
+            _ => FloatCC::GreaterThanOrEqual,
+        };
+        let c = self.b.ins().fcmp(cc, fa, fb);
+        self.b.ins().jump(merge, &[c.into()]);
+
+        self.b.switch_to_block(i_blk);
+        self.b.seal_block(i_blk);
+        let ia = self.sext47(a);
+        let ib = self.sext47(b);
+        let cc = match op {
+            8 => IntCC::SignedLessThan,
+            9 => IntCC::SignedLessThanOrEqual,
+            10 => IntCC::SignedGreaterThan,
+            _ => IntCC::SignedGreaterThanOrEqual,
+        };
+        let c = self.b.ins().icmp(cc, ia, ib);
+        self.b.ins().jump(merge, &[c.into()]);
+
+        self.b.switch_to_block(merge);
+        let cond = self.b.append_block_param(merge, types::I8);
+        self.b.seal_block(merge);
+        self.b.ins().brif(cond, next, &[], target, &[]);
+    }
+}

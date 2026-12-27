@@ -10,6 +10,7 @@ pub mod error;
 pub mod interp;
 pub mod lexer;
 pub mod mutate;
+pub mod native;
 pub mod parser;
 pub mod program;
 pub mod span;

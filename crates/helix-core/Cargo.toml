@@ -9,6 +9,13 @@ description = "Helix language core: lexer, parser, contracts, tree-walking evalu
 name = "helix_core"
 path = "src/lib.rs"
 
+[dependencies]
+cranelift-codegen = "0.139"
+cranelift-frontend = "0.139"
+cranelift-native = "0.139"
+cranelift-jit = "0.139"
+cranelift-module = "0.139"
+
 [dev-dependencies]
 criterion = "0.5"
 

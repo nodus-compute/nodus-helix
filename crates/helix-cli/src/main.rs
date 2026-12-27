@@ -109,16 +109,20 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             let mut warmup = 10usize;
             let mut runs = 40usize;
             let mut only: Option<String> = None;
+            let mut no_py = false;
+            let mut no_contracts = false;
             let mut it = it.clone();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--warmup" => warmup = it.next().and_then(|v| v.parse().ok()).unwrap_or(warmup),
                     "--runs" => runs = it.next().and_then(|v| v.parse().ok()).unwrap_or(runs),
                     "--only" => only = it.next().map(|v| v.to_string()),
+                    "--no-py" => no_py = true,
+                    "--no-contracts" => no_contracts = true,
                     other => return Err(CliError::Usage(format!("unknown flag '{other}' for bench"))),
                 }
             }
-            let outcome = bench::run_bench(warmup, runs, only);
+            let outcome = bench::run_bench(warmup, runs, only, no_py, no_contracts);
             print!("{}", outcome.report);
             Ok(())
         }

@@ -30,7 +30,7 @@
 use crate::ast::{BinOp, UnOp};
 use crate::error::{err, ErrorKind};
 use crate::span::Span;
-use std::cell::RefCell;
+use std::cell::Cell;
 use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
@@ -44,13 +44,181 @@ const NEG_NAN_MIN: u64 = 0xFFF1_0000_0000_0000; // smallest −NaN bit pattern
 const POS_NAN: u64 = 0x7FF8_0000_0000_0000; // canonical +NaN
 
 /// Heap payload behind a handle. Exactly one allocation per boxed value.
+///
+/// `#[repr(C)]` fixes the layout the native codegen relies on: the variant
+/// tag is a `u32` at offset 0 (Str = 0, List = 1, Int = 2) and the payload
+/// starts at offset 8. `heap_layout_ok` verifies this at runtime before any
+/// native code is compiled.
+#[repr(C)]
 pub enum HeapCell {
     Str(String),
-    List(RefCell<Vec<Value>>),
+    List(ListCell),
     /// Int outside the ±(2^46 − 1) immediate range.
     Int(i64),
 }
 
+/// List storage with a layout the native codegen can address directly.
+///
+/// `#[repr(C)]` fixes the field offsets: `borrow` at 0, `ptr` at 8, `len` at
+/// 16, `cap` at 24. The borrow flag follows RefCell's convention: 0 = free,
+/// >0 = shared borrows, <0 = exclusive borrow. The native code reads the
+/// flag and the fields directly and never holds a borrow across a call.
+#[repr(C)]
+pub struct ListCell {
+    pub borrow: Cell<isize>,
+    pub ptr: *mut Value,
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl ListCell {
+    fn new(items: Vec<Value>) -> ListCell {
+        let mut items = ManuallyDrop::new(items);
+        ListCell {
+            borrow: Cell::new(0),
+            ptr: items.as_mut_ptr(),
+            len: items.len(),
+            cap: items.capacity(),
+        }
+    }
+
+    #[inline]
+    fn slice(&self) -> &[Value] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    fn slice_mut(&mut self) -> &mut [Value] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    fn grow(&mut self, extra: usize) {
+        let new_cap = (self.cap * 2).max(self.len + extra).max(4);
+        let mut new_vec: Vec<Value> = Vec::with_capacity(new_cap);
+        unsafe {
+            std::ptr::copy_nonoverlapping(self.ptr, new_vec.as_mut_ptr(), self.len);
+            new_vec.set_len(self.len);
+        }
+        unsafe {
+            let old = Vec::from_raw_parts(self.ptr, 0, self.cap);
+            drop(old);
+        }
+        let mut new_vec = ManuallyDrop::new(new_vec);
+        self.ptr = new_vec.as_mut_ptr();
+        self.cap = new_vec.capacity();
+    }
+
+    fn extend_from_slice(&mut self, other: &[Value]) {
+        if self.len + other.len() > self.cap {
+            self.grow(other.len());
+        }
+        for v in other {
+            unsafe { self.ptr.add(self.len).write(v.clone()) };
+            self.len += 1;
+        }
+    }
+
+    #[inline]
+    pub fn borrow(&self) -> ListRef<'_> {
+        let b = self.borrow.get();
+        assert!(b >= 0, "list already mutably borrowed");
+        self.borrow.set(b + 1);
+        ListRef(self)
+    }
+
+    #[inline]
+    fn borrow_mut(&self) -> ListRefMut<'_> {
+        let b = self.borrow.get();
+        assert!(b == 0, "list already borrowed");
+        self.borrow.set(-1);
+        ListRefMut(self)
+    }
+}
+
+impl Drop for ListCell {
+    fn drop(&mut self) {
+        unsafe {
+            let v = Vec::from_raw_parts(self.ptr, self.len, self.cap);
+            drop(v);
+        }
+    }
+}
+
+pub struct ListRef<'a>(&'a ListCell);
+
+impl Drop for ListRef<'_> {
+    fn drop(&mut self) {
+        self.0.borrow.set(self.0.borrow.get() - 1);
+    }
+}
+
+impl std::ops::Deref for ListRef<'_> {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        self.0.slice()
+    }
+}
+
+pub struct ListRefMut<'a>(&'a ListCell);
+
+impl Drop for ListRefMut<'_> {
+    fn drop(&mut self) {
+        self.0.borrow.set(0);
+    }
+}
+
+impl std::ops::Deref for ListRefMut<'_> {
+    type Target = [Value];
+    fn deref(&self) -> &[Value] {
+        self.0.slice()
+    }
+}
+
+impl std::ops::DerefMut for ListRefMut<'_> {
+    fn deref_mut(&mut self) -> &mut [Value] {
+        if self.0.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.0.ptr, self.0.len) }
+        }
+    }
+}
+
+/// Verify the `#[repr(C)]` layout the native codegen relies on.
+pub fn heap_layout_ok() -> bool {
+    let cell = HeapCell::List(ListCell::new(vec![Value::Int(7), Value::Int(9)]));
+    let base = &cell as *const HeapCell as *const u8;
+    unsafe {
+        let tag = *(base as *const u32);
+        if tag != 1 {
+            return false;
+        }
+        let list = base.add(8) as *const ListCell;
+        let borrow = *(list as *const isize);
+        let ptr = *((list as *const u8).add(8) as *const *const Value);
+        let len = *((list as *const u8).add(16) as *const usize);
+        if borrow != 0 || len != 2 {
+            return false;
+        }
+        if (*ptr).to_bits() != Value::Int(7).to_bits() {
+            return false;
+        }
+        if (*ptr.add(1)).to_bits() != Value::Int(9).to_bits() {
+            return false;
+        }
+    }
+    true
+}
+
+#[repr(transparent)]
 pub struct Value(u64);
 
 impl std::fmt::Debug for Value {
@@ -95,7 +263,7 @@ impl Value {
     pub const None: Value = Value(BAND | NONINT | NONE_SENTINEL);
 
     pub fn list(items: Vec<Value>) -> Value {
-        Value::heap(HeapCell::List(RefCell::new(items)))
+        Value::heap(HeapCell::List(ListCell::new(items)))
     }
 
     #[inline]
@@ -177,7 +345,7 @@ impl Value {
 
     /// Run `f` over the list contents behind a handle; `None` if not a list.
     #[inline]
-    pub fn with_list<R>(&self, f: impl FnOnce(&Vec<Value>) -> R) -> Option<R> {
+    pub fn with_list<R>(&self, f: impl FnOnce(&[Value]) -> R) -> Option<R> {
         if !self.is_list_cell() {
             return None;
         }
@@ -189,7 +357,7 @@ impl Value {
 
     /// Run `f` mutably over the list contents behind a handle.
     #[inline]
-    pub fn with_list_mut<R>(&self, f: impl FnOnce(&mut Vec<Value>) -> R) -> Option<R> {
+    pub fn with_list_mut<R>(&self, f: impl FnOnce(&mut [Value]) -> R) -> Option<R> {
         if !self.is_list_cell() {
             return None;
         }
@@ -307,6 +475,85 @@ impl Value {
         } else {
             self.clone()
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bit-level interface for native codegen (P3)
+// ---------------------------------------------------------------------------
+
+/// Bit patterns of the value encoding, for the native compiler.
+pub const BITS_BAND: u64 = BAND;
+pub const BITS_NONINT: u64 = NONINT;
+pub const BITS_INT_PAYLOAD: u64 = INT_PAYLOAD;
+pub const BITS_BOOL_FALSE: u64 = BAND | NONINT | BOOL_FALSE;
+pub const BITS_BOOL_TRUE: u64 = BAND | NONINT | BOOL_TRUE;
+pub const BITS_NONE: u64 = BAND | NONINT | NONE_SENTINEL;
+pub const BITS_NEG_NAN_MIN: u64 = NEG_NAN_MIN;
+pub const BITS_POS_NAN: u64 = POS_NAN;
+/// Sentinel returned by native runtime helpers on any slow path or error:
+/// an invalid Value word (NONINT set, not 8-aligned, not a bool/None
+/// sentinel), so it can never collide with a real value.
+pub const BITS_RT_ERR: u64 = 0xFFFF_8000_0000_0001;
+/// Sentinel for an uninitialized native slot (also an invalid Value word).
+pub const BITS_UNINIT: u64 = 0xFFFF_8000_0000_0002;
+
+impl Value {
+    #[inline]
+    pub fn to_bits(&self) -> u64 {
+        self.0
+    }
+
+    /// Transfer ownership out as raw bits (no drop).
+    #[inline]
+    pub fn into_bits(self) -> u64 {
+        let b = self.0;
+        std::mem::forget(self);
+        b
+    }
+
+    /// Reconstruct a Value from bits that came from `to_bits`/`into_bits`
+    /// on a live value (ownership transfers).
+    #[inline]
+    pub unsafe fn from_bits(b: u64) -> Value {
+        Value(b)
+    }
+}
+
+/// Decode an int-like value (imm int or bool) from raw bits.
+#[inline]
+pub fn bits_as_i64(b: u64) -> Option<i64> {
+    if (b & (BAND | NONINT)) == BAND {
+        return Some((((b & INT_PAYLOAD) << 17) as i64) >> 17);
+    }
+    if b == BAND | NONINT | BOOL_FALSE {
+        return Some(0);
+    }
+    if b == BAND | NONINT | BOOL_TRUE {
+        return Some(1);
+    }
+    None
+}
+
+#[inline]
+pub fn bits_is_handle(b: u64) -> bool {
+    (b & (BAND | NONINT)) == (BAND | NONINT) && (b & 7) == 0
+}
+
+/// Clone the value behind raw bits (increments the refcount for handles).
+#[inline]
+pub unsafe fn bits_clone(b: u64) -> u64 {
+    if bits_is_handle(b) {
+        Rc::increment_strong_count((b & INT_PAYLOAD) as *const HeapCell);
+    }
+    b
+}
+
+/// Drop the value behind raw bits (decrements the refcount for handles).
+#[inline]
+pub unsafe fn bits_drop(b: u64) {
+    if bits_is_handle(b) {
+        Rc::decrement_strong_count((b & INT_PAYLOAD) as *const HeapCell);
     }
 }
 
@@ -443,7 +690,7 @@ fn arith(a: &Value, b: &Value, span: Span, op: ArithOp) -> Result<Value, crate::
         if a.is_list_cell() && b.is_list_cell() {
             let items = a.with_list(|x| {
                 b.with_list(|y| {
-                    let mut items = x.clone();
+                    let mut items = x.to_vec();
                     items.extend(y.iter().cloned());
                     items
                 })

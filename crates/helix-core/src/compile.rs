@@ -210,6 +210,9 @@ pub struct FnProto {
     pub body: Rc<Chunk>,
     pub contracts: Vec<ContractChunk>,
     pub has_ensures: bool,
+    /// Native-codegen cache (P3): filled on first call, `None` when the
+    /// function is outside the natively compilable subset.
+    pub native: std::cell::OnceCell<Option<crate::native::NativeFn>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -335,6 +338,7 @@ fn compile_function(func: &FunctionDef, src: &str) -> FnProto {
         body,
         contracts,
         has_ensures,
+        native: std::cell::OnceCell::new(),
     }
 }
 

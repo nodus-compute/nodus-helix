@@ -227,7 +227,7 @@ pub struct BenchOutcome {
     pub report: String,
 }
 
-pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutcome {
+pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, no_contracts: bool) -> BenchOutcome {
     if cfg!(debug_assertions) {
         eprintln!(
             "WARNING: this is a debug build; benchmark numbers are not \
@@ -347,7 +347,7 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutco
             // Contracted cells feed the overhead table; a contract whose
             // cost as written exceeds the runtime's step budget is reported
             // as such rather than silently dropped or tuned around.
-            if accs[i].contracted_runs {
+            if accs[i].contracted_runs && !no_contracts {
                 let t_eval = time_runs(warmup, runs, || {
                     let _ = run_interp(&program, src, name);
                 });
@@ -358,12 +358,16 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutco
                 accs[i].vm_c.push(t_vm.median_us);
             }
 
-            let py = match *name {
-                n if n.contains("scaled-dot") => run_py("scaled_dot.py"),
-                n if n.contains("scaled-matmul") => run_py("scaled_matmul.py"),
-                n if n.contains("scaled-softmax") => run_py("scaled_softmax.py"),
-                n if n.starts_with("dot.hx") => run_py("dot.py"),
-                _ => None,
+            let py = if no_py {
+                None
+            } else {
+                match *name {
+                    n if n.contains("scaled-dot") => run_py("scaled_dot.py"),
+                    n if n.contains("scaled-matmul") => run_py("scaled_matmul.py"),
+                    n if n.contains("scaled-softmax") => run_py("scaled_softmax.py"),
+                    n if n.starts_with("dot.hx") => run_py("dot.py"),
+                    _ => None,
+                }
             };
             if let Some(p) = py {
                 accs[i].py.push(p);
@@ -396,7 +400,7 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutco
 
     // NumPy reference timings (one run: vectorized kernels are far from the
     // Helix cells and only give context, not a ratio).
-    let numpy: Option<[f64; 3]> = run_py_raw("numpy_bench.py").and_then(|s| {
+    let numpy: Option<[f64; 3]> = if no_py { None } else { run_py_raw("numpy_bench.py") }.and_then(|s| {
         let mut it = s.split_whitespace();
         Some([
             it.next()?.parse().ok()?,
