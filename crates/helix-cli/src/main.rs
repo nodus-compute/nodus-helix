@@ -70,9 +70,10 @@ const USAGE: &str = "usage:
   helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM)
   helix check [--json] <file.hx>  static contract discharge (Z3): VERIFIED / CHECKED / UNSUPPORTED
   helix dis <file.hx>           print the compiled bytecode
-  helix emit [--triton] <file.hx>
-                                emit MLIR (scalar i64 fragment) or Triton
-                                (elementwise/reduction fp64 kernels)
+  helix emit [--triton|--rattle] <file.hx>
+                                emit MLIR (scalar i64 fragment), Triton
+                                (elementwise/reduction fp64 kernels), or
+                                Rattle (integer fragment + contracts)
   helix bench [--warmup N] [--runs N] [--only <substr>]
                                 regenerate the benchmark tables
   helix --help                   show this help";
@@ -185,10 +186,12 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
         }
         "emit" => {
             let mut triton = false;
+            let mut rattle = false;
             let mut file: Option<String> = None;
             while let Some(arg) = it.next() {
                 match arg.as_str() {
                     "--triton" => triton = true,
+                    "--rattle" => rattle = true,
                     other if other.starts_with("--") => {
                         return Err(CliError::Usage(format!("unknown flag '{other}' for emit")))
                     }
@@ -206,8 +209,13 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             };
             let src = std::fs::read_to_string(&file)
                 .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
+            if triton && rattle {
+                return Err(CliError::Usage("emit: choose one of --triton or --rattle".into()));
+            }
             let result = if triton {
                 helix_core::emit_triton::emit_triton(&src)
+            } else if rattle {
+                helix_core::emit_rattle::emit_rattle(&src)
             } else {
                 helix_core::emit::emit_mlir(&src)
             };
