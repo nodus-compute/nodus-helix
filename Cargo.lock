@@ -534,6 +534,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "criterion",
+ "helix-check",
 ]
 
 [[package]]

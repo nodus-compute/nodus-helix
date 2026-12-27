@@ -1,6 +1,6 @@
 # Helix
 
-**Helix** is a small Python-shaped kernel DSL whose functions carry `@requires` / `@ensures` contracts that are always **checked at run time** and additionally **statically discharged where an SMT solver can** — every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
+**Helix** is a small Python-shaped kernel DSL whose functions carry `@requires` / `@ensures` contracts, and **verification is the compiler's default behavior**: every `helix run`, `helix bench`, and `helix build` runs the Z3 discharge pass at compile time, prints the per-clause rung report, and compiles the runtime check **out** of every clause the solver proved (the proof replaces the check); clauses it could not prove keep their runtime check. Every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
 
 This is **stage 1** of the Nodus roadmap (see the design study): the evaluator is the executable specification, the VM is its compiled twin, and contracts are the verification floor. Static discharge (Z3), a machine-checked VM refinement, and codegen are explicitly *later stages* — see [What this is not](#what-this-is-not).
 
@@ -42,7 +42,7 @@ $ ./target/release/helix dis examples/dot.hx          # documented bytecode list
 $ cargo test                                           # 78 tests, incl. the bug-injection harness
 ```
 
-The CLI: `helix run [--vm] <file.hx>`, `helix check [--json] <file.hx>`, `helix emit <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. `bash demo.sh` walks every rung end to end—runtime, VM agreement, Z3 labels, the mutation harness, the Lean theorems, and the MLIR boundary. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
+The CLI: `helix run [--vm] <file.hx>`, `helix build <file.hx>`, `helix check [--json] <file.hx>`, `helix emit <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. `run`, `bench`, and `build` run the Z3 discharge pass at compile time and print the per-clause rung report to stderr; `check` is the explicit report tool. `bash demo.sh` walks every rung end to end—runtime, VM agreement, Z3 labels, the mutation harness, the Lean theorems, and the MLIR boundary. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
 
 ## The language in five minutes
 
@@ -125,10 +125,11 @@ Every function in Helix falls in one of two classes, and the README of any Helix
 
 | Label | Meaning |
 |---|---|
-| **checked** (has contracts) | Every `@requires`/`@ensures` clause is evaluated at runtime on every call. A violation is a precise, attributed runtime error. This is *testing with teeth*, not proof: it says nothing about inputs you did not feed it. |
+| **verified** (clause VERIFIED and total) | Z3 proved the clause for all inputs satisfying the `requires`; its runtime check is compiled out of both backends (the proof replaces the check). |
+| **checked** (has contracts, clause not elided) | The clause is evaluated at runtime on every call. A violation is a precise, attributed runtime error. This is *testing with teeth*, not proof: it says nothing about inputs you did not feed it. |
 | **unchecked** (no contracts) | Only the always-on runtime floor applies (bounds, zero-division, overflow, arity, type errors). |
 
-These contracts are **always runtime-checked**; `helix check` additionally discharges them statically where an SMT solver can, with explicit labels for what it could not. A machine-checked statement that the VM implements the evaluator (the exprc-style refinement, stated here only as tests) remains future work.
+Verification is not an optional pass you have to remember to run: `helix run`, `helix bench`, and `helix build` discharge every contract at compile time and print the per-clause rung report by default. A clause whose verdict is **VERIFIED** and whose runtime evaluation is **total** (cannot raise overflow, index-out-of-bounds, empty `maxof`, domain or type errors) has its runtime check compiled out of the VM and native paths; a VERIFIED clause that is not total keeps its runtime check, because eliding it would also remove the error its evaluation can raise. CHECKED and UNSUPPORTED clauses always keep their runtime checks. The honesty gate asserts, in the same compile, that every elided clause is backed by an actual Z3 `unsat` verdict. A machine-checked statement that the VM implements the evaluator (the exprc-style refinement, stated here only as tests) remains future work.
 
 ### What weak contracts let through
 
@@ -382,6 +383,16 @@ Three additions in one stage:
 
 `--json` emits the same report machine-readably for the obligation-report gate.
 
+### Verification is the compiler's default (V1)
+
+`helix run`, `helix bench`, and `helix build` run the discharge pass at compile time, every time, with no flag:
+
+* The **compile log** prints the per-clause rung report to stderr (VERIFIED / CHECKED / UNSUPPORTED with reasons and line numbers) plus the elision summary: how many clauses were VERIFIED and elided from runtime checks, and how many were kept at runtime.
+* **Elision.** A clause is compiled out of the runtime checks (both the evaluator and the VM/native paths) iff its verdict is VERIFIED **and** its runtime evaluation is total. The elision plan is built from the same-compile report, and the honesty gate (`assert_elision_backed`) refuses to run a program if any elision is not backed by an unsat verdict in that report. CHECKED, UNSUPPORTED, and VERIFIED-but-not-total clauses keep their runtime checks.
+* **Totality boundary.** The solver reasons over mathematical integers and reals; it does not model i64 overflow or out-of-range list indexing. A clause containing integer arithmetic, division, indexing, binders (`forall`/`sum`/`maxof`), or partial builtins can raise at runtime, so it is never elided even when VERIFIED — the runtime check stays as the floor for the clause's own evaluation. Shape and type clauses (`len(a) == n`, `n >= 0`, `len(result) == n`, `result >= 0.0`) are total and are elided on every call.
+* **`helix build <file.hx>`** compiles the module with the discharge plan and prints the compile log plus a one-line build summary (functions, instructions, clauses elided vs kept).
+* **`helix check`** stays as the explicit report tool for humans (table or `--json`).
+
 ### How discharge works
 
 * **Ensures, module level.** The function body is walked symbolically: straight-line code, per-path `if`/`else` (with a sound havoc-join when several paths continue), and while loops in three regimes — exact unrolling when the trip count is concrete, a counting-loop summary (trip count `max(0, bound − start)`; list lengths tracked, contents havocked), and a full havoc otherwise. Counted accumulator loops of the form `acc = acc + g(i); i = i + 1` get an uninterpreted partial-sum function Σ with `Σ(0) = 0`; a definitional clause like `result == sum(i, 0, n, a[i] * b[i])` maps to the *same* Σ, so the obligation becomes an identity and discharges exactly. Translated `requires` clauses are assumed, as modular semantics allows.
@@ -530,5 +541,5 @@ Out of scope by design, listed here so nobody has to guess:
 * **No ownership system**, no borrow checking, no concurrency.
 * **No package manager, macros, or module system** beyond one file = one module.
 
-The verification boundary is declared honestly: Helix checks contracts when programs run (L1), statically discharges the fragment Z3 can settle (L2), machine-checks the loop-free refinement in Lean (L3), and declares the emitter trust boundary in writing (L4). The full trust base, hole list, and the **never-claim list** live in THREAT_MODEL.md—the never-claims, in short: never say "verified" without a rung label; never claim Python compatibility beyond the documented subset; never claim GPU/throughput leadership; never imply proofs exist where only runtime checks run; never claim the emitted backend is verified.
+The verification boundary is declared honestly: Helix checks contracts when programs run (L1), statically discharges the fragment Z3 can settle at compile time and elides the proven, total checks (L2), machine-checks the loop-free refinement in Lean (L3), and declares the emitter trust boundary in writing (L4). The full trust base, hole list, and the **never-claim list** live in THREAT_MODEL.md—the never-claims, in short: never say "verified" without a rung label; never claim Python compatibility beyond the documented subset; never claim GPU/throughput leadership; never imply proofs exist where only runtime checks run; never claim the emitted backend is verified.
 

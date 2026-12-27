@@ -18,6 +18,7 @@ cranelift-module = "0.139"
 
 [dev-dependencies]
 criterion = "0.5"
+helix-check = { path = "../helix-check" }
 
 [[bench]]
 name = "backends"

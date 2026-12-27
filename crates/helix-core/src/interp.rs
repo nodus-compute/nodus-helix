@@ -95,6 +95,9 @@ pub struct Interp<'src> {
     depth: usize,
     /// >0 while a contract clause is being evaluated (user calls forbidden).
     contract_depth: usize,
+    /// Clauses a same-compile Z3 discharge proved: their runtime checks are
+    /// compiled out (the proof replaces the check).
+    verified: crate::verify::VerifiedClauses,
 }
 
 type IResult<T> = Result<T, crate::error::HelixError>;
@@ -111,7 +114,20 @@ impl<'src> Interp<'src> {
             steps: 0,
             depth: 0,
             contract_depth: 0,
+            verified: crate::verify::VerifiedClauses::new(),
         }
+    }
+
+    pub fn with_verified(
+        src: &'src str,
+        filename: String,
+        limits: Limits,
+        sink: SharedSink,
+        verified: crate::verify::VerifiedClauses,
+    ) -> Interp<'src> {
+        let mut interp = Interp::new(src, filename, limits, sink);
+        interp.verified = verified;
+        interp
     }
 
     pub fn run(&mut self, program: &Program) -> IResult<()> {
@@ -611,8 +627,12 @@ impl<'src> Interp<'src> {
             locals.insert(p.clone(), v.clone());
         }
 
-        // Snapshot parameter values for old() when ensures clauses exist.
-        let old_snapshots: Option<HashMap<String, Value>> = if func.has_ensures() {
+        // Snapshot parameter values for old() when a runtime-checked ensures
+        // clause exists (a fully VERIFIED ensures set is compiled out).
+        let has_ensures = func.ensures().enumerate().any(|(ordinal, _)| {
+            !self.verified.is_verified(&func.name, ClauseKind::Ensures, ordinal + 1)
+        });
+        let old_snapshots: Option<HashMap<String, Value>> = if has_ensures {
             Some(
                 args.iter()
                     .zip(func.params.iter())
@@ -626,6 +646,9 @@ impl<'src> Interp<'src> {
         // Check requires clauses, in source order. `old()` is unavailable
         // here: it snapshots for ensures clauses only.
         for (ordinal, clause) in func.requires().enumerate() {
+            if self.verified.is_verified(&func.name, ClauseKind::Requires, ordinal + 1) {
+                continue;
+            }
             let outcome = self.eval_contract(clause, &locals, None, None, &func.name);
             match outcome {
                 Ok(true) => {}
@@ -672,6 +695,9 @@ impl<'src> Interp<'src> {
                 .map(|p| (p.clone(), frame.locals.get(p).cloned().unwrap_or(Value::None)))
                 .collect();
             for (ordinal, clause) in func.ensures().enumerate() {
+                if self.verified.is_verified(&func.name, ClauseKind::Ensures, ordinal + 1) {
+                    continue;
+                }
                 match self.eval_contract(clause, &param_values, Some(&result), Some(snaps), &func.name) {
                     Ok(true) => {}
                     Ok(false) => {

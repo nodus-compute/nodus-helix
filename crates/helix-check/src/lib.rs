@@ -26,6 +26,7 @@
 use helix_core::ast::{BinOp, Expr, FunctionDef, Program, Stmt, UnOp};
 use helix_core::error::ClauseKind;
 use helix_core::span::SourceMap;
+use helix_core::verify::VerifiedClauses;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::fmt::Write as _;
@@ -71,6 +72,12 @@ pub struct ClauseReport {
     pub ordinal: usize,
     pub expr_text: String,
     pub status: DischargeStatus,
+    /// Whether the clause's runtime evaluation is total (cannot raise
+    /// overflow, index-out-of-bounds, empty maxof, domain or type errors).
+    /// Only VERIFIED clauses that are also total have their runtime check
+    /// elided: eliding a non-total clause would also remove the error its
+    /// evaluation can raise, changing semantics.
+    pub elidable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -898,13 +905,19 @@ impl<'c> Session<'c> {
                 row_len: Rc::new(row_len),
             });
         }
-        // Scalar contents: exact store chain over the first element.
+        // Scalar contents: exact store chain over an unconstrained default,
+        // so an out-of-range select is unconstrained (never a guessed value
+        // that could make a false clause look VERIFIED).
+        let default = ZReal::new_const(
+            self.ctx,
+            z3::Symbol::String(self.fresh_name("elem")),
+        );
         let mut elems = z3::ast::Array::const_array(
             self.ctx,
             &z3::Sort::int(self.ctx),
-            &to_real(&first)?,
+            &default,
         );
-        for (k, item) in items.iter().enumerate().skip(1) {
+        for (k, item) in items.iter().enumerate() {
             let v = self.translate(item)?;
             elems = elems.store(&int_const(self.ctx, k as i64), &to_real(&v)?);
         }
@@ -2180,6 +2193,41 @@ fn discharge_ensures_clause<'c>(
 
 /// Translate every requires clause in an entry session; the Ok bools are
 /// both the caller-obligation checks and the callee-side assumptions.
+/// Constructs the runtime rejects in a `requires` clause: `old(...)` and
+/// `result` are ensures-only. The checker must not translate them as if
+/// they were valid, or a clause that errors at runtime could be labeled
+/// VERIFIED and elided.
+fn requires_forbidden_use(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Old { name, .. } => Some(format!(
+            "old({name}) is only available in ensures clauses"
+        )),
+        Expr::Name { name, .. } if name == "result" => Some(
+            "'result' names the return value and is only available in ensures clauses".into(),
+        ),
+        Expr::Unary { expr, .. } => requires_forbidden_use(expr),
+        Expr::Binary { left, right, .. } => {
+            requires_forbidden_use(left).or_else(|| requires_forbidden_use(right))
+        }
+        Expr::Call { args, .. } => args.iter().find_map(requires_forbidden_use),
+        Expr::Index { obj, index, .. } => {
+            requires_forbidden_use(obj).or_else(|| requires_forbidden_use(index))
+        }
+        Expr::List { items, .. } => items.iter().find_map(requires_forbidden_use),
+        Expr::Forall { lo, hi, body, .. }
+        | Expr::Sum { lo, hi, body, .. }
+        | Expr::MaxOf { lo, hi, body, .. } => requires_forbidden_use(lo)
+            .or_else(|| requires_forbidden_use(hi))
+            .or_else(|| requires_forbidden_use(body)),
+        Expr::ListComp {
+            expr, iter, cond, ..
+        } => requires_forbidden_use(expr)
+            .or_else(|| requires_forbidden_use(iter))
+            .or_else(|| cond.as_deref().and_then(requires_forbidden_use)),
+        _ => None,
+    }
+}
+
 fn translate_requires<'c>(
     session: &mut Session<'c>,
     func: &FunctionDef,
@@ -2191,10 +2239,13 @@ fn translate_requires<'c>(
         .filter(|c| c.kind == ClauseKind::Requires)
         .enumerate()
     {
-        let r = session
-            .translate(&c.expr)
-            .and_then(|t| to_bool(&t))
-            .map_err(|e| e.0);
+        let r = match requires_forbidden_use(&c.expr) {
+            Some(reason) => Err(reason),
+            None => session
+                .translate(&c.expr)
+                .and_then(|t| to_bool(&t))
+                .map_err(|e| e.0),
+        };
         out.push((k + 1, r));
     }
     out
@@ -2429,6 +2480,7 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
         func: &'c FunctionDef,
         ensures: Vec<(usize, DischargeStatus)>,
         requires_sat: Option<bool>,
+        sorts: HashMap<String, Sort>,
     }
 
     let mut analyses: Vec<FnAnalysis> = Vec::new();
@@ -2478,6 +2530,7 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
             func,
             ensures,
             requires_sat,
+            sorts,
         });
     }
 
@@ -2620,11 +2673,14 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
             };
             summary.count(&status);
             let span = c.expr_span;
+            let elidable = matches!(status, DischargeStatus::Verified)
+                && clause_is_total(a.func, c, &a.sorts);
             clauses.push(ClauseReport {
                 clause: ClauseKind::Requires,
                 ordinal,
                 expr_text: src[span.start..span.end].to_string(),
                 status,
+                elidable,
             });
         }
         for (k, c) in a
@@ -2637,11 +2693,14 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
             let status = a.ensures[k].1.clone();
             summary.count(&status);
             let span = c.expr_span;
+            let elidable = matches!(status, DischargeStatus::Verified)
+                && clause_is_total(a.func, c, &a.sorts);
             clauses.push(ClauseReport {
                 clause: ClauseKind::Ensures,
                 ordinal: k + 1,
                 expr_text: src[span.start..span.end].to_string(),
                 status,
+                elidable,
             });
         }
         functions.push(FnReport {
@@ -2655,6 +2714,186 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
         functions,
         call_sites: call_reports,
         summary,
+    }
+}
+
+/// Build the elision plan from a discharge report: only clauses whose
+/// verdict is VERIFIED (Z3 returned unsat for the negated obligation in
+/// this same compile) may have their runtime check compiled out.
+pub fn verified_clauses(report: &CheckReport) -> VerifiedClauses {
+    let mut plan = VerifiedClauses::new();
+    for f in &report.functions {
+        for c in &f.clauses {
+            if matches!(c.status, DischargeStatus::Verified) && c.elidable {
+                plan.insert(&f.name, c.clause, c.ordinal);
+            }
+        }
+    }
+    plan
+}
+
+/// Honesty gate: every elision in `plan` must be backed by a VERIFIED
+/// verdict in `report`, and every VERIFIED verdict must be in the plan.
+/// Returns the first mismatch as an error; the CLI refuses to run a
+/// program whose plan fails this gate.
+pub fn assert_elision_backed(report: &CheckReport, plan: &VerifiedClauses) -> Result<(), String> {
+    let mut elidable: HashSet<(String, ClauseKind, usize)> = HashSet::new();
+    for f in &report.functions {
+        for c in &f.clauses {
+            if matches!(c.status, DischargeStatus::Verified) && c.elidable {
+                elidable.insert((f.name.clone(), c.clause, c.ordinal));
+            }
+        }
+    }
+    for (name, kind, ordinal) in plan.iter() {
+        if !elidable.contains(&(name.clone(), *kind, *ordinal)) {
+            return Err(format!(
+                "elision of {} #{} of '{}' is not backed by a VERIFIED, total verdict in this compile",
+                kind.as_str(),
+                ordinal,
+                name
+            ));
+        }
+    }
+    for (name, kind, ordinal) in &elidable {
+        if !plan.is_verified(name, *kind, *ordinal) {
+            return Err(format!(
+                "VERIFIED {} #{} of '{}' is missing from the elision plan",
+                kind.as_str(),
+                ordinal,
+                name
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Compile-log rendering: the per-clause rung report plus the elision
+/// summary (what the compiler did with each clause).
+pub fn render_compile_log(report: &CheckReport, src: &str, plan: &VerifiedClauses) -> String {
+    let mut out = report.render(src);
+    let total = report.summary.verified + report.summary.checked + report.summary.unsupported;
+    let kept = total - plan.len();
+    let verified_kept = report.summary.verified - plan.len();
+    let _ = writeln!(
+        out,
+        "compile: {} of {} clauses VERIFIED and elided from runtime checks (each elision backed by an unsat result in this compile); {} kept at runtime ({} checked, {} unsupported, {} verified but not total)",
+        plan.len(),
+        total,
+        kept,
+        report.summary.checked,
+        report.summary.unsupported,
+        verified_kept
+    );
+    out
+}
+
+/// Whether the clause's runtime evaluation is total: it cannot raise
+/// (overflow, index-out-of-bounds, empty maxof, domain or type errors,
+/// invalid old()/result use). Only total clauses are elided; a VERIFIED
+/// non-total clause keeps its runtime check because eliding it would also
+/// remove the error its evaluation can raise.
+fn clause_is_total(
+    _func: &FunctionDef,
+    clause: &helix_core::ast::ContractClause,
+    sorts: &HashMap<String, Sort>,
+) -> bool {
+    expr_is_total(&clause.expr, clause.kind == ClauseKind::Ensures, sorts)
+}
+
+fn expr_is_total(e: &Expr, ensures: bool, sorts: &HashMap<String, Sort>) -> bool {
+    match e {
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Bool { .. }
+        | Expr::Str { .. }
+        | Expr::None_ { .. } => true,
+        Expr::Name { name, .. } => !(name == "result" && !ensures),
+        Expr::Old { .. } => ensures,
+        Expr::List { items, .. } => items.iter().all(|i| expr_is_total(i, ensures, sorts)),
+        Expr::Unary { op, expr, .. } => {
+            if !expr_is_total(expr, ensures, sorts) {
+                return false;
+            }
+            match op {
+                UnOp::Not => true,
+                UnOp::Neg => matches!(expr_sort(expr, sorts), Some(Sort::Real)),
+            }
+        }
+        Expr::Binary { op, left, right, .. } => {
+            if !expr_is_total(left, ensures, sorts) || !expr_is_total(right, ensures, sorts) {
+                return false;
+            }
+            match op {
+                BinOp::And | BinOp::Or | BinOp::Implies => true,
+                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => true,
+                BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                    matches!(expr_sort(left, sorts), Some(Sort::Real))
+                        && matches!(expr_sort(right, sorts), Some(Sort::Real))
+                }
+                BinOp::Div | BinOp::FloorDiv | BinOp::Mod => false,
+            }
+        }
+        Expr::Call { name, args, .. } => {
+            if !args.iter().all(|a| expr_is_total(a, ensures, sorts)) {
+                return false;
+            }
+            match name.as_str() {
+                "len" | "min" | "max" => true,
+                "abs" => matches!(
+                    args.first().and_then(|a| expr_sort(a, sorts)),
+                    Some(Sort::Real)
+                ),
+                _ => false,
+            }
+        }
+        Expr::Index { .. } => false,
+        Expr::Forall { .. } | Expr::Sum { .. } | Expr::MaxOf { .. } | Expr::ListComp { .. } => {
+            false
+        }
+    }
+}
+
+/// Best-effort sort of an expression for the totality check; `None` when
+/// unknown (conservatively treated as non-total in arithmetic).
+fn expr_sort(e: &Expr, sorts: &HashMap<String, Sort>) -> Option<Sort> {
+    match e {
+        Expr::Int { .. } => Some(Sort::Int),
+        Expr::Float { .. } => Some(Sort::Real),
+        Expr::Bool { .. } => Some(Sort::Bool),
+        Expr::Name { name, .. } => sorts.get(name).copied(),
+        Expr::Old { name, .. } => sorts.get(name).copied(),
+        Expr::Unary { op, expr, .. } => match op {
+            UnOp::Not => Some(Sort::Bool),
+            UnOp::Neg => expr_sort(expr, sorts),
+        },
+        Expr::Binary { op, left, right, .. } => match op {
+            BinOp::And | BinOp::Or | BinOp::Implies => Some(Sort::Bool),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                Some(Sort::Bool)
+            }
+            BinOp::Div => Some(Sort::Real),
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => {
+                let l = expr_sort(left, sorts);
+                let r = expr_sort(right, sorts);
+                if l == Some(Sort::Real) || r == Some(Sort::Real) {
+                    Some(Sort::Real)
+                } else if l == Some(Sort::Int) && r == Some(Sort::Int) {
+                    Some(Sort::Int)
+                } else {
+                    None
+                }
+            }
+        },
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "len" => Some(Sort::Int),
+            "min" | "max" | "abs" => args.first().and_then(|a| expr_sort(a, sorts)),
+            "exp" | "sqrt" | "log" | "sin" | "cos" => Some(Sort::Real),
+            _ => None,
+        },
+        Expr::Forall { .. } => Some(Sort::Bool),
+        Expr::Sum { .. } => Some(Sort::Real),
+        _ => None,
     }
 }
 

@@ -24,7 +24,8 @@ without a label is treated as L0.
 |---|---|---|
 | Tree-walking evaluator (`interp.rs`) | L0 by role | it is the executable specification; nothing above it exists to check it against. It is *tested* (differential corpus), not verified. |
 | Bytecode compiler + VM (`compile.rs`, `vm.rs`) | L1 | evaluator/VM agreement is **differential-tested** on a 46-program corpus (byte-identical stdout and error renderings), not proven in general |
-| Runtime contract enforcement | L1 | every clause runs on every execution; violations name the clause |
+| Runtime contract enforcement | L1 | every clause runs on every execution unless it was elided; violations name the clause |
+| Compile-time discharge + elision (`helix run`/`bench`/`build`, V1) | L2 | the discharge pass runs on every compile and prints the per-clause rung report; a clause's runtime check is compiled out iff its verdict is VERIFIED **and** its runtime evaluation is total; the honesty gate asserts every elision is backed by an unsat verdict in the same compile; CHECKED, UNSUPPORTED, and VERIFIED-but-not-total clauses keep their runtime checks |
 | Mutation harness | L1 | a fixed corpus of seeded bugs; the shipped catch rate is the measured number, printed with per-class counts |
 | Z3 static discharge (`helix check`) | L2 | VERIFIED ⟸ an actual Z3 unsat for the negated obligation; CHECKED and UNSUPPORTED carry their reasons; bounded-model-checking labels are marked `VERIFIED(bounded)` |
 | Lean refinement (`proofs/lean`) | L3 | `vm_refines_eval_bounded`: compiled bytecode run with any budget ≥ its length halts in exactly the evaluator's state — for the **loop-free fragment only** (skip/assign/seq/ite over i64, one comparison per condition). `mutant_breaks_refinement` shows an injected `.add → .sub` bug is caught. **Loops, floats, lists, calls, and the module glue are NOT covered** — stated in the proof header, the proofs README, and here. |
@@ -67,6 +68,31 @@ without a label is treated as L0.
 9. **Labels are as good as their gate.** The honesty of L1/L2 labels is
    enforced by tests in this repo; if a test is deleted, the label is
    unaudited. The mutation harness is the canary.
+
+10. **Elision is limited to total clauses.** The solver reasons over
+    mathematical integers and reals; it does not model i64 overflow,
+    out-of-range list indexing, empty `maxof`, or partial builtins. A
+    VERIFIED clause whose runtime evaluation can raise one of those is
+    **not** elided — its runtime check stays, because eliding it would
+    also swallow the error the evaluation raises. Only VERIFIED, total
+    clauses (shape/type conditions over parameters, lengths, and
+    comparisons) lose their runtime checks. The differential corpus is
+    byte-identical with and without the elision plan on both backends.
+11. **Out-of-range list selects are unconstrained in the SMT model.**
+    The checker's array model gives an out-of-range index no value (it is
+    unconstrained, so a clause that indexes out of bounds is CHECKED,
+    never VERIFIED). This is a fragment boundary, not a proof of
+    in-bounds indexing; the runtime bounds floor still applies.
+
+12. **Step-budget span divergence on non-terminating loops.** The evaluator
+    charges the step budget per statement/expression and the VM per
+    instruction, so an infinite loop can exhaust the budget at a different
+    span on the two backends (found while expanding the mutation corpus in
+    N4: `while lo <= hi` in bsearch reports the budget at `mid = ...` on the
+    evaluator and at `hi = mid` on the VM). The error kind and message are
+    identical; the span is not. The differential corpus contains no
+    non-terminating programs, and the mutation harness excludes
+    infinite-loop mutants for this reason.
 
 ## What a checked build guarantees — and does not
 
@@ -123,13 +149,6 @@ honesty. They are listed so nobody has to rediscover why:
 7. **Never claim proofs cover the emitted code end to end.** The L3
    theorems cover the loop-free fragment of the *Helix VM*; nothing
    connects them to LLVM, PTX, or silicon.
-
-10. **Step-budget span divergence on non-terminating loops.** The evaluator
-    charges the step budget per statement/expression and the VM per
-    instruction, so an infinite loop can exhaust the budget at a different
-    span on the two backends (found while expanding the mutation corpus in
-    N4: `while lo <= hi` in bsearch reports the budget at `mid = ...` on the
-    evaluator and at `hi = mid` on the VM). The error kind and message are
-    identical; the span is not. The differential corpus contains no
-    non-terminating programs, and the mutation harness excludes
-    infinite-loop mutants for this reason.
+8. **Never claim every VERIFIED clause is elided.** Elision requires
+   VERIFIED **and** a total runtime evaluation; a VERIFIED clause that
+   can raise keeps its runtime check, and the compile log says so.

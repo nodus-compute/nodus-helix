@@ -190,3 +190,82 @@ fn disassembly_renders_every_opcode_shape() {
     let matmul_text = disassemble(&matmul_src).expect("dis matmul");
     assert!(matmul_text.contains("GetIndexSL"), "{matmul_text}");
 }
+
+/// Verification is the compiler's default: with the same-compile Z3
+/// discharge plan, VERIFIED clauses lose their runtime checks. The corpus
+/// must stay byte-identical with and without the plan on both backends.
+#[test]
+fn elision_keeps_corpus_byte_identical() {
+    let parse_opt = |src: &str| -> Option<helix_core::ast::Program> {
+        let tokens = helix_core::lexer::lex(src).ok()?;
+        helix_core::parser::parse(tokens).ok()
+    };
+    let run_with = |program: &helix_core::ast::Program,
+                    src: &str,
+                    backend: Backend,
+                    plan: &helix_core::VerifiedClauses|
+     -> Result<String, String> {
+        let (sink, buf) = helix_core::interp::collecting_sink();
+        let result = helix_core::run_program_ast_with_verified(
+            program,
+            src,
+            "test.hx",
+            backend,
+            helix_core::interp::Limits::default(),
+            sink,
+            plan,
+        );
+        let out = buf.borrow().join("");
+        result
+            .map(|_| out)
+            .map_err(|e| helix_core::error::render_error_full(&e, src, "test.hx"))
+    };
+    let mut elided_total = 0usize;
+    for (i, src) in CORPUS.iter().enumerate() {
+        let Some(program) = parse_opt(src) else {
+            continue;
+        };
+        let report = helix_check::check_program(&program, src);
+        let plan = helix_check::verified_clauses(&report);
+        helix_check::assert_elision_backed(&report, &plan).expect("honesty gate");
+        elided_total += plan.len();
+        for backend in [Backend::Interp, Backend::Vm] {
+            let plain = run_with(&program, src, backend, &helix_core::VerifiedClauses::new());
+            let elided = run_with(&program, src, backend, &plan);
+            assert_eq!(
+                plain, elided,
+                "corpus[{i}] {backend:?} differs with elision:\n{src}"
+            );
+        }
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("examples dir")
+        .filter_map(|e| {
+            let p = e.unwrap().path();
+            if p.extension()?.to_str()? == "hx" {
+                Some(p.file_name().unwrap().to_string_lossy().to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    names.sort();
+    for name in &names {
+        let src = std::fs::read_to_string(format!("{dir}/{name}")).unwrap();
+        let program = parse_opt(&src).expect("example parses");
+        let report = helix_check::check_program(&program, &src);
+        let plan = helix_check::verified_clauses(&report);
+        helix_check::assert_elision_backed(&report, &plan).expect("honesty gate");
+        elided_total += plan.len();
+        for backend in [Backend::Interp, Backend::Vm] {
+            let plain = run_with(&program, &src, backend, &helix_core::VerifiedClauses::new());
+            let elided = run_with(&program, &src, backend, &plan);
+            assert_eq!(plain, elided, "{name} {backend:?} differs with elision");
+        }
+    }
+    assert!(
+        elided_total > 0,
+        "corpus and examples should exercise at least one VERIFIED elision"
+    );
+}

@@ -23,9 +23,29 @@ pub fn run_source(
     limits: Limits,
     sink: SharedSink,
 ) -> Result<(), HelixError> {
+    run_source_with_verified(
+        src,
+        filename,
+        backend,
+        limits,
+        sink,
+        &crate::verify::VerifiedClauses::new(),
+    )
+}
+
+/// Run a source file with a static-discharge elision plan: clauses the
+/// same-compile Z3 discharge proved (VERIFIED) are not checked at runtime.
+pub fn run_source_with_verified(
+    src: &str,
+    filename: &str,
+    backend: Backend,
+    limits: Limits,
+    sink: SharedSink,
+    verified: &crate::verify::VerifiedClauses,
+) -> Result<(), HelixError> {
     let tokens = crate::lexer::lex(src)?;
     let program = parser::parse(tokens)?;
-    run_program_ast(&program, src, filename, backend, limits, sink)
+    run_program_ast_with_verified(&program, src, filename, backend, limits, sink, verified)
 }
 
 /// Run an already-parsed program (used by the mutation harness, which runs
@@ -38,13 +58,40 @@ pub fn run_program_ast(
     limits: Limits,
     sink: SharedSink,
 ) -> Result<(), HelixError> {
+    run_program_ast_with_verified(
+        program,
+        src,
+        filename,
+        backend,
+        limits,
+        sink,
+        &crate::verify::VerifiedClauses::new(),
+    )
+}
+
+/// Run an already-parsed program with a static-discharge elision plan.
+pub fn run_program_ast_with_verified(
+    program: &crate::ast::Program,
+    src: &str,
+    filename: &str,
+    backend: Backend,
+    limits: Limits,
+    sink: SharedSink,
+    verified: &crate::verify::VerifiedClauses,
+) -> Result<(), HelixError> {
     match backend {
         Backend::Interp => {
-            let mut interp = Interp::new(src, filename.to_string(), limits, sink);
+            let mut interp = Interp::with_verified(
+                src,
+                filename.to_string(),
+                limits,
+                sink,
+                verified.clone(),
+            );
             interp.run(program)
         }
         Backend::Vm => {
-            let module = compile::compile(program, src);
+            let module = compile::compile_with_verified(program, src, verified);
             let vm = Vm::new(src, filename.to_string(), limits, sink, module);
             vm.run()?;
             Ok(())

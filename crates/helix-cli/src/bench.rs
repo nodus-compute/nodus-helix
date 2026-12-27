@@ -11,7 +11,7 @@
 use helix_core::ast::Program;
 use helix_core::interp::{Interp, Limits};
 use helix_core::vm::Vm;
-use helix_core::{lexer::lex, parser::parse};
+use helix_core::{lexer::lex, parser::parse, VerifiedClauses};
 
 struct Timing {
     /// Minimum of the timed runs: contention only adds time, so on a shared
@@ -61,9 +61,20 @@ fn parse_src(src: &str) -> Program {
     parse(tokens).expect("parse")
 }
 
-fn run_interp(program: &Program, src: &str, name: &str) -> Result<String, String> {
+fn run_interp(
+    program: &Program,
+    src: &str,
+    name: &str,
+    verified: &VerifiedClauses,
+) -> Result<String, String> {
     let (sink, buf) = helix_core::interp::collecting_sink();
-    let mut interp = Interp::new(src, name.to_string(), Limits::default(), sink);
+    let mut interp = Interp::with_verified(
+        src,
+        name.to_string(),
+        Limits::default(),
+        sink,
+        verified.clone(),
+    );
     let out = interp.run(program).map(|_| buf.borrow().join("")).map_err(|e| e.message);
     out
 }
@@ -301,6 +312,22 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
         .map(|(n, s)| (n as &str, s as &str))
         .collect();
 
+    // Verification is the compiler's default: run the Z3 discharge pass on
+    // every kernel at compile time, print the per-clause rung report, and
+    // build the elision plan (VERIFIED clauses lose their runtime checks).
+    let mut plans: Vec<VerifiedClauses> = Vec::with_capacity(selected.len());
+    for (name, src) in &selected {
+        let program = parse_src(src);
+        let report = helix_check::check_program(&program, src);
+        let plan = helix_check::verified_clauses(&report);
+        if let Err(msg) = helix_check::assert_elision_backed(&report, &plan) {
+            panic!("honesty gate failed for {name}: {msg}");
+        }
+        eprintln!("== {name} ==");
+        eprint!("{}", helix_check::render_compile_log(&report, src, &plan));
+        plans.push(plan);
+    }
+
     let py_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../benchmarks/python");
     let run_py_raw = |script: &str| -> Option<String> {
         std::process::Command::new("python3")
@@ -352,13 +379,14 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
         for (i, (name, src)) in selected.iter().enumerate() {
             let program = parse_src(src);
             let stripped = strip_contracts(&program);
-            let module = helix_core::compile::compile(&program, src);
+            let plan = &plans[i];
+            let module = helix_core::compile::compile_with_verified(&program, src, plan);
             let module_stripped = helix_core::compile::compile(&stripped, src);
 
             if round == 0 {
                 // Sanity: the contract-free body must run and the backends
                 // must agree on it and on the shipped program.
-                let out_is = run_interp(&stripped, src, name);
+                let out_is = run_interp(&stripped, src, name, &VerifiedClauses::new());
                 let out_vs = run_vm(src, name, module_stripped.clone());
                 assert!(
                     out_is.is_ok() && out_vs.is_ok(),
@@ -369,14 +397,14 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
                     out_vs.unwrap(),
                     "backends disagree on contract-stripped {name}"
                 );
-                let out_i = run_interp(&program, src, name);
+                let out_i = run_interp(&program, src, name, plan);
                 let out_v = run_vm(src, name, module.clone());
                 accs[i].contracted_runs = out_i.is_ok() && out_v.is_ok() && out_i == out_v;
             }
 
             // Contract-free cells feed the language-speed table.
             let t_eval_nc = time_runs(warmup, runs, || {
-                let _ = run_interp(&stripped, src, name);
+                let _ = run_interp(&stripped, src, name, &VerifiedClauses::new());
             });
             let t_vm_nc = time_runs(warmup, runs, || {
                 let _ = run_vm(src, name, module_stripped.clone());
@@ -393,7 +421,7 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
             // as such rather than silently dropped or tuned around.
             if accs[i].contracted_runs && !no_contracts {
                 let t_eval = time_runs(warmup, runs, || {
-                    let _ = run_interp(&program, src, name);
+                    let _ = run_interp(&program, src, name, plan);
                 });
                 let t_vm = time_runs(warmup, runs, || {
                     let _ = run_vm(src, name, module.clone());
@@ -517,7 +545,7 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
     }
 
     // Contract overhead, isolated.
-    report.push_str("\n### Contract overhead, isolated (identical binaries, clauses stripped from the AST)\n\n");
+    report.push_str("\n### Contract overhead, isolated (default compile: VERIFIED clauses elided by the Z3 discharge; CHECKED/UNSUPPORTED kept at runtime; compared against the same binary with clauses stripped from the AST)\n\n");
     report.push_str("| kernel | evaluator with / without | VM with / without | overhead evaluator | overhead VM |\n");
     report.push_str("|---|---|---|---|---|\n");
     for r in &rows {
@@ -559,7 +587,9 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
          per-round minimum (so the VM-vs-CPython ratio comes from measurements close in time); \
          `cargo bench` (criterion) cross-checks the same cells. Contract overhead is \
          measured on identical binaries with contract clauses stripped from the AST — \
-         kernel bodies are untouched. CPython columns come from `benchmarks/python/*.py` \
+         kernel bodies are untouched; the contracted cells are compiled the default \
+         way, with every VERIFIED clause elided by the same-compile Z3 discharge and \
+         every CHECKED/UNSUPPORTED clause checked at runtime. CPython columns come from `benchmarks/python/*.py` \
          transcriptions: same kernel body, same input construction, same driver loop, \
          timed with `timeit`; they measure the same algorithm, not a tuned alternative. \
          NumPy columns time the same math at the same sizes with vectorized kernels \

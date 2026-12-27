@@ -3,7 +3,14 @@
 //! Usage:
 //!   helix run file.hx        run on the tree-walking evaluator
 //!   helix run --vm file.hx   run on the bytecode VM
+//!   helix build file.hx      compile with static discharge (Z3) and report
 //!   helix dis file.hx        print the disassembly
+//!
+//! Verification is the compiler's default: `run`, `bench`, and `build` run
+//! the Z3 discharge pass at compile time, print the per-clause rung report,
+//! and compile VERIFIED clauses out of the runtime checks (the proof
+//! replaces the check). CHECKED and UNSUPPORTED clauses keep their runtime
+//! checks.
 //!
 //! Exit codes: 0 success, 1 runtime error (incl. contract violations),
 //! 2 syntax error, 64 usage error.
@@ -11,7 +18,7 @@
 mod bench;
 
 use helix_core::emit::EmitError;
-use helix_core::{run_source, Backend, Limits};
+use helix_core::{run_program_ast_with_verified, Backend, Limits};
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -67,8 +74,12 @@ enum CliError {
 }
 
 const USAGE: &str = "usage:
-  helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM)
-  helix check [--json] <file.hx>  static contract discharge (Z3): VERIFIED / CHECKED / UNSUPPORTED
+  helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM);
+                                runs the Z3 discharge pass at compile time
+  helix build <file.hx>         compile with the Z3 discharge pass and report
+                                the per-clause rung report + elision summary
+  helix check [--json] <file.hx>  explicit static discharge report (Z3):
+                                VERIFIED / CHECKED / UNSUPPORTED
   helix dis <file.hx>           print the compiled bytecode
   helix emit [--triton] <file.hx>
                                 emit MLIR (scalar i64 fragment) or Triton
@@ -127,6 +138,36 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             }
             let outcome = bench::run_bench(warmup, runs, only, no_py, no_contracts);
             print!("{}", outcome.report);
+            Ok(())
+        }
+        "build" => {
+            let file = match it.next() {
+                Some(f) => f.clone(),
+                None => return Err(CliError::Usage("build: missing file".into())),
+            };
+            if it.next().is_some() {
+                return Err(CliError::Usage("build: expected exactly one file".into()));
+            }
+            let src = std::fs::read_to_string(&file)
+                .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
+            let (program, report, plan) = compile_checked(&src, &file)?;
+            eprint!("{}", helix_check::render_compile_log(&report, &src, &plan));
+            let module = helix_core::compile::compile_with_verified(&program, &src, &plan);
+            let instrs: usize = module
+                .funcs
+                .iter()
+                .map(|f| f.body.code.len())
+                .sum::<usize>()
+                + module.main.as_ref().map_or(0, |m| m.code.len());
+            let total = report.summary.verified + report.summary.checked + report.summary.unsupported;
+            println!(
+                "helix build: {file} — {} functions, {} instructions; {} of {} clauses VERIFIED and elided, {} kept at runtime",
+                module.funcs.len(),
+                instrs,
+                plan.len(),
+                total,
+                total - plan.len()
+            );
             Ok(())
         }
         "check" => {
@@ -231,9 +272,51 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
     }
 }
 
+/// Parse, run the Z3 discharge pass, build the elision plan, and enforce
+/// the honesty gate: every elided clause must be backed by a VERIFIED
+/// (unsat) verdict in this same compile.
+fn compile_checked(
+    src: &str,
+    file: &str,
+) -> Result<
+    (
+        helix_core::ast::Program,
+        helix_check::CheckReport,
+        helix_core::VerifiedClauses,
+    ),
+    CliError,
+> {
+    let tokens = match helix_core::lexer::lex(src) {
+        Ok(t) => t,
+        Err(e) => {
+            return Err(CliError::Syntax(ReportedSyntax {
+                file: file.to_string(),
+                error: e,
+            }))
+        }
+    };
+    let program = match helix_core::parser::parse(tokens) {
+        Ok(p) => p,
+        Err(e) => {
+            return Err(CliError::Syntax(ReportedSyntax {
+                file: file.to_string(),
+                error: e,
+            }))
+        }
+    };
+    let report = helix_check::check_program(&program, src);
+    let plan = helix_check::verified_clauses(&report);
+    if let Err(msg) = helix_check::assert_elision_backed(&report, &plan) {
+        return Err(CliError::Emit(format!("honesty gate: {msg}")));
+    }
+    Ok((program, report, plan))
+}
+
 fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
     let src = std::fs::read_to_string(file)
         .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
+    let (program, report, plan) = compile_checked(&src, file)?;
+    eprint!("{}", helix_check::render_compile_log(&report, &src, &plan));
     let stdout: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
     let writer = stdout.clone();
     let sink: helix_core::interp::SharedSink = Rc::new(RefCell::new(move |s: &str| {
@@ -243,7 +326,7 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
         let _ = std::io::stdout().write_all(s.as_bytes());
     }));
     let limits = Limits::default();
-    match run_source(&src, file, backend, limits, sink) {
+    match run_program_ast_with_verified(&program, &src, file, backend, limits, sink, &plan) {
         Ok(()) => Ok(()),
         Err(e) => {
             // Flush any printed output before reporting the error.

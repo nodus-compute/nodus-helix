@@ -229,6 +229,16 @@ pub struct CompiledModule {
 // ---------------------------------------------------------------------------
 
 pub fn compile(program: &Program, src: &str) -> CompiledModule {
+    compile_with_verified(program, src, &crate::verify::VerifiedClauses::new())
+}
+
+/// Compile with a static-discharge elision plan: clauses the same-compile
+/// Z3 discharge proved (VERIFIED) get no runtime check chunk.
+pub fn compile_with_verified(
+    program: &Program,
+    src: &str,
+    verified: &crate::verify::VerifiedClauses,
+) -> CompiledModule {
     let mut module = CompiledModule::default();
 
     // Main chunk: top-level statements in order; each `def` emits MakeFunc.
@@ -244,7 +254,7 @@ pub fn compile(program: &Program, src: &str) -> CompiledModule {
     // Compile every top-level function and its contract chunks.
     for stmt in &program.items {
         if let Stmt::Def { func, .. } = stmt {
-            let proto = compile_function(func, src);
+            let proto = compile_function(func, src, verified);
             let idx = module.funcs.len();
             module.func_index.insert(func.name.clone(), idx);
             module.funcs.push(Rc::new(proto));
@@ -255,9 +265,13 @@ pub fn compile(program: &Program, src: &str) -> CompiledModule {
     module
 }
 
-fn compile_function(func: &FunctionDef, src: &str) -> FnProto {
+fn compile_function(
+    func: &FunctionDef,
+    src: &str,
+    verified: &crate::verify::VerifiedClauses,
+) -> FnProto {
     let nparams = func.params.len() as u16;
-    let has_ensures = func.has_ensures();
+    let mut has_ensures = false;
 
     // Body chunk: params first, then other assigned names in sorted order.
     let mut c = FnCompiler::function();
@@ -295,6 +309,12 @@ fn compile_function(func: &FunctionDef, src: &str) -> FnProto {
             req_seen
         };
         let ordinal = ordinal - 1;
+        if verified.is_verified(&func.name, clause.kind, ordinal + 1) {
+            continue;
+        }
+        if is_ensures {
+            has_ensures = true;
+        }
         let mut cc = FnCompiler::function();
         cc.owner = Some(func.name.clone());
         cc.in_ensures = is_ensures;
