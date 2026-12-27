@@ -179,18 +179,58 @@ fn walk_expr_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> bool) -> bool
 // Mutation operators
 // ---------------------------------------------------------------------------
 
-/// Flip the first comparison operator matching `from` inside the first
-/// `while` condition (e.g. `<` → `<=`, or `<` → `>`).
-pub fn flip_cmp_in_first_while(
+/// Visit the `index`-th `while` loop in statement order (pre-order), where
+/// index 0 is the first. Returns its condition and body for mutation.
+fn nth_while_mut<'a>(stmts: &'a mut [Stmt], n: &mut usize) -> Option<&'a mut Stmt> {
+    for i in 0..stmts.len() {
+        if matches!(stmts[i], Stmt::While { .. }) {
+            if *n == 0 {
+                return Some(&mut stmts[i]);
+            }
+            *n -= 1;
+        }
+        let nested = match &mut stmts[i] {
+            Stmt::If { arms, else_body, .. } => {
+                let mut found = None;
+                for arm in arms.iter_mut() {
+                    if found.is_none() {
+                        found = nth_while_mut(&mut arm.body, n);
+                    }
+                }
+                if found.is_none() {
+                    if let Some(body) = else_body {
+                        found = nth_while_mut(body, n);
+                    }
+                }
+                found
+            }
+            _ => None,
+        };
+        if nested.is_some() {
+            return nested;
+        }
+    }
+    None
+}
+
+fn while_at<'a>(kernel: &'a mut FunctionDef, index: usize) -> Result<(&'a mut Expr, &'a mut Vec<Stmt>), String> {
+    let mut n = index;
+    match nth_while_mut(&mut kernel.body, &mut n) {
+        Some(Stmt::While { cond, body, .. }) => Some((cond, body)),
+        Some(_) => unreachable!(),
+        None => None,
+    }
+    .ok_or_else(|| format!("while loop #{index} not found"))
+}
+
+/// Flip a comparison inside the `index`-th `while` condition.
+pub fn flip_cmp_in_while_at(
     kernel: &mut FunctionDef,
+    index: usize,
     from: BinOp,
     to: BinOp,
 ) -> Result<(), String> {
-    let cond = match find_while_mut(&mut kernel.body) {
-        Some(Stmt::While { cond, .. }) => cond,
-        Some(_) => unreachable!(),
-        None => return Err("no while loop found".into()),
-    };
+    let (cond, _body) = while_at(kernel, index)?;
     let mut done = false;
     walk_expr_mut(cond, &mut |e: &mut Expr| {
         if done {
@@ -208,21 +248,13 @@ pub fn flip_cmp_in_first_while(
     if done {
         Ok(())
     } else {
-        Err(format!(
-            "no '{:?}' comparison found in the first while condition",
-            from
-        ))
+        Err(format!("no '{:?}' comparison in while #{index}", from))
     }
 }
 
-/// Shrink the first `while` bound by one: `i < n` → `i < (n - 1)`.
-/// Skips the last element: an off-by-one that stays in bounds.
-pub fn shrink_first_while_bound(kernel: &mut FunctionDef) -> Result<(), String> {
-    let cond = match find_while_mut(&mut kernel.body) {
-        Some(Stmt::While { cond, .. }) => cond,
-        Some(_) => unreachable!(),
-        None => return Err("no while loop found".into()),
-    };
+/// Shrink the `index`-th `while` bound by one: `i < n` → `i < (n - 1)`.
+pub fn shrink_while_bound_at(kernel: &mut FunctionDef, index: usize) -> Result<(), String> {
+    let (cond, _body) = while_at(kernel, index)?;
     let mut done = false;
     walk_expr_mut(cond, &mut |e: &mut Expr| {
         if done {
@@ -235,7 +267,7 @@ pub fn shrink_first_while_bound(kernel: &mut FunctionDef) -> Result<(), String> 
                 op: BinOp::Sub,
                 left: Box::new(inner),
                 right: Box::new(Expr::Int { value: 1, span }),
-                span: span.to(span),
+                span,
             };
             done = true;
             return true;
@@ -245,8 +277,24 @@ pub fn shrink_first_while_bound(kernel: &mut FunctionDef) -> Result<(), String> 
     if done {
         Ok(())
     } else {
-        Err("no '<' comparison found in the first while condition".into())
+        Err(format!("no '<' comparison in while #{index}"))
     }
+}
+
+/// Flip the first comparison operator matching `from` inside the first
+/// `while` condition (e.g. `<` → `<=`, or `<` → `>`).
+pub fn flip_cmp_in_first_while(
+    kernel: &mut FunctionDef,
+    from: BinOp,
+    to: BinOp,
+) -> Result<(), String> {
+    flip_cmp_in_while_at(kernel, 0, from, to)
+}
+
+/// Shrink the first `while` bound by one: `i < n` → `i < (n - 1)`.
+/// Skips the last element: an off-by-one that stays in bounds.
+pub fn shrink_first_while_bound(kernel: &mut FunctionDef) -> Result<(), String> {
+    shrink_while_bound_at(kernel, 0)
 }
 
 /// Change the first `name = 0` / `name = 0.0` initialization to 1.
@@ -389,40 +437,70 @@ pub fn first_index_in_first_while_plus_one(kernel: &mut FunctionDef) -> Result<(
     }
 }
 
-/// Change every element of the first `name = [0.0] * n`-style list literal
-/// initialization from `from` to `to` (wrong output-buffer init).
-pub fn bump_list_literal_init(
-    kernel: &mut FunctionDef,
-    name: &str,
-    from: f64,
-    to: f64,
-) -> Result<(), String> {
-    let mut done = false;
-    find_assign_mut(&mut kernel.body, name, &mut |value: &mut Expr| {
-        if done {
-            return false;
-        }
-        if let Expr::List { items, .. } = value {
-            let mut changed = false;
-            for item in items {
-                if let Expr::Float { value: v, .. } = item {
-                    if *v == from {
-                        *v = to;
-                        changed = true;
+/// Change the first `name = 0.0` assignment that sits inside an `if` body
+/// (relu's negative branch: `out[i] = 0.0` → `out[i] = 1.0`).
+pub fn bump_first_zero_init_inside_if(kernel: &mut FunctionDef, name: &str) -> Result<(), String> {
+    fn find_if_assign_mut(
+        stmts: &mut [Stmt],
+        name: &str,
+        visit: &mut impl FnMut(&mut Expr) -> bool,
+    ) -> bool {
+        for i in 0..stmts.len() {
+            match &mut stmts[i] {
+                Stmt::If { arms, else_body, .. } => {
+                    for arm in arms.iter_mut() {
+                        for j in 0..arm.body.len() {
+                            let hit = match &mut arm.body[j] {
+                                Stmt::Assign { target, value, .. } => target == name,
+                                // `out[i] = 0.0` is an index assignment whose
+                                // target object is the name.
+                                Stmt::IndexAssign { obj, value, .. } => {
+                                    matches!(obj, Expr::Name { name: n, .. } if n == name)
+                                }
+                                _ => false,
+                            };
+                            if hit && visit(match &mut arm.body[j] {
+                                Stmt::Assign { value, .. } | Stmt::IndexAssign { value, .. } => value,
+                                _ => unreachable!(),
+                            }) {
+                                return true;
+                            }
+                        }
+                        if find_if_assign_mut(&mut arm.body, name, visit) {
+                            return true;
+                        }
+                    }
+                    if let Some(body) = else_body {
+                        if find_if_assign_mut(body, name, visit) {
+                            return true;
+                        }
                     }
                 }
-            }
-            if changed {
-                done = true;
-                return true;
+                Stmt::While { body, .. } => {
+                    if find_if_assign_mut(body, name, visit) {
+                        return true;
+                    }
+                }
+                _ => {}
             }
         }
         false
-    });
-    if done {
+    }
+    let mut done = false;
+    if find_if_assign_mut(&mut kernel.body, name, &mut |value: &mut Expr| {
+        if done {
+            return false;
+        }
+        if let Expr::Float { span, .. } = value {
+            *value = Expr::Float { value: 1.0, span: *span };
+            done = true;
+            return true;
+        }
+        false
+    }) {
         Ok(())
     } else {
-        Err(format!("no list literal initialization of '{name}' with {from} found"))
+        Err(format!("no zero assignment to '{name}' inside an if branch"))
     }
 }
 
