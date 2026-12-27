@@ -10,6 +10,7 @@
 
 mod bench;
 
+use helix_core::emit::EmitError;
 use helix_core::{run_source, Backend, Limits};
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -41,6 +42,10 @@ fn main() -> ExitCode {
             eprintln!("{}", helix_core::error::render_error_full(&err, &src, &file));
             ExitCode::from(1)
         }
+        Err(CliError::Emit(msg)) => {
+            eprintln!("helix: {msg}");
+            ExitCode::FAILURE
+        }
         Err(CliError::Io(msg)) => {
             eprintln!("helix: {msg}");
             ExitCode::FAILURE
@@ -57,6 +62,7 @@ enum CliError {
     Usage(String),
     Syntax(ReportedSyntax),
     Runtime(helix_core::HelixError, String),
+    Emit(String),
     Io(String),
 }
 
@@ -166,6 +172,29 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                     Ok(())
                 }
                 Err(e) => Err(CliError::Syntax(ReportedSyntax { file, error: e })),
+            }
+        }
+        "emit" => {
+            let file = match it.next() {
+                Some(f) => f.clone(),
+                None => return Err(CliError::Usage("emit: missing file".into())),
+            };
+            if it.next().is_some() {
+                return Err(CliError::Usage("emit: expected exactly one file".into()));
+            }
+            let src = std::fs::read_to_string(&file)
+                .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
+            match helix_core::emit::emit_mlir(&src) {
+                Ok(text) => {
+                    print!("{text}");
+                    Ok(())
+                }
+                Err(EmitError::Syntax(err)) => {
+                    Err(CliError::Syntax(ReportedSyntax { file, error: err }))
+                }
+                Err(EmitError::Boundary { function, reason }) => Err(CliError::Emit(format!(
+                    "emit boundary: function '{function}': {reason}"
+                ))),
             }
         }
         other => Err(CliError::Usage(format!("unknown command '{other}'"))),

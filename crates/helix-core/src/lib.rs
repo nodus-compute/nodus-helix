@@ -5,6 +5,7 @@ pub mod ast;
 pub mod builtins;
 pub mod compile;
 pub mod dis;
+pub mod emit;
 pub mod error;
 pub mod interp;
 pub mod lexer;

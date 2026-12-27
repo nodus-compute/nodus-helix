@@ -260,6 +260,16 @@ Design notes:
 
 `helix dis` prints every chunk (module, functions, contracts) with constants, slot tables, jump targets, and source lines.
 
+## MLIR emission (declared boundary)
+
+`helix emit <file.hx>` lowers each top-level `def` to MLIR text (`func.func` over `i64`, `arith` + `scf`) that `mlir-opt` parses and verifies. The emitted file carries its own boundary header, and the boundary is deliberately narrow:
+
+* **Inside**: straight-line + `if`/`elif`/`else` over `i64` scalars — assignment, `pass`, one comparison per condition, a single trailing `return`. `elif` chains lower to nested `scf.if`; variables assigned on some arms are yielded by every region so the post-`if` SSA state is exact.
+* **Outside** (rejected with a named reason, never silently approximated): `while` loops; lists and indexing; calls; floats, strings, bools; `/ // %` (Helix floors toward −∞, MLIR `divsi` truncates toward zero — they disagree on negatives, so they are not emitted); `and`/`or`/`not` (Helix short-circuits, `arith` is eager); `return` except as the last statement.
+* **Divergence declared in the header**: MLIR `arith` wraps on overflow where `helix run` raises, so values near the i64 limits may differ between the two.
+
+Verification: the emitted module parses and canonicalizes under LLVM's `mlir-opt` — e.g. the emitted `clamp` reduces to the canonical `arith.maxsi`/`arith.minsi` idiom. Emission shares the evaluator's parser and scope rule (`collect_assigned_names`), so what is emitted is the same fragment the Lean refinement (stage 3) machine-checks; loops sit outside both boundaries by design.
+
 ## Grammar
 
 Informal EBNF; `+`/`*` are repetition as usual. Indentation defines blocks; tabs in indentation are rejected.
