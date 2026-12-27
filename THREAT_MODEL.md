@@ -1,0 +1,121 @@
+# THREAT_MODEL.md — what Helix trusts, checks, and proves
+
+This document follows Rattle's threat-model tradition: state the trust
+base explicitly, enumerate the holes, and keep proven / checked / trusted
+separate. Every verification claim in the README is meant to be traceable
+to a line here. If a claim and this document disagree, this document wins
+and the claim is a bug.
+
+## The label vocabulary (L0–L4)
+
+Every artifact and every claim carries one of these labels. A claim
+without a label is treated as L0.
+
+| label | meaning | what backs it |
+|---|---|---|
+| **L0 unverified** | no claim attached | nothing — the default |
+| **L1 runtime-checked** | enforced on every execution | the runtime contract machinery, exercised on every run and by the mutation harness |
+| **L2 statically discharged** | a solver settled the obligation, or said why it could not | Z3 `unsat` (**VERIFIED** only from an actual unsat), a translated-but-unproven **CHECKED** with a hint explicitly marked *not a run*, or **UNSUPPORTED** with a named fragment reason |
+| **L3 proof-assistant-refined** | a machine-checked theorem over a stated fragment | Lean 4, no `sorry` (axiom check in `proofs/lean/README.md`) |
+| **L4 backend-trust boundary declared** | the emitter states in writing what is trusted downstream | the boundary header in every emitted file, the module docs, and the CLI usage text |
+
+## Per component: proven, checked, trusted
+
+| component | rung | what exactly is claimed |
+|---|---|---|
+| Tree-walking evaluator (`interp.rs`) | L0 by role | it is the executable specification; nothing above it exists to check it against. It is *tested* (differential corpus), not verified. |
+| Bytecode compiler + VM (`compile.rs`, `vm.rs`) | L1 | evaluator/VM agreement is **differential-tested** on a 46-program corpus (byte-identical stdout and error renderings), not proven in general |
+| Runtime contract enforcement | L1 | every clause runs on every execution; violations name the clause |
+| Mutation harness | L1 | a fixed corpus of seeded bugs; the shipped catch rate is the measured number, printed with per-class counts |
+| Z3 static discharge (`helix check`) | L2 | VERIFIED ⟸ an actual Z3 unsat for the negated obligation; CHECKED and UNSUPPORTED carry their reasons; bounded-model-checking labels are marked `VERIFIED(bounded)` |
+| Lean refinement (`proofs/lean`) | L3 | `vm_refines_eval_bounded`: compiled bytecode run with any budget ≥ its length halts in exactly the evaluator's state — for the **loop-free fragment only** (skip/assign/seq/ite over i64, one comparison per condition). `mutant_breaks_refinement` shows an injected `.add → .sub` bug is caught. **Loops, floats, lists, calls, and the module glue are NOT covered** — stated in the proof header, the proofs README, and here. |
+| MLIR emitter (`helix emit`) | L4 | emitted text is MLIR that `mlir-opt` parses and verifies; the boundary (what is emitted, what is refused, and the overflow-semantics divergence) is declared in the module docs, the CLI usage, and every emitted file's header. The emitter is **not verified**; it is differential-adjacent only in that it consumes the same AST and scope rule as the two checked backends. |
+| Trusted base | — | **trusted, not checked**: rustc and the LLVM backend, the `mlir-opt` binary, Z3 itself, the Lean 4 kernel and elaborator, libc and the OS, and any hardware the code ultimately runs on. A sound hole in any of these invalidates the corresponding rung. |
+
+## Known holes (enumerated, not hidden)
+
+1. **Overflow divergence.** The evaluator raises on i64 overflow; MLIR
+   `arith` wraps. Declared in every emitted file's header. Values near
+   the i64 limits may diverge between `helix run` and the emitted kernel.
+2. **Division semantics.** `//` and `%` floor toward −∞ in Helix;
+   MLIR `divsi` truncates toward zero. The emitter refuses to emit them
+   rather than mistranslate — so emitted kernels cannot use them at all.
+3. **Havocked loop contents.** After a summarized loop, Z3 discharge
+   knows list lengths but not contents; CHECKED labels on content
+   postconditions are backed by a hint, not a proof, and the hint is not
+   an executable witness.
+4. **Hints are not runs.** Every CHECKED counterexample is a solver
+   model over an abstraction (lists summarized by length). It can be
+   stale guidance, never evidence of a real failure.
+5. **The Lean fragment boundary.** The L3 theorems are about the
+   loop-free scalar fragment. Citing them as "the VM is verified" would
+   be a lie; the honest citation is "the loop-free fragment of the VM is
+   refined, machine-checked, with the boundary declared."
+6. **Corpus finiteness.** The differential corpus is finite; two
+   backends could agree everywhere tested and diverge elsewhere. The
+   shared value module and shared spans shrink the space; nothing
+   eliminates it.
+7. **External effects.** `print`, timing, and anything non-deterministic
+   are outside every static rung; they are runtime-only forever.
+8. **No execution path from emitted IR yet.** Helix emits MLIR text; it
+   does not compile, run, or GPU-execute it. No claim in this repo may
+   imply otherwise.
+9. **Labels are as good as their gate.** The honesty of L1/L2 labels is
+   enforced by tests in this repo; if a test is deleted, the label is
+   unaudited. The mutation harness is the canary.
+
+## What a checked build guarantees — and does not
+
+**Guarantees** (each with its rung):
+
+* Every contract clause in the module was enforced on the run you made
+  (L1), and a violation names the clause and shows the failing value.
+* Every obligation `helix check` marks VERIFIED was settled by an actual
+  Z3 unsat over the translated obligation (L2), under the fragment
+  stated in the report.
+* The evaluator and the VM agree byte-for-byte on the public
+  differential corpus (L1), and the corpus ships in the repo.
+* The loop-free fragment of the compiled bytecode is machine-checked to
+  refine the evaluator, with any budget ≥ the code length (L3), and a
+  deliberately broken compiler is provably caught (L3).
+* Emitted MLIR parses and verifies under `mlir-opt`, and states its own
+  boundary (L4).
+
+**Does not guarantee:**
+
+* That the VM is correct on programs outside the differential corpus
+  (hole 6) — except for the loop-free fragment covered by L3.
+* That CHECKED obligations hold (holes 3–4). CHECKED is "translated
+  faithfully, not proven."
+* That emitted MLIR computes what the evaluator computes (the emitter is
+  L4, not L3; hole 8) — the emitted text is not executed by Helix at all.
+* Anything about performance beyond the published tables.
+* Anything about the trusted base (rustc, LLVM, mlir-opt, Z3, the Lean
+  kernel, libc, hardware).
+
+## NOT-CREDIBLE claims (the never-claim list)
+
+Claiming any of these would damage the only asset that matters —
+honesty. They are listed so nobody has to rediscover why:
+
+1. **Never claim "verified" without a rung label.** L0 silence is the
+   default; a bare "verified" is a lie by omission.
+2. **Never claim Python compatibility beyond the documented subset.**
+   Helix is a defined subset with named deviations, not a Python
+   implementation; even Mojo retreated from the superset claim.
+3. **Never claim GPU or throughput leadership over Triton/Mojo/CUDA.**
+   That field is a multi-team, multi-year game; the winnable claim is
+   published overhead-of-contracts numbers.
+4. **Never imply proofs exist where only runtime checks run.** L1 is
+   enforcement, not proof; the words matter.
+5. **Never claim the backend (emitted MLIR, future Triton/PTX) is
+   verified.** No validated formal model of PTX/Triton-IR of usable size
+   exists in any production stack; the declared boundary (L4) is the
+   honest substitute.
+6. **Never claim Rattle/AnTT-carried proofs.** Rattle is a research
+   preview, x86-64-Linux-only, not maintained; Helix borrows Rattle's
+   *method* (obligations over a defined IR, untrusted prover, trusted
+   checker), not its artifact chain.
+7. **Never claim proofs cover the emitted code end to end.** The L3
+   theorems cover the loop-free fragment of the *Helix VM*; nothing
+   connects them to LLVM, PTX, or silicon.

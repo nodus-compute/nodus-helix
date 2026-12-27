@@ -39,10 +39,10 @@ $ ./target/release/helix run examples/dot.hx          # tree-walking evaluator
 $ ./target/release/helix run --vm examples/dot.hx     # bytecode compiler + stack VM
 70.0
 $ ./target/release/helix dis examples/dot.hx          # documented bytecode listing
-$ cargo test                                           # 65 tests, incl. the bug-injection harness
+$ cargo test                                           # 78 tests, incl. the bug-injection harness
 ```
 
-The CLI: `helix run [--vm] <file.hx>`, `helix check [--json] <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
+The CLI: `helix run [--vm] <file.hx>`, `helix check [--json] <file.hx>`, `helix emit <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. `bash demo.sh` walks every rung end to end—runtime, VM agreement, Z3 labels, the mutation harness, the Lean theorems, and the MLIR boundary. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
 
 ## The language in five minutes
 
@@ -338,10 +338,11 @@ tests/                lexer_parser, values, eval_contracts, vm_differential,
 Out of scope by design, listed here so nobody has to guess:
 
 * **No static discharge beyond the fragment.** `helix check` proves what the bounded fragment covers and labels the rest CHECKED or UNSUPPORTED with reasons; nothing outside a Z3 `unsat` is ever called verified. Runtime checking is never removed.
-* **No machine-checked refinement.** Evaluator/VM agreement is differential-tested, not proven in Lean/Coq. (Future stage.)
-* **No codegen to native/LLVM/MLIR/Triton**, no GPU execution. (Future stages.)
+* **No machine-checked refinement beyond the loop-free fragment.** Evaluator/VM agreement is differential-tested on the whole language; the Lean development (proofs/lean, no `sorry`) refines the *loop-free* fragment only—skip, assignment, sequencing, if/else over i64 — and provably catches an injected compiler bug. Loops are outside the L3 boundary by declaration, not by silence. (THREAT_MODEL.md, "Known holes" #5.)
+* **No GPU execution, and no native codegen.** `helix emit` produces MLIR *text* inside a declared boundary (L4): nothing compiles, runs, or GPU-executes it yet. The emitter is trusted tooling with a stated boundary, not a verified backend. (THREAT_MODEL.md, "Known holes" #8.)
 * **No performance claims beyond the measured tables.** The benchmark section above states exactly what was measured, on what machine, under what contention; the VM beats the tree-walking evaluator by the published ratios and sits at parity with CPython on dot while trailing on matmul and softmax. No claim outruns its table.
 * **No ownership system**, no borrow checking, no concurrency.
 * **No package manager, macros, or module system** beyond one file = one module.
 
-The verification boundary is declared honestly, in Rattle's own style: Helix checks contracts when programs run, statically discharges the fragment Z3 can settle, agrees with itself bit-for-bit across two implementations, and claims nothing beyond that.
+The verification boundary is declared honestly, in Rattle's own style: Helix checks contracts when programs run (L1), statically discharges the fragment Z3 can settle (L2), machine-checks the loop-free refinement in Lean (L3), and declares the emitter trust boundary in writing (L4). The full trust base, hole list, and the **never-claim list** live in THREAT_MODEL.md—the never-claims, in short: never say "verified" without a rung label; never claim Python compatibility beyond the documented subset; never claim GPU/throughput leadership; never imply proofs exist where only runtime checks run; never claim the emitted backend is verified.
+
