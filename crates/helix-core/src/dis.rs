@@ -138,8 +138,16 @@ fn format_instr(instr: &Instr) -> String {
         Instr::FailType(a) => ("FailType", Some(a.to_string())),
         Instr::MakeFunc(a) => ("MakeFunc", Some(a.to_string())),
         Instr::Call(n, argc) => ("Call", Some(format!("{n}, {argc}"))),
+        Instr::CallBuiltin(id, argc) => (
+            "CallBuiltin",
+            Some(format!("{}, {argc}", crate::builtins::name_of(crate::builtins::from_u8(*id)))),
+        ),
         Instr::Ret => ("Ret", None),
         Instr::IncLocal { slot, sp } => ("IncLocal", Some(format!("{slot}, sp{sp}"))),
+        Instr::IncLocalJump { slot, sp, target } => (
+            "IncLocalJump",
+            Some(format!("{slot}, sp{sp} -> {target:05}")),
+        ),
         Instr::OpLocal { op, slot, sp } => (
             "OpLocal",
             Some(format!("{}, {}, sp{}", match op {
@@ -175,6 +183,10 @@ fn format_instr(instr: &Instr) -> String {
             "AxpyStep",
             Some(format!("{acc} += {a}[{ia}] * {b}[{ib}], sp{sp}")),
         ),
+        Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, sp } => (
+            "MatmulStep",
+            Some(format!("{acc} += {a}[{ia}][{ib}] * {b}[{ib2}][{ic}], sp{sp}")),
+        ),
     };
     match arg {
         Some(a) => format!("{name} {a}"),
@@ -192,7 +204,7 @@ fn instr_comment(instr: &Instr, chunk: &crate::compile::Chunk) -> String {
                 .unwrap_or_default();
             format!("; {name} ")
         }
-        Instr::IncLocal { slot, .. } | Instr::OpLocal { slot, .. } => {
+        Instr::IncLocal { slot, .. } | Instr::IncLocalJump { slot, .. } | Instr::OpLocal { slot, .. } => {
             let name = chunk
                 .slot_names
                 .get(*slot as usize)
@@ -203,6 +215,13 @@ fn instr_comment(instr: &Instr, chunk: &crate::compile::Chunk) -> String {
         Instr::AxpyStep { acc, a, ia, b, ib, .. } => {
             let n = |s: &u16| chunk.slot_names.get(*s as usize).cloned().unwrap_or_default();
             format!("; {} = {} + {}[{}] * {}[{}] ", n(acc), n(acc), n(a), n(ia), n(b), n(ib))
+        }
+        Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, .. } => {
+            let n = |s: &u16| chunk.slot_names.get(*s as usize).cloned().unwrap_or_default();
+            format!(
+                "; {} = {} + {}[{}][{}] * {}[{}][{}] ",
+                n(acc), n(acc), n(a), n(ia), n(ib), n(b), n(ib2), n(ic)
+            )
         }
         Instr::GetIndexLL { obj, idx, .. } | Instr::SetIndexLL { obj, idx, .. }
         | Instr::CmpLocalJump { a: obj, b: idx, .. } => {
@@ -217,6 +236,9 @@ fn instr_comment(instr: &Instr, chunk: &crate::compile::Chunk) -> String {
             format!("; {:?} ", const_str(chunk, *idx))
         }
         Instr::Call(n, _) => format!("; {} ", const_str(chunk, *n)),
+        Instr::CallBuiltin(id, _) => {
+            format!("; {} ", crate::builtins::name_of(crate::builtins::from_u8(*id)))
+        }
         Instr::Const(idx) => {
             let c = chunk.consts.get(*idx as usize);
             match c {

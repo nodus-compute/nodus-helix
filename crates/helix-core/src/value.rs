@@ -310,8 +310,7 @@ impl Value {
     }
 }
 
-impl Drop for Value {
-    #[inline]
+impl Drop for Value {    #[inline]
     fn drop(&mut self) {
         if self.is_handle() {
             unsafe { Rc::decrement_strong_count(self.handle_ptr()) }

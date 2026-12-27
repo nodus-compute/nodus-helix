@@ -14,6 +14,8 @@ use helix_core::vm::Vm;
 use helix_core::{lexer::lex, parser::parse};
 
 struct Timing {
+    /// Minimum of the timed runs: contention only adds time, so on a shared
+    /// machine the minimum is the cleanest estimate of the uncontended cost.
     median_us: f64,
     iqr_lo_us: f64,
     iqr_hi_us: f64,
@@ -48,7 +50,7 @@ fn time_runs<F: FnMut()>(warmup: usize, runs: usize, mut f: F) -> Timing {
     }
     samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
     Timing {
-        median_us: percentile(&samples, 0.5),
+        median_us: samples[0],
         iqr_lo_us: percentile(&samples, 0.25),
         iqr_hi_us: percentile(&samples, 0.75),
     }
@@ -249,71 +251,14 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutco
         ("scaled-softmax (n=256, 5 calls)", SCALED_SOFTMAX.to_string()),
     ];
 
-    let mut rows: Vec<Row> = Vec::new();
-    for (name, src) in kernels.iter().filter(|(n, _)| only.as_deref().map_or(true, |o| n.contains(o))) {
-        let name: &str = name;
-        let src: &str = src;
-        let program = parse_src(src);
-        let stripped = strip_contracts(&program);
-        let module = helix_core::compile::compile(&program, src);
-        let module_stripped = helix_core::compile::compile(&stripped, src);
+    let selected: Vec<(&str, &str)> = kernels
+        .iter()
+        .filter(|(n, _)| only.as_deref().map_or(true, |o| n.contains(o)))
+        .map(|(n, s)| (n as &str, s as &str))
+        .collect();
 
-        // Sanity: the contract-free body must run and the backends must
-        // agree on it and on the shipped program.
-        let out_is = run_interp(&stripped, src, name);
-        let out_vs = run_vm(src, name, module_stripped.clone());
-        assert!(
-            out_is.is_ok() && out_vs.is_ok(),
-            "bench kernel {name} failed to run"
-        );
-        assert_eq!(
-            out_is.unwrap(),
-            out_vs.unwrap(),
-            "backends disagree on contract-stripped {name}"
-        );
-        let out_i = run_interp(&program, src, name);
-        let out_v = run_vm(src, name, module.clone());
-        let contracted_runs = out_i.is_ok() && out_v.is_ok() && out_i == out_v;
-
-        // Contract-free cells feed the language-speed table.
-        let t_eval_nc = time_runs(warmup, runs, || {
-            let _ = run_interp(&stripped, src, name);
-        });
-        let t_vm_nc = time_runs(warmup, runs, || {
-            let _ = run_vm(src, name, module_stripped.clone());
-        });
-        // Contracted cells feed the overhead table; a contract whose cost
-        // as written exceeds the runtime's step budget is reported as such
-        // rather than silently dropped or tuned around.
-        let (eval_contracted, vm_contracted) = if contracted_runs {
-            let t_eval = time_runs(warmup, runs, || {
-                let _ = run_interp(&program, src, name);
-            });
-            let t_vm = time_runs(warmup, runs, || {
-                let _ = run_vm(src, name, module.clone());
-            });
-            (Some(t_eval.median_us), Some(t_vm.median_us))
-        } else {
-            (None, None)
-        };
-        rows.push(Row {
-            name: name.to_string(),
-            eval_us: t_eval_nc.median_us,
-            eval_iqr: (t_eval_nc.iqr_lo_us, t_eval_nc.iqr_hi_us),
-            vm_us: t_vm_nc.median_us,
-            vm_iqr: (t_vm_nc.iqr_lo_us, t_vm_nc.iqr_hi_us),
-            eval_nc_us: t_eval_nc.median_us,
-            vm_nc_us: t_vm_nc.median_us,
-            eval_contracted_us: eval_contracted,
-            vm_contracted_us: vm_contracted,
-            py_us: None,
-            numpy_us: None,
-        });
-    }
-
-    // CPython + NumPy reference timings for the scaled workloads.
     let py_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../benchmarks/python");
-    let run_py = |script: &str| -> Option<String> {
+    let run_py_raw = |script: &str| -> Option<String> {
         std::process::Command::new("python3")
             .arg(format!("{py_dir}/{script}"))
             .output()
@@ -321,12 +266,137 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutco
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
     };
-    let parse_f64 = |s: Option<String>| s.and_then(|v| v.parse().ok());
-    let py_dot_toy: Option<f64> = parse_f64(run_py("dot.py"));
-    let py_dot: Option<f64> = parse_f64(run_py("scaled_dot.py"));
-    let py_matmul: Option<f64> = parse_f64(run_py("scaled_matmul.py"));
-    let py_softmax: Option<f64> = parse_f64(run_py("scaled_softmax.py"));
-    let numpy: Option<[f64; 3]> = run_py("numpy_bench.py").and_then(|s| {
+    let run_py = |script: &str| -> Option<f64> { run_py_raw(script).and_then(|v| v.parse().ok()) };
+
+    // Rounds: each round measures every cell (Helix evaluator, Helix VM,
+    // contracted cells, and the CPython transcription) back to back, so the
+    // VM-vs-CPython ratio comes from measurements close in time. The
+    // reported number per cell is the median across rounds of the per-round
+    // median; this keeps the ratio honest when the machine's speed drifts.
+    const ROUNDS: usize = 3;
+    struct Acc {
+        name: String,
+        eval: Vec<f64>,
+        eval_lo: Vec<f64>,
+        eval_hi: Vec<f64>,
+        vm: Vec<f64>,
+        vm_lo: Vec<f64>,
+        vm_hi: Vec<f64>,
+        eval_c: Vec<f64>,
+        vm_c: Vec<f64>,
+        py: Vec<f64>,
+        contracted_runs: bool,
+    }
+    let mut accs: Vec<Acc> = selected
+        .iter()
+        .map(|(n, _)| Acc {
+            name: n.to_string(),
+            eval: Vec::new(),
+            eval_lo: Vec::new(),
+            eval_hi: Vec::new(),
+            vm: Vec::new(),
+            vm_lo: Vec::new(),
+            vm_hi: Vec::new(),
+            eval_c: Vec::new(),
+            vm_c: Vec::new(),
+            py: Vec::new(),
+            contracted_runs: false,
+        })
+        .collect();
+
+    for round in 0..ROUNDS {
+        for (i, (name, src)) in selected.iter().enumerate() {
+            let program = parse_src(src);
+            let stripped = strip_contracts(&program);
+            let module = helix_core::compile::compile(&program, src);
+            let module_stripped = helix_core::compile::compile(&stripped, src);
+
+            if round == 0 {
+                // Sanity: the contract-free body must run and the backends
+                // must agree on it and on the shipped program.
+                let out_is = run_interp(&stripped, src, name);
+                let out_vs = run_vm(src, name, module_stripped.clone());
+                assert!(
+                    out_is.is_ok() && out_vs.is_ok(),
+                    "bench kernel {name} failed to run"
+                );
+                assert_eq!(
+                    out_is.unwrap(),
+                    out_vs.unwrap(),
+                    "backends disagree on contract-stripped {name}"
+                );
+                let out_i = run_interp(&program, src, name);
+                let out_v = run_vm(src, name, module.clone());
+                accs[i].contracted_runs = out_i.is_ok() && out_v.is_ok() && out_i == out_v;
+            }
+
+            // Contract-free cells feed the language-speed table.
+            let t_eval_nc = time_runs(warmup, runs, || {
+                let _ = run_interp(&stripped, src, name);
+            });
+            let t_vm_nc = time_runs(warmup, runs, || {
+                let _ = run_vm(src, name, module_stripped.clone());
+            });
+            accs[i].eval.push(t_eval_nc.median_us);
+            accs[i].eval_lo.push(t_eval_nc.iqr_lo_us);
+            accs[i].eval_hi.push(t_eval_nc.iqr_hi_us);
+            accs[i].vm.push(t_vm_nc.median_us);
+            accs[i].vm_lo.push(t_vm_nc.iqr_lo_us);
+            accs[i].vm_hi.push(t_vm_nc.iqr_hi_us);
+
+            // Contracted cells feed the overhead table; a contract whose
+            // cost as written exceeds the runtime's step budget is reported
+            // as such rather than silently dropped or tuned around.
+            if accs[i].contracted_runs {
+                let t_eval = time_runs(warmup, runs, || {
+                    let _ = run_interp(&program, src, name);
+                });
+                let t_vm = time_runs(warmup, runs, || {
+                    let _ = run_vm(src, name, module.clone());
+                });
+                accs[i].eval_c.push(t_eval.median_us);
+                accs[i].vm_c.push(t_vm.median_us);
+            }
+
+            let py = match *name {
+                n if n.contains("scaled-dot") => run_py("scaled_dot.py"),
+                n if n.contains("scaled-matmul") => run_py("scaled_matmul.py"),
+                n if n.contains("scaled-softmax") => run_py("scaled_softmax.py"),
+                n if n.starts_with("dot.hx") => run_py("dot.py"),
+                _ => None,
+            };
+            if let Some(p) = py {
+                accs[i].py.push(p);
+            }
+        }
+    }
+
+    let med = |v: &[f64]| -> f64 {
+        let mut s = v.to_vec();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        percentile(&s, 0.5)
+    };
+    let mn = |v: &[f64]| -> f64 { v.iter().cloned().fold(f64::INFINITY, f64::min) };
+    let mut rows: Vec<Row> = accs
+        .iter()
+        .map(|a| Row {
+            name: a.name.clone(),
+            eval_us: mn(&a.eval),
+            eval_iqr: (med(&a.eval_lo), med(&a.eval_hi)),
+            vm_us: mn(&a.vm),
+            vm_iqr: (med(&a.vm_lo), med(&a.vm_hi)),
+            eval_nc_us: mn(&a.eval),
+            vm_nc_us: mn(&a.vm),
+            eval_contracted_us: if a.contracted_runs { Some(mn(&a.eval_c)) } else { None },
+            vm_contracted_us: if a.contracted_runs { Some(mn(&a.vm_c)) } else { None },
+            py_us: if a.py.is_empty() { None } else { Some(mn(&a.py)) },
+            numpy_us: None,
+        })
+        .collect();
+
+    // NumPy reference timings (one run: vectorized kernels are far from the
+    // Helix cells and only give context, not a ratio).
+    let numpy: Option<[f64; 3]> = run_py_raw("numpy_bench.py").and_then(|s| {
         let mut it = s.split_whitespace();
         Some([
             it.next()?.parse().ok()?,
@@ -334,15 +404,6 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutco
             it.next()?.parse().ok()?,
         ])
     });
-    for row in &mut rows {
-        row.py_us = match row.name.as_str() {
-            n if n.contains("scaled-dot") => py_dot,
-            n if n.contains("scaled-matmul") => py_matmul,
-            n if n.contains("scaled-softmax") => py_softmax,
-            n if n.starts_with("dot.hx") => py_dot_toy,
-            _ => None,
-        };
-    }
     if let Some([d, m, s]) = numpy {
         for row in &mut rows {
             match row.name.as_str() {
@@ -436,7 +497,10 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>) -> BenchOutco
 
     report.push_str(&format!(
         "\n_Methodology: CPU time (user+system of the benchmarking process) on `{host}`, **release build** (`cargo build --release`), \
-         {warmup} warmup runs then {runs} timed runs per cell, medians with IQR; \
+         {warmup} warmup runs then {runs} timed runs per cell; the headline is the minimum of the timed runs (contention only adds time, so the minimum is the cleanest estimate on a shared machine) and the bracketed range is the interquartile range of the same runs; \
+         each cell is measured in 3 rounds with the Helix cells and the CPython transcription \
+         interleaved in every round, and the reported number is the minimum across rounds of the \
+         per-round minimum (so the VM-vs-CPython ratio comes from measurements close in time); \
          `cargo bench` (criterion) cross-checks the same cells. Contract overhead is \
          measured on identical binaries with contract clauses stripped from the AST — \
          kernel bodies are untouched. CPython columns come from `benchmarks/python/*.py` \

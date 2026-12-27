@@ -90,6 +90,9 @@ pub enum Instr {
     /// `x = x + 1` in function scope: read slot (error at the extra span if
     /// never assigned), add 1 with the exact generic `+` semantics, store.
     IncLocal { slot: u16, sp: u16 },
+    /// `IncLocal` fused with the loop back-edge `Jump(target)`: identical
+    /// semantics and error spans (the jump cannot fail).
+    IncLocalJump { slot: u16, sp: u16, target: u32 },
     /// `x = x OP e` in function scope (OP in {+,-,*}): compile e, then read
     /// slot, apply OP with the exact generic semantics, store.
     OpLocal { op: u8, slot: u16, sp: u16 },
@@ -117,6 +120,20 @@ pub enum Instr {
         ib: u16,
         sp: u16,
     },
+    /// `acc = acc + A[r][k] * B[k][c]` when all six names are slots: the
+    /// two-level-indexed axpy. Reads and errors in the generic order (acc,
+    /// A, r, A[r], k, A[r][k], B, k, B[k], c, B[k][c], Mul, Add), with the
+    /// same rounding as separate Mul and Add instructions.
+    MatmulStep {
+        acc: u16,
+        a: u16,
+        ia: u16,
+        ib: u16,
+        b: u16,
+        ib2: u16,
+        ic: u16,
+        sp: u16,
+    },
     /// `a[i] = e` where both names are slots: value is below on the stack;
     /// read both slots (errors at the two extra spans), index-assign.
     SetIndexLL { obj: u16, idx: u16, sp: u16 },
@@ -135,6 +152,10 @@ pub enum Instr {
     /// Call: pop `argc` args (they were pushed left-to-right); name is a
     /// string constant.
     Call(u16, u16),
+    /// Call a builtin resolved at compile time: pop `argc` args, call the
+    /// builtin with id `u8` (builtins always shadow user functions, so the
+    /// resolution is exact). Saves the name lookup and String allocation.
+    CallBuiltin(u8, u16),
     /// Return the value on top of the stack (None if the stack is empty).
     Ret,
 }
@@ -449,6 +470,81 @@ impl FnCompiler {
         }
     }
 
+    /// `acc = acc + A[r][k] * B[k][c]` with acc, A, r, k, B, c all
+    /// function-scope slots: returns the operand slots plus the read spans
+    /// in the generic error order (acc, A, r, A[r], k, A[r][k], B, k, B[k],
+    /// c, B[k][c], Mul). The add's errors use the instruction's own span.
+    fn matmul_shape(
+        &self,
+        acc: &str,
+        e: &Expr,
+        acc_span: Span,
+    ) -> Option<(u16, u16, u16, u16, u16, u16, [Span; 12])> {
+        let Expr::Binary { op: BinOp::Mul, left, right, .. } = e else {
+            return None;
+        };
+        let Expr::Index { obj: lo, index: lib, .. } = left.as_ref() else {
+            return None;
+        };
+        let Expr::Index { obj: aobj, index: iax, .. } = lo.as_ref() else {
+            return None;
+        };
+        let Expr::Name { name: an, span: asp } = aobj.as_ref() else {
+            return None;
+        };
+        let Expr::Name { name: ian, span: iasp } = iax.as_ref() else {
+            return None;
+        };
+        let Expr::Name { name: ibn, span: ibsp } = lib.as_ref() else {
+            return None;
+        };
+        let Expr::Index { obj: ro, index: ric, .. } = right.as_ref() else {
+            return None;
+        };
+        let Expr::Index { obj: bobj, index: ibx, .. } = ro.as_ref() else {
+            return None;
+        };
+        let Expr::Name { name: bn, span: bsp } = bobj.as_ref() else {
+            return None;
+        };
+        let Expr::Name { name: ib2n, span: ib2sp } = ibx.as_ref() else {
+            return None;
+        };
+        let Expr::Name { name: icn, span: icsp } = ric.as_ref() else {
+            return None;
+        };
+        let acc_slot = self.slots.get(acc).copied()?;
+        let a = self.slots.get(an).copied()?;
+        let ia = self.slots.get(ian).copied()?;
+        let ib = self.slots.get(ibn).copied()?;
+        let b = self.slots.get(bn).copied()?;
+        let ib2 = self.slots.get(ib2n).copied()?;
+        let ic = self.slots.get(icn).copied()?;
+        let _ = acc_slot;
+        Some((
+            a,
+            ia,
+            ib,
+            b,
+            ib2,
+            ic,
+            [
+                acc_span,
+                *asp,
+                *iasp,
+                lo.span(),
+                *ibsp,
+                left.span(),
+                *bsp,
+                *ib2sp,
+                ro.span(),
+                *icsp,
+                right.span(),
+                e.span(),
+            ],
+        ))
+    }
+
     /// `acc = acc + a[i] * b[j]` with acc, a, i, b, j all function-scope
     /// slots: returns the four operand slots plus the read spans in the
     /// generic error order (acc, a, ia, b, ib).
@@ -596,6 +692,28 @@ impl FnCompiler {
                                             return;
                                         }
                                         (BinOp::Add, e) => {
+                                            if let Some(mm) = self.matmul_shape(target, e, *lspan) {
+                                                let (a, ia, ib, b, ib2, ic, spans12) = mm;
+                                                let sp = chunk.fused_spans.len() as u16;
+                                                for s in spans12 {
+                                                    chunk.fused_spans.push(s);
+                                                }
+                                                self.emit(
+                                                    chunk,
+                                                    Instr::MatmulStep {
+                                                        acc: slot,
+                                                        a,
+                                                        ia,
+                                                        ib,
+                                                        b,
+                                                        ib2,
+                                                        ic,
+                                                        sp,
+                                                    },
+                                                    value.span(),
+                                                );
+                                                return;
+                                            }
                                             if let Some(axpy) =
                                                 self.axpy_shape(target, e, *lspan)
                                             {
@@ -763,7 +881,30 @@ impl FnCompiler {
                     self.compile_stmt(chunk, s);
                 }
                 let back = self.here(chunk);
-                self.emit(chunk, Instr::Jump(loop_start), *span);
+                // Fuse a trailing `IncLocal` with the back-edge jump when no
+                // jump targets either position (so control flow is identical).
+                let inc_pos = back.wrapping_sub(1);
+                let fuse = matches!(chunk.code.last(), Some(Instr::IncLocal { .. }))
+                    && !chunk.code.iter().any(|ins| match ins {
+                        Instr::Jump(t)
+                        | Instr::JumpIfFalsePop(t)
+                        | Instr::JumpIfFalseOrPop(t)
+                        | Instr::JumpIfTrueOrPop(t)
+                        | Instr::JumpIfTruePop(t) => *t == inc_pos || *t == back,
+                        Instr::CmpLocalJump { target, .. } => *target == inc_pos || *target == back,
+                        _ => false,
+                    });
+                if fuse {
+                    if let Some(Instr::IncLocal { slot, sp }) = chunk.code.last().copied() {
+                        *chunk.code.last_mut().unwrap() = Instr::IncLocalJump {
+                            slot,
+                            sp,
+                            target: loop_start,
+                        };
+                    }
+                } else {
+                    self.emit(chunk, Instr::Jump(loop_start), *span);
+                }
                 let end = self.here(chunk);
                 self.patch(chunk, false_jump, end);
                 let _ = back;
@@ -879,7 +1020,11 @@ impl FnCompiler {
                     self.compile_expr(chunk, arg);
                 }
                 let name_idx = self.str_const(chunk, name);
-                self.emit(chunk, Instr::Call(name_idx, args.len() as u16), *span);
+                if let Some(id) = crate::builtins::lookup(name) {
+                    self.emit(chunk, Instr::CallBuiltin(id as u8, args.len() as u16), *span);
+                } else {
+                    self.emit(chunk, Instr::Call(name_idx, args.len() as u16), *span);
+                }
             }
             Expr::Index { obj, index, span } => {
                 self.compile_expr(chunk, obj);

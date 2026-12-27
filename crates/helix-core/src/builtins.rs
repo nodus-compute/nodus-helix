@@ -51,6 +51,20 @@ pub fn name_of(id: BuiltinId) -> &'static str {
         .unwrap()
 }
 
+/// Inverse of `id as u8`, for pre-resolved call instructions.
+pub fn from_u8(id: u8) -> BuiltinId {
+    match id {
+        0 => BuiltinId::Len,
+        1 => BuiltinId::Print,
+        2 => BuiltinId::Min,
+        3 => BuiltinId::Max,
+        4 => BuiltinId::Abs,
+        5 => BuiltinId::Exp,
+        6 => BuiltinId::Log,
+        _ => BuiltinId::Sqrt,
+    }
+}
+
 /// Arity constraint for a builtin (print is variadic).
 pub fn arity_of(id: BuiltinId) -> (usize, usize) {
     match id {

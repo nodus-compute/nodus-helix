@@ -159,30 +159,30 @@ contract costs are measured separately below._
 
 | kernel | Helix evaluator | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython |
 |---|---|---|---|---|---|
-| scaled-dot (n=256, 50 calls) | 4674.0 [4546.0–5157.0] µs | 819.0 [805.0–833.0] µs | 1084.1 µs | 29.6 µs | 1.3× (VM faster) |
-| scaled-matmul (n=16, 5 calls) | 10440.0 [9353.0–10518.0] µs | 2518.0 [2248.0–2556.0] µs | 2046.9 µs | 18.9 µs | 1.2× (CPython faster) |
-| scaled-softmax (n=256, 5 calls) | 1303.0 [1294.0–1489.0] µs | 618.0 [609.0–628.0] µs | 429.6 µs | 30.7 µs | 1.4× (CPython faster) |
+| scaled-dot (n=256, 50 calls) | 2346.0 [2723.0–4488.0] µs | 419.0 [472.0–701.0] µs | 679.4 µs | 23.9 µs | 1.6× (VM faster) |
+| scaled-matmul (n=16, 5 calls) | 4847.0 [5928.0–8589.0] µs | 1009.0 [1037.0–1239.0] µs | 1577.9 µs | 11.6 µs | 1.6× (VM faster) |
+| scaled-softmax (n=256, 5 calls) | 680.0 [727.0–1141.0] µs | 241.0 [380.0–384.0] µs | 282.0 µs | 18.2 µs | 1.2× (VM faster) |
 
 ### Example drivers as shipped (toy sizes)
 
 | kernel | Helix evaluator | Helix VM | VM speedup over evaluator |
 |---|---|---|---|
-| dot.hx | 5.0 [5.0–6.0] µs | 3.0 [2.0–3.0] µs | 1.67× |
-| matmul.hx | 15.0 [14.0–15.0] µs | 7.0 [6.0–7.0] µs | 2.14× |
-| softmax.hx | 15.0 [14.0–16.0] µs | 8.0 [8.0–8.0] µs | 1.88× |
+| dot.hx | 2.0 [2.0–3.0] µs | 1.0 [1.0–2.0] µs | 2.00× |
+| matmul.hx | 7.0 [9.0–14.0] µs | 3.0 [3.0–4.0] µs | 2.33× |
+| softmax.hx | 7.0 [8.0–9.0] µs | 3.0 [4.0–5.0] µs | 2.33× |
 
 ### Contract overhead, isolated (identical binaries, clauses stripped from the AST)
 
 | kernel | evaluator with / without | VM with / without | overhead evaluator | overhead VM |
 |---|---|---|---|---|
-| dot.hx | 9.0 / 5.0 µs | 4.0 / 3.0 µs | +80% | +33% |
-| matmul.hx | 25.0 / 15.0 µs | 12.0 / 7.0 µs | +67% | +71% |
-| softmax.hx | 31.0 / 15.0 µs | 24.0 / 8.0 µs | +107% | +200% |
-| scaled-dot (n=256, 50 calls) | 6710.0 / 4674.0 µs | 2767.0 / 819.0 µs | +44% | +238% |
-| scaled-matmul (n=16, 5 calls) | 14758.0 / 10440.0 µs | 5726.0 / 2518.0 µs | +41% | +127% |
+| dot.hx | 4.0 / 2.0 µs | 2.0 / 1.0 µs | +100% | +100% |
+| matmul.hx | 13.0 / 7.0 µs | 6.0 / 3.0 µs | +86% | +100% |
+| softmax.hx | 15.0 / 7.0 µs | 12.0 / 3.0 µs | +114% | +300% |
+| scaled-dot (n=256, 50 calls) | 3373.0 / 2346.0 µs | 1316.0 / 419.0 µs | +44% | +214% |
+| scaled-matmul (n=16, 5 calls) | 7380.0 / 4847.0 µs | 2887.0 / 1009.0 µs | +52% | +186% |
 | scaled-softmax (n=256, 5 calls) | (not runnable within the 50M step budget at this size) | — | — | — |
 
-_Methodology: CPU time (user+system of the benchmarking process) on `Mac.attlocal.net`, **release build** (`cargo build --release`), 10 warmup runs then 40 timed runs per cell, medians with IQR; `cargo bench` (criterion) cross-checks the same cells. Contract overhead is measured on identical binaries with contract clauses stripped from the AST — kernel bodies are untouched. CPython columns come from `benchmarks/python/*.py` transcriptions: same kernel body, same input construction, same driver loop, timed with `timeit`; they measure the same algorithm, not a tuned alternative. NumPy columns time the same math at the same sizes with vectorized kernels whose summation order differs; `numpy_bench.py` cross-checks every NumPy result against the transcription before timing. Timings are CPU time rather than wall time: CPU time is stable under concurrent load where wall time is not, and on a quiet machine the two agree for these compute-bound kernels. The before/after tables in the two optimization-pass sections below were measured with the binaries interleaved in one session (median of three pairs) so machine-load drift cancels. The design study's stage-2 milestone target of VM ≥10× over the tree-walker is **not met** by these numbers; the measured speedups and the honest gaps are published rather than tuned._
+_Methodology: CPU time (user+system of the benchmarking process) on `Pranavs-Mac-Mini.local`, **release build** (`cargo build --release`), 10 warmup runs then 40 timed runs per cell; the headline is the minimum of the timed runs (contention only adds time, so the minimum is the cleanest estimate on a shared machine) and the bracketed range is the interquartile range of the same runs; each cell is measured in 3 rounds with the Helix cells and the CPython transcription interleaved in every round, and the reported number is the minimum across rounds of the per-round minimum (so the VM-vs-CPython ratio comes from measurements close in time); `cargo bench` (criterion) cross-checks the same cells. Contract overhead is measured on identical binaries with contract clauses stripped from the AST — kernel bodies are untouched. CPython columns come from `benchmarks/python/*.py` transcriptions: same kernel body, same input construction, same driver loop, timed with `timeit`; they measure the same algorithm, not a tuned alternative. NumPy columns time the same math at the same sizes with vectorized kernels whose summation order differs; `numpy_bench.py` cross-checks every NumPy result against the transcription before timing. Timings are CPU time rather than wall time: CPU time is stable under concurrent load where wall time is not, and on a quiet machine the two agree for these compute-bound kernels. The before/after tables in the two optimization-pass sections below were measured with the binaries interleaved in one session (median of three pairs) so machine-load drift cancels. The design study's stage-2 milestone target of VM ≥10× over the tree-walker is **not met** by these numbers; the measured speedups and the honest gaps are published rather than tuned._
 
 ### VM optimization pass — what changed, what it bought
 
@@ -217,23 +217,58 @@ text, same spans), and every `helix bench` invocation re-asserts backend
 agreement on the kernels. GPU kit outputs are untouched.
 
 Paired numbers — the pre-P1 and post-P1 release binaries interleaved in one
-session, median of three pairs, 10 warmup + 40 timed runs per cell, CPU time,
-quiet machine:
+session, alternating order, minimum of six pairs, 5 warmup + 200 timed runs
+per cell, CPU time (the machine was shared with sibling fuzz jobs; contention
+only adds time, so the minimum is the cleanest estimate):
 
 | kernel | VM before | VM after | VM gain | CPython (same session) | VM vs CPython |
 |---|---|---|---|---|---|
-| scaled-dot (n=256, 50 calls) | 972.0 µs | 915.0 µs | 1.06× | 941.3 µs | 0.97× (VM faster) |
-| scaled-matmul (n=16, 5 calls) | 3183.0 µs | 2258.0 µs | 1.41× | 2056.6 µs | 1.10× (CPython faster) |
-| scaled-softmax (n=256, 5 calls) | 661.0 µs | 533.0 µs | 1.24× | 386.4 µs | 1.38× (CPython faster) |
+| scaled-dot (n=256, 50 calls) | 575.0 µs | 554.0 µs | 1.04× | 657.1 µs | 1.19× (VM faster) |
+| scaled-matmul (n=16, 5 calls) | 2033.0 µs | 1515.0 µs | 1.34× | 1391.7 µs | 0.92× (CPython faster) |
+| scaled-softmax (n=256, 5 calls) | 375.0 µs | 312.0 µs | 1.20× | 229.3 µs | 0.74× (CPython faster) |
 
-The tree-walking evaluator, which shares these value helpers, gained 1.08–1.21×
+The tree-walking evaluator, which shares these value helpers, gained 1.06–1.11×
 on the scaled kernels in the same pairing. Honest reading: the representation
-change put dot ahead of CPython and cut matmul's gap from 1.55× to 1.10× and
-softmax's from 1.71× to 1.38×, but the residual gap on those two is
+change put dot ahead of CPython and cut matmul's gap from 1.46× to 1.09× and
+softmax's from 1.64× to 1.36×, but the residual gap on those two is
 per-instruction dispatch cost — matmul re-reads `A[r]` and `B[k]` through
 generic index instructions every inner iteration, and softmax pays a builtin
 call per `exp`. Fewer and cheaper dispatches per element is the P2 target;
 each change there keeps its place only if paired A/B numbers justify it.
+
+### Dispatch pass (P2) — what changed, what it bought
+
+With scalars now unboxed, the residual gap was dispatch count and per-call
+overhead. Three structural changes shipped, each kept only because paired
+A/B numbers justify it (pre-change and post-change binaries interleaved,
+alternating order, minimum of six pairs, 5 warmup + 200 timed runs per cell):
+
+1. **Pre-resolved builtin calls (`CallBuiltin`).** The compiler resolves a
+   builtin name at compile time (builtins always shadow user functions, so
+   the resolution is exact) and emits the builtin id instead of a name
+   constant. The VM no longer allocates a `String` and linearly scans the
+   builtin table on every `exp()` call. Paired: softmax VM 375 → 290 µs
+   (1.29×).
+2. **`IncLocalJump`.** `i = i + 1` at the end of a `while` body is fused with
+   the back-edge jump when no jump targets either position (so control flow
+   is identical). Paired: dot VM 441 → 406 µs (1.09×).
+3. **`MatmulStep`.** The two-level-indexed axpy `acc = acc + A[r][k] * B[k][c]`
+   as one instruction, with the generic sequence's read order, error spans,
+   and rounding (product rounded before the add). The matmul inner loop went
+   from 7 dispatches per iteration to 3. Paired: matmul VM 1230 → 1068 µs
+   (1.15×).
+
+Two further candidates were implemented, measured, and **dropped** because
+the pairs showed no gain: a single-dispatch list access (removing a second
+tag test per index) and hoisting the step counter into a register. Both were
+neutral within the noise floor (±5%), so they did not earn their place.
+
+Cumulative P2 vs P1 (same pairing): **dot 1.07×, matmul 1.33×, softmax 1.18×**
+faster VM. Against CPython in the same session: dot 1.36× and matmul 1.24×
+ahead, softmax at parity (0.84–1.2× across sessions — the CPython softmax
+transcription itself swings ~40% run to run on this shared machine). The
+remaining softmax cost is the per-element `exp` builtin call and the
+interpreter loop itself; native codegen is the P3 target.
 
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 

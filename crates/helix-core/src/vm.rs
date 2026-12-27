@@ -425,6 +425,12 @@ impl Vm {
                     self.call(&name, args, span)?;
                     fr = take_top(&mut self.frames);
                 }
+                Instr::CallBuiltin(id, argc) => {
+                    let len = fr.stack.len();
+                    let args = fr.stack.split_off(len - argc as usize);
+                    let v = builtins::call(builtins::from_u8(id), &args, span, &self.sink)?;
+                    fr.stack.push(v);
+                }
                 Instr::Ret => {
                     let result = fr.stack.pop().unwrap_or(Value::None);
                     if fr.is_module {
@@ -461,6 +467,30 @@ impl Vm {
                     }
                     fr.slots[s] = v;
                     fr.init[s] = true;
+                }
+                Instr::IncLocalJump { slot, sp, target } => {
+                    let read_span = fr.chunk.fused_spans[sp as usize];
+                    let lhs = fused_slot_value(
+                        &fr.slots,
+                        &fr.init,
+                        false,
+                        &fr.chunk.slot_names,
+                        slot,
+                        read_span,
+                    )?;
+                    let one = Value::Int(1);
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &lhs, &one, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &lhs, &one, span)?,
+                    };
+                    let s = slot as usize;
+                    while fr.slots.len() <= s {
+                        fr.slots.push(Value::None);
+                        fr.init.push(false);
+                    }
+                    fr.slots[s] = v;
+                    fr.init[s] = true;
+                    fr.ip = target as usize;
                 }
                 Instr::OpLocal { op, slot, sp } => {
                     let read_span = fr.chunk.fused_spans[sp as usize];
@@ -555,6 +585,32 @@ impl Vm {
                         idx_span,
                     )?;
                     value::index_assign(&list, &index, val, span)?;
+                }
+                Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, sp } => {
+                    let t = &fr.chunk.fused_spans[sp as usize..sp as usize + 12];
+                    check_slot_init(&fr.init, acc, t[0], false, &fr.chunk.slot_names)?;
+                    let accv = fr.slots[acc as usize].clone();
+                    check_slot_init(&fr.init, a, t[1], false, &fr.chunk.slot_names)?;
+                    check_slot_init(&fr.init, ia, t[2], false, &fr.chunk.slot_names)?;
+                    let va = slot_index(&fr.slots, a, ia, t[3])?;
+                    check_slot_init(&fr.init, ib, t[4], false, &fr.chunk.slot_names)?;
+                    let va2 = fast_index(&va, &fr.slots[ib as usize], t[5])?;
+                    check_slot_init(&fr.init, b, t[6], false, &fr.chunk.slot_names)?;
+                    check_slot_init(&fr.init, ib2, t[7], false, &fr.chunk.slot_names)?;
+                    let vb = slot_index(&fr.slots, b, ib2, t[8])?;
+                    check_slot_init(&fr.init, ic, t[9], false, &fr.chunk.slot_names)?;
+                    let vb2 = fast_index(&vb, &fr.slots[ic as usize], t[10])?;
+                    let product = match scalar_binop(crate::ast::BinOp::Mul, &va2, &vb2, t[11]) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Mul, &va2, &vb2, t[11])?,
+                    };
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &accv, &product, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &accv, &product, span)?,
+                    };
+                    let s = acc as usize;
+                    fr.slots[s] = v;
+                    fr.init[s] = true;
                 }
                 Instr::AxpyStep { acc, a, ia, b, ib, sp } => {
                     let t = &fr.chunk.fused_spans[sp as usize..sp as usize + 8];
@@ -833,6 +889,25 @@ impl Vm {
                     slots[s] = v;
                     init[s] = true;
                 }
+                Instr::IncLocalJump { slot, sp, target } => {
+                    let read_span = chunk.fused_spans[sp as usize];
+                    let lhs = fused_slot_value(
+                        &slots, &init, true, &chunk.slot_names, slot, read_span,
+                    )?;
+                    let one = Value::Int(1);
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &lhs, &one, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &lhs, &one, span)?,
+                    };
+                    let s = slot as usize;
+                    while slots.len() <= s {
+                        slots.push(Value::None);
+                        init.push(false);
+                    }
+                    slots[s] = v;
+                    init[s] = true;
+                    ip = target as usize;
+                }
                 Instr::OpLocal { op, slot, sp } => {
                     let read_span = chunk.fused_spans[sp as usize];
                     let lhs = fused_slot_value(
@@ -893,6 +968,32 @@ impl Vm {
                         &slots, &init, true, &chunk.slot_names, idx, idx_span,
                     )?;
                     value::index_assign(&list, &index, val, span)?;
+                }
+                Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, sp } => {
+                    let t = &chunk.fused_spans[sp as usize..sp as usize + 12];
+                    check_slot_init(&init, acc, t[0], true, &chunk.slot_names)?;
+                    let accv = slots[acc as usize].clone();
+                    check_slot_init(&init, a, t[1], true, &chunk.slot_names)?;
+                    check_slot_init(&init, ia, t[2], true, &chunk.slot_names)?;
+                    let va = slot_index(&slots, a, ia, t[3])?;
+                    check_slot_init(&init, ib, t[4], true, &chunk.slot_names)?;
+                    let va2 = fast_index(&va, &slots[ib as usize], t[5])?;
+                    check_slot_init(&init, b, t[6], true, &chunk.slot_names)?;
+                    check_slot_init(&init, ib2, t[7], true, &chunk.slot_names)?;
+                    let vb = slot_index(&slots, b, ib2, t[8])?;
+                    check_slot_init(&init, ic, t[9], true, &chunk.slot_names)?;
+                    let vb2 = fast_index(&vb, &slots[ic as usize], t[10])?;
+                    let product = match scalar_binop(crate::ast::BinOp::Mul, &va2, &vb2, t[11]) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Mul, &va2, &vb2, t[11])?,
+                    };
+                    let v = match scalar_binop(crate::ast::BinOp::Add, &accv, &product, span) {
+                        Some(res) => res?,
+                        None => value::binop(crate::ast::BinOp::Add, &accv, &product, span)?,
+                    };
+                    let s = acc as usize;
+                    slots[s] = v;
+                    init[s] = true;
                 }
                 Instr::AxpyStep { acc, a, ia, b, ib, sp } => {
                     let t = &chunk.fused_spans[sp as usize..sp as usize + 8];
@@ -1049,6 +1150,12 @@ impl Vm {
                             format!("unknown function '{name}'"),
                         );
                     }
+                }
+                Instr::CallBuiltin(id, argc) => {
+                    let len = stack.len();
+                    let args: Vec<Value> = stack.split_off(len - argc as usize);
+                    let v = builtins::call(builtins::from_u8(id), &args, span, &self.sink)?;
+                    stack.push(v);
                 }
                 Instr::Ret => return Ok(stack.pop().unwrap_or(Value::None)),
                 Instr::StoreName(_) | Instr::MakeFunc(_) => {
