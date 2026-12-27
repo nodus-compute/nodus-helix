@@ -146,7 +146,7 @@ One finding from building the corpus is worth internalizing: `softmax`'s stabili
 4. mutants that necessarily crash first (reads past the end) are caught by the always-on runtime floor;
 5. the under-contracted kernel slips its three bugs with changed outputs — asserted, not assumed.
 
-Current catch table (25 injections): 16 caught by contract clauses, 6 by the runtime floor, 3 documented slips. By class: flipped comparison 7 (5 contract, 2 floor), off-by-one 6 (5, 1), wrong accumulator init 6 (5, 1), swapped operand 1 (1, 0), bounds violation 5 (0, 5). Mutation classes: flipped comparison, off-by-one (bound shrink or stride bump), wrong accumulator init, swapped operand (non-commutative sites only), bounds violation.
+Current catch table (100 injections): 58 caught by contract clauses, 32 by the runtime floor, 10 documented slips. By class: flipped comparison 20 (13 contract, 7 floor), off-by-one 22 (20, 2), wrong accumulator init 16 (12, 4), swapped operand 16 (13, 3), bounds violation 26 (0, 26). Mutation classes: flipped comparison, off-by-one (bound shrink, stride bump, index offset), wrong accumulator init, swapped operand (non-commutative sites only), bounds violation, arithmetic-op flip (`+` → `-`/`*`), branch swap, literal bump, condition negation. The 10 slips are 9 in the under-contracted `mean` plus one honest finding: `bsearch`'s miss sentinel `-1` is not pinned by its contract (`result == -1 implies ...` is vacuously true for `-2`), so `return -2` slips.
 
 ## Benchmarks
 
@@ -193,7 +193,7 @@ _Methodology: CPU time (user+system of the benchmarking process) on `Mac`, **rel
 The pass was driven by measurement, not vibes: `sample` profiles of the hot loop, then **paired A/B benches** (the before and after binaries interleaved, median of three pairs, CPU time) so machine-load drift cancels. Four structural changes shipped, each kept only because the pairs justify it:
 
 1. **Scalar fast paths in the dispatch.** Float/Float and Int/Int arithmetic and comparisons run inline in the VM loop with byte-identical semantics — same results, same error text, same spans; every other shape falls back to the dynamic `value::binop`.
-2. **Superinstructions for the loop shapes.** `IncLocal` (`i = i + 1`), `OpLocal` (`acc = acc + e`, including fused-multiply forms), `GetIndexLL`/`GetIndexSL` (slot-indexed reads, including through computed objects), `SetIndexLL`, `CmpLocalJump` (compare-and-branch over two slots), and `AxpyStep` — the canonical numeric accumulate `acc = acc + a[i] * b[j]` as one instruction. Every fusion preserves the generic sequence's error order and spans through a fused-span side table; the 46-program differential corpus and the mutation harness pass byte-identically. The scaled-dot inner loop went from 18 dispatches per iteration to 3.
+2. **Superinstructions for the loop shapes.** `IncLocal` (`i = i + 1`), `OpLocal` (`acc = acc + e`, including fused-multiply forms), `GetIndexLL`/`GetIndexSL` (slot-indexed reads, including through computed objects), `SetIndexLL`, `CmpLocalJump` (compare-and-branch over two slots), and `AxpyStep` — the canonical numeric accumulate `acc = acc + a[i] * b[j]` as one instruction. Every fusion preserves the generic sequence's error order and spans through a fused-span side table; the 65-program differential corpus and the mutation harness pass byte-identically. The scaled-dot inner loop went from 18 dispatches per iteration to 3.
 3. **Frame-holding dispatch loop.** The running frame (chunk, ip, slots, stack) lives in locals, so the hot loop performs no per-instruction frame lookups; calls and returns sync explicitly and call-depth accounting is unchanged.
 4. **In-place slot reads in the fused index ops.** List accesses inside the fused ops borrow the slot's `Rc` instead of cloning it, removing refcount traffic from the innermost loops.
 
@@ -215,7 +215,7 @@ behind one `Rc` handle. Scalars need no allocation and no refcount traffic on
 loads, stores, or arithmetic (the old representation copied a 16-byte enum and
 matched a discriminant per scalar op).
 
-Semantics are unchanged: the 46-program differential corpus, the mutation
+Semantics are unchanged: the 65-program differential corpus, the mutation
 harness, and all 78 tests pass byte-identically (same results, same error
 text, same spans), and every `helix bench` invocation re-asserts backend
 agreement on the kernels. GPU kit outputs are untouched.
@@ -310,7 +310,7 @@ warmup + 300 timed runs per cell:
 
 The tree-walking evaluator is unchanged (it has no native path). Against
 CPython in the same session the native numbers are 7.2× (dot), 6.5×
-(matmul), and 3.6× (softmax) faster. The 46-program differential corpus and
+(matmul), and 3.6× (softmax) faster. The 65-program differential corpus and
 the mutation harness pass byte-identically with native code active: every
 program either runs natively to the same result or bails out to the VM.
 
@@ -359,10 +359,18 @@ warmup + 300 timed runs per cell:
 
 The helper-call kernel (`sumsq` calls `sq` once per element) is the case P3
 left on the VM; the recursive kernel (`fib`) exercises self-recursion
-through the native call path. The 46-program differential corpus, the
+through the native call path. The 65-program differential corpus, the
 mutation harness, and the new `native_calls` tests pass byte-identically
 with native calls active, including the depth-limit bail-out, which
 reproduces the VM's recursion error text and span exactly.
+
+### Mutation corpus 4×, cross-tool runner, and list comprehensions (N4)
+
+Three additions in one stage:
+
+* **Mutation corpus 4× (25 → 100 injections).** The harness now injects 100 typed AST mutations across the six example kernels: the original five classes plus arithmetic-op flips (`+` → `-`/`*`), stride bumps (`i = i + 1` → `i + 2`), branch swaps, index offsets (`a[i]` → `a[i±1]`), literal bumps, and condition negation. Catch table: 58 caught by contract clauses, 32 by the always-on runtime floor, 10 documented slips (9 in the under-contracted `mean`, plus one honest finding: `bsearch`'s miss sentinel `-1` is not pinned by its contract, so `return -2` slips). By class: flipped comparison 20 (13 contract, 7 floor), off-by-one 22 (20, 2), wrong accumulator init 16 (12, 4), swapped operand 16 (13, 3), bounds violation 26 (0, 26).
+* **Cross-tool runner (mypy / pyright).** `cargo test --release --test cross_tool -- --ignored` transcribes the same 100 mutants to typed Python (`tools/cross_tool/mutants/`, 106 files including the 6 correct kernels); `python3 tools/cross_tool/run.py` runs mypy 2.5.0 and pyright 1.1.414 over them. Result: **mypy 0/100, pyright 0/100** (all 6 correct kernels clean), against Helix's 58/100 by named contract clause and 90/100 including the runtime floor. Type checkers do not catch off-by-one accumulation logic; the number is measured, not assumed.
+* **List comprehensions (specified first).** `docs/list-comprehensions.md` specifies the grammar, semantics, desugaring, and differential coverage before implementation: `[expr for x in iter if cond]` (one `for`, optional `if`; multiple `for` clauses are a syntax error), desugared to the specified loop with hidden temporaries, the loop variable scoped to the comprehension. Implemented in the parser, evaluator, compiler, and VM (one new `AssertList` instruction for the non-list iterable error); 14 new differential-corpus programs (65 total) cover mapping, filters, empty iterables, shadowing, nesting, comprehensions in contracts, and every error path, byte-identically on both backends.
 
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 
@@ -399,7 +407,7 @@ Read the table as the ladder it is: length and shape properties verify; definiti
 * **Compiler + VM** (`compile.rs`, `vm.rs`): lowers the same AST to bytecode for a stack machine. Contracts compile into their own chunks — `requires` chunks run in a prologue, `ensures` chunks run at every `Ret` — using the same slot layout in both backends (params, `$result`, `old:param` snapshots, binder temporaries).
 * **Native codegen** (`native.rs`, P3 + N1): eligible functions (the arithmetic kernel subset, including calls to eligible callees defined earlier with no contracts, and self-recursion) are compiled with cranelift and called at the contract-checked boundary, speculatively — any slow path bails out to the VM, so semantics are exactly the VM's. See the P3 and N1 sections under Benchmarks.
 
-Agreement is not accidental: both backends call the **same** value module (`value.rs`) for arithmetic, comparison, indexing, formatting, and error construction, carry **the same spans**, and run **the same limits**. `cargo test --test vm_differential` runs a 46-program corpus — every feature, every error kind, every contract mechanism — and asserts evaluator and VM produce identical stdout and byte-identical error renderings. The example kernels and all 21 caught mutants are differential-tested the same way.
+Agreement is not accidental: both backends call the **same** value module (`value.rs`) for arithmetic, comparison, indexing, formatting, and error construction, carry **the same spans**, and run **the same limits**. `cargo test --test vm_differential` runs a 65-program corpus — every feature, every error kind, every contract mechanism — and asserts evaluator and VM produce identical stdout and byte-identical error renderings. The example kernels and all 90 caught mutants are differential-tested the same way.
 
 ### Bytecode
 
@@ -492,14 +500,16 @@ primary        = INT | FLOAT | STRING | "True" | "False" | "None"
 name-call      = NAME [ "(" args ")" ] ;
 args           = expr ( "," expr )* ;
 list-literal   = "[" [ expr ( "," expr )* ] "]" ;
+list-comp      = "[" expr "for" NAME "in" expr [ "if" expr ] "]" ;   (* stage N4 *)
 ```
 
-Reserved names (cannot be redefined by `def`): the builtins `len print min max abs exp log sqrt` and the contract words `forall sum maxof old`. `result` is ordinary code-wise, but inside `ensures` clauses it resolves to the return value (shadowing any parameter of that name, in both backends).
+Reserved names (cannot be redefined by `def`): the builtins `len print min max abs exp log sqrt`, the contract words `forall sum maxof old`, and the comprehension keywords `for` and `in`. `result` is ordinary code-wise, but inside `ensures` clauses it resolves to the return value (shadowing any parameter of that name, in both backends).
 
 Line continuations inside `(...)` and `[...]` work as in Python; comments (`#`) run to end of line, and blank/comment-only lines carry no structure.
 
 ## Semantics notes
 
+* **List comprehensions** (`[e for x in it if c]`, stage N4): one `for` clause and an optional `if` filter; the iterable must be a list (`error[type]: list comprehension expects a list, got <type>`), the filter must be a bool, the loop variable is scoped to the comprehension (it shadows an outer binding inside only and does not leak), and the result is a new list. The normative desugaring and the full spec live in `docs/list-comprehensions.md`; multiple `for` clauses and `if` without `for` are syntax errors.
 * **Values**: `int` (i64, checked), `float` (f64), `bool`, `str`, `list` (mutable, reference semantics), `None`. Equality is Python-like across numeric types (`1 == 1.0`, `True == 1`) and structural for lists; ordering across kinds is a type error, while equality across kinds is simply false.
 * **Numeric edge semantics** are Python's, pinned by unit tests: `7 // 2 = 3`, `-7 // 2 = -4`, `-7 % 3 = 1`, `7 / 2 = 3.5`, division by zero (int or float) is a runtime error, float modulo takes the divisor's sign.
 * **Evaluation order** matters for error attribution and is fixed: for `a[i] = v` the right-hand side is evaluated first, then `a`, then `i` (both backends compile in this order).

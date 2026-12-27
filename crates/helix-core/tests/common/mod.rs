@@ -3,6 +3,8 @@
 // Not every test target uses every helper.
 #![allow(dead_code)]
 
+pub mod cases;
+
 use helix_core::error::render_error_full;
 use helix_core::interp::{collecting_sink, Limits};
 use helix_core::{run_program_ast, run_source, Backend};

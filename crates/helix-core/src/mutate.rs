@@ -152,6 +152,11 @@ fn walk_expr_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> bool) -> bool
             }
             false
         }
+        Expr::ListComp { expr, iter, cond, .. } => {
+            walk_expr_mut(expr, f)
+                || walk_expr_mut(iter, f)
+                || cond.as_mut().is_some_and(|c| walk_expr_mut(c, f))
+        }
         Expr::Unary { expr: inner, .. } => walk_expr_mut(inner, f),
         Expr::Binary { left, right, .. } => {
             walk_expr_mut(left, f) || walk_expr_mut(right, f)
@@ -204,6 +209,7 @@ fn nth_while_mut<'a>(stmts: &'a mut [Stmt], n: &mut usize) -> Option<&'a mut Stm
                 }
                 found
             }
+            Stmt::While { body, .. } => nth_while_mut(body, n),
             _ => None,
         };
         if nested.is_some() {
@@ -610,6 +616,537 @@ pub fn bump_first_plus_one(kernel: &mut FunctionDef) -> Result<(), String> {
         Ok(())
     } else {
         Err("no '+ 1' found".into())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Expanded corpus operators (stage N4: 4x the mutation corpus)
+// ---------------------------------------------------------------------------
+
+fn nth_if_mut<'a>(stmts: &'a mut [Stmt], n: &mut usize) -> Option<&'a mut Stmt> {
+    for i in 0..stmts.len() {
+        if matches!(stmts[i], Stmt::If { .. }) {
+            if *n == 0 {
+                return Some(&mut stmts[i]);
+            }
+            *n -= 1;
+        }
+        let nested = match &mut stmts[i] {
+            Stmt::If { arms, else_body, .. } => {
+                let mut found = None;
+                for arm in arms.iter_mut() {
+                    if found.is_none() {
+                        found = nth_if_mut(&mut arm.body, n);
+                    }
+                }
+                if found.is_none() {
+                    if let Some(body) = else_body {
+                        found = nth_if_mut(body, n);
+                    }
+                }
+                found
+            }
+            Stmt::While { body, .. } => nth_if_mut(body, n),
+            _ => None,
+        };
+        if nested.is_some() {
+            return nested;
+        }
+    }
+    None
+}
+
+fn if_at<'a>(kernel: &'a mut FunctionDef, index: usize) -> Result<&'a mut Stmt, String> {
+    let mut n = index;
+    nth_if_mut(&mut kernel.body, &mut n).ok_or_else(|| format!("if #{index} not found"))
+}
+
+/// Flip a comparison inside the `index`-th `if` condition.
+pub fn flip_cmp_in_if_at(
+    kernel: &mut FunctionDef,
+    index: usize,
+    from: BinOp,
+    to: BinOp,
+) -> Result<(), String> {
+    let arms = match if_at(kernel, index)? {
+        Stmt::If { arms, .. } => arms,
+        _ => unreachable!(),
+    };
+    let mut done = false;
+    for arm in arms.iter_mut() {
+        if done {
+            break;
+        }
+        walk_expr_mut(&mut arm.cond, &mut |e: &mut Expr| {
+            if done {
+                return true;
+            }
+            if let Expr::Binary { op, .. } = e {
+                if *op == from {
+                    *op = to;
+                    done = true;
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no '{from:?}' comparison in if #{index}"))
+    }
+}
+
+/// Change the `index`-th `while` bound by `delta`: `i < n` → `i < (n + delta)`.
+pub fn bump_while_bound_at(kernel: &mut FunctionDef, index: usize, delta: i64) -> Result<(), String> {
+    let (cond, _body) = while_at(kernel, index)?;
+    let mut done = false;
+    walk_expr_mut(cond, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Binary { op: BinOp::Lt, right, .. } = e {
+            let inner = (**right).clone();
+            let span = inner.span();
+            **right = Expr::Binary {
+                op: BinOp::Add,
+                left: Box::new(inner),
+                right: Box::new(Expr::Int { value: delta, span }),
+                span,
+            };
+            done = true;
+            return true;
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no '<' comparison in while #{index}"))
+    }
+}
+
+/// Change the first literal initialization of `name` by `delta`
+/// (`0.0` → `delta`, `0` → `delta`).
+pub fn bump_init_at(kernel: &mut FunctionDef, name: &str, delta: i64) -> Result<(), String> {
+    let mut found = false;
+    find_assign_mut(&mut kernel.body, name, &mut |value: &mut Expr| {
+        if found {
+            return false;
+        }
+        let new_value = match value {
+            Expr::Int { span, .. } => Some(Expr::Int { value: delta, span: *span }),
+            Expr::Float { span, .. } => Some(Expr::Float { value: delta as f64, span: *span }),
+            _ => None,
+        };
+        if let Some(nv) = new_value {
+            *value = nv;
+            found = true;
+            return true;
+        }
+        false
+    });
+    if found {
+        Ok(())
+    } else {
+        Err(format!("no literal initialization of '{name}' found"))
+    }
+}
+
+/// Change the arithmetic operator in the first `name = name <from> ...`
+/// update to `to` (`acc = acc + ...` → `acc = acc - ...`).
+pub fn flip_arith_in_assign(kernel: &mut FunctionDef, name: &str, from: BinOp, to: BinOp) -> Result<(), String> {
+    let mut done = false;
+    find_assign_mut(&mut kernel.body, name, &mut |value: &mut Expr| {
+        if done {
+            return false;
+        }
+        if let Expr::Binary { op, left, .. } = value {
+            if *op == from && matches!(left.as_ref(), Expr::Name { name: n, .. } if n == name) {
+                *op = to;
+                done = true;
+                return true;
+            }
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no '{name} = {name} {from:?} ...' update found"))
+    }
+}
+
+/// Swap the operands of the `index`-th binary operator matching `op`.
+pub fn swap_operands_at(kernel: &mut FunctionDef, op: BinOp, index: usize) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    walk_stmts_exprs_mut(&mut kernel.body, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Binary { op: node_op, left, right, .. } = e {
+            if *node_op == op {
+                if seen == index {
+                    std::mem::swap(left, right);
+                    done = true;
+                    return true;
+                }
+                seen += 1;
+            }
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no '{op:?}' operator at index {index}"))
+    }
+}
+
+/// Index the `index`-th `list[...]` read by `delta`: `xs[i]` → `xs[(i + delta)]`.
+pub fn bump_index_at(kernel: &mut FunctionDef, list: &str, index: usize, delta: i64) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    walk_stmts_exprs_mut(&mut kernel.body, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Index { obj, index: idx, .. } = e {
+            if matches!(obj.as_ref(), Expr::Name { name, .. } if name == list) {
+                if seen == index {
+                    let inner = (**idx).clone();
+                    let span = inner.span();
+                    **idx = Expr::Binary {
+                        op: BinOp::Add,
+                        left: Box::new(inner),
+                        right: Box::new(Expr::Int { value: delta, span }),
+                        span,
+                    };
+                    done = true;
+                    return true;
+                }
+                seen += 1;
+            }
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no '{list}[...]' read at index {index}"))
+    }
+}
+
+/// Index the `index`-th `list[...][...]` read's outer index by `delta`:
+/// `A[r][k]` → `A[r][(k + delta)]`.
+pub fn bump_second_index_at(kernel: &mut FunctionDef, list: &str, index: usize, delta: i64) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    walk_stmts_exprs_mut(&mut kernel.body, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Index { obj, index: idx, .. } = e {
+            if let Expr::Index { obj: inner_obj, .. } = obj.as_ref() {
+                if matches!(inner_obj.as_ref(), Expr::Name { name, .. } if name == list) {
+                    if seen == index {
+                        let inner = (**idx).clone();
+                        let span = inner.span();
+                        **idx = Expr::Binary {
+                            op: BinOp::Add,
+                            left: Box::new(inner),
+                            right: Box::new(Expr::Int { value: delta, span }),
+                            span,
+                        };
+                        done = true;
+                        return true;
+                    }
+                    seen += 1;
+                }
+            }
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no '{list}[...][...]' read at index {index}"))
+    }
+}
+
+/// Swap the then/else bodies of the `index`-th `if` (requires an else).
+pub fn swap_if_branches_at(kernel: &mut FunctionDef, index: usize) -> Result<(), String> {
+    match if_at(kernel, index)? {
+        Stmt::If { arms, else_body: Some(else_body), .. } if arms.len() == 1 => {
+            std::mem::swap(&mut arms[0].body, else_body);
+            Ok(())
+        }
+        _ => Err(format!("if #{index} has no single-arm else to swap")),
+    }
+}
+
+/// Wrap the `index`-th `while` condition in `not (...)`.
+pub fn negate_while_cond_at(kernel: &mut FunctionDef, index: usize) -> Result<(), String> {
+    let (cond, _body) = while_at(kernel, index)?;
+    let span = cond.span();
+    let inner = cond.clone();
+    *cond = Expr::Unary { op: UnOp::Not, expr: Box::new(inner), span };
+    Ok(())
+}
+
+/// Scale the `index`-th `obj[...] = value` assignment: `value` → `(value * factor)`.
+pub fn scale_index_assign_at(kernel: &mut FunctionDef, obj: &str, index: usize, factor: f64) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    fn visit(stmts: &mut [Stmt], obj: &str, index: usize, factor: f64, seen: &mut usize, done: &mut bool) {
+        for stmt in stmts.iter_mut() {
+            if *done {
+                return;
+            }
+            match stmt {
+                Stmt::IndexAssign { obj: o, value, .. }
+                    if matches!(&*o, Expr::Name { name, .. } if name == obj) =>
+                {
+                    if *seen == index {
+                        let span = value.span();
+                        let inner = value.clone();
+                        *value = Expr::Binary {
+                            op: BinOp::Mul,
+                            left: Box::new(inner),
+                            right: Box::new(Expr::Float { value: factor, span }),
+                            span,
+                        };
+                        *done = true;
+                        return;
+                    }
+                    *seen += 1;
+                }
+                Stmt::If { arms, else_body, .. } => {
+                    for arm in arms.iter_mut() {
+                        visit(&mut arm.body, obj, index, factor, seen, done);
+                    }
+                    if let Some(body) = else_body {
+                        visit(body, obj, index, factor, seen, done);
+                    }
+                }
+                Stmt::While { body, .. } => visit(body, obj, index, factor, seen, done),
+                _ => {}
+            }
+        }
+    }
+    visit(&mut kernel.body, obj, index, factor, &mut seen, &mut done);
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no '{obj}[...] = ...' assignment at index {index}"))
+    }
+}
+
+/// Change the first `return <int literal>` by `delta`.
+pub fn bump_return_int(kernel: &mut FunctionDef, delta: i64) -> Result<(), String> {
+    let mut done = false;
+    walk_stmts_exprs_mut(&mut kernel.body, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Int { value, .. } = e {
+            *value += delta;
+            done = true;
+            return true;
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err("no integer literal found".into())
+    }
+}
+
+/// Wrap the `index`-th `name = <expr>` assignment in `(<expr> + delta)`.
+pub fn wrap_assign_at(kernel: &mut FunctionDef, name: &str, index: usize, delta: i64) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    fn visit(stmts: &mut [Stmt], name: &str, index: usize, delta: i64, seen: &mut usize, done: &mut bool) {
+        for stmt in stmts.iter_mut() {
+            if *done {
+                return;
+            }
+            match stmt {
+                Stmt::Assign { target, value, .. } if target == name => {
+                    if *seen == index {
+                        let span = value.span();
+                        let inner = value.clone();
+                        *value = Expr::Binary {
+                            op: BinOp::Add,
+                            left: Box::new(inner),
+                            right: Box::new(Expr::Int { value: delta, span }),
+                            span,
+                        };
+                        *done = true;
+                        return;
+                    }
+                    *seen += 1;
+                }
+                Stmt::If { arms, else_body, .. } => {
+                    for arm in arms.iter_mut() {
+                        visit(&mut arm.body, name, index, delta, seen, done);
+                    }
+                    if let Some(body) = else_body {
+                        visit(body, name, index, delta, seen, done);
+                    }
+                }
+                Stmt::While { body, .. } => visit(body, name, index, delta, seen, done),
+                _ => {}
+            }
+        }
+    }
+    visit(&mut kernel.body, name, index, delta, &mut seen, &mut done);
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no assignment to '{name}' at index {index}"))
+    }
+}
+
+/// Change the first `return <int literal>` by `delta`.
+pub fn bump_return_literal(kernel: &mut FunctionDef, delta: i64) -> Result<(), String> {
+    let mut done = false;
+    fn visit(stmts: &mut [Stmt], delta: i64, done: &mut bool) {
+        for stmt in stmts.iter_mut() {
+            if *done {
+                return;
+            }
+            match stmt {
+                Stmt::Return { value: Some(Expr::Int { value, .. }), .. } => {
+                    *value += delta;
+                    *done = true;
+                    return;
+                }
+                Stmt::Return { value: Some(Expr::Unary { op: UnOp::Neg, expr, .. }), .. } => {
+                    if let Expr::Int { value, .. } = expr.as_mut() {
+                        *value -= delta;
+                        *done = true;
+                        return;
+                    }
+                }
+                Stmt::If { arms, else_body, .. } => {
+                    for arm in arms.iter_mut() {
+                        visit(&mut arm.body, delta, done);
+                    }
+                    if let Some(body) = else_body {
+                        visit(body, delta, done);
+                    }
+                }
+                Stmt::While { body, .. } => visit(body, delta, done),
+                _ => {}
+            }
+        }
+    }
+    visit(&mut kernel.body, delta, &mut done);
+    if done {
+        Ok(())
+    } else {
+        Err("no 'return <int>' found".into())
+    }
+}
+
+/// Change the `index`-th integer literal by `delta`.
+pub fn bump_int_literal_at(kernel: &mut FunctionDef, index: usize, delta: i64) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    walk_stmts_exprs_mut(&mut kernel.body, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Int { value, .. } = e {
+            if seen == index {
+                *value += delta;
+                done = true;
+                return true;
+            }
+            seen += 1;
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no int literal at index {index}"))
+    }
+}
+
+/// Change the `index`-th float literal by `delta`.
+pub fn bump_float_literal_at(kernel: &mut FunctionDef, index: usize, delta: f64) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    walk_stmts_exprs_mut(&mut kernel.body, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Float { value, .. } = e {
+            if seen == index {
+                *value += delta;
+                done = true;
+                return true;
+            }
+            seen += 1;
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no float literal at index {index}"))
+    }
+}
+
+/// Change the `index`-th `name = name + 1` stride to `name = name + 2`.
+pub fn bump_stride_at(kernel: &mut FunctionDef, index: usize) -> Result<(), String> {
+    let mut seen = 0usize;
+    let mut done = false;
+    fn visit(stmts: &mut [Stmt], index: usize, seen: &mut usize, done: &mut bool) {
+        for stmt in stmts.iter_mut() {
+            if *done {
+                return;
+            }
+            match stmt {
+                Stmt::Assign { target, value, .. } => {
+                    if let Expr::Binary { op: BinOp::Add, left, right, .. } = value {
+                        if matches!(left.as_ref(), Expr::Name { name, .. } if name == target) {
+                            if let Expr::Int { value: 1, .. } = right.as_ref() {
+                                if *seen == index {
+                                    if let Expr::Int { value, .. } = right.as_mut() {
+                                        *value = 2;
+                                    }
+                                    *done = true;
+                                    return;
+                                }
+                                *seen += 1;
+                            }
+                        }
+                    }
+                }
+                Stmt::If { arms, else_body, .. } => {
+                    for arm in arms.iter_mut() {
+                        visit(&mut arm.body, index, seen, done);
+                    }
+                    if let Some(body) = else_body {
+                        visit(body, index, seen, done);
+                    }
+                }
+                Stmt::While { body, .. } => visit(body, index, seen, done),
+                _ => {}
+            }
+        }
+    }
+    visit(&mut kernel.body, index, &mut seen, &mut done);
+    if done {
+        Ok(())
+    } else {
+        Err(format!("no stride '+ 1' at index {index}"))
     }
 }
 

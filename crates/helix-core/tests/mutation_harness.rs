@@ -19,9 +19,10 @@
 
 mod common;
 
+use common::cases::cases;
 use helix_core::ast::Program;
 use helix_core::error::ClauseKind;
-use helix_core::mutate::{self, Catch, Mutation, MutationClass};
+use helix_core::mutate::{self, Catch};
 use helix_core::Backend;
 use common::run_program_on;
 
@@ -33,212 +34,6 @@ fn load(name: &str) -> (String, Program) {
         .unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
     let program = common::parse(&src);
     (src, program)
-}
-
-struct KernelCase {
-    file: &'static str,
-    kernel: &'static str,
-    mutations: Vec<Mutation>,
-}
-
-fn cases() -> Vec<KernelCase> {
-    use Catch::{Contract, RuntimeCheck, Slip};
-    use MutationClass as MC;
-    vec![
-        KernelCase {
-            file: "dot.hx",
-            kernel: "dot",
-            mutations: vec![
-                Mutation {
-                    name: "loop bound skips last element (i < n -> i < n-1)",
-                    class: MC::OffByOne,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::shrink_first_while_bound(k),
-                },
-                Mutation {
-                    name: "loop bound flipped (i < n -> i > n)",
-                    class: MC::FlippedComparison,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
-                },
-                Mutation {
-                    name: "accumulator init 0.0 -> 1.0",
-                    class: MC::WrongInit,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::bump_first_zero_init(k, "acc"),
-                },
-                Mutation {
-                    name: "a[i] -> a[i+1] (reads past the end)",
-                    class: MC::BoundsViolation,
-                    expect: RuntimeCheck,
-                    apply: |k| mutate::first_index_in_first_while_plus_one(k),
-                },
-            ],
-        },
-        KernelCase {
-            file: "matmul.hx",
-            kernel: "matmul",
-            mutations: vec![
-                Mutation {
-                    name: "row loop bound skips last row (r < n -> r < n-1)",
-                    class: MC::OffByOne,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::shrink_first_while_bound(k),
-                },
-                Mutation {
-                    name: "row loop bound flipped (r < n -> r > n)",
-                    class: MC::FlippedComparison,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
-                },
-                Mutation {
-                    name: "cell accumulator init 0.0 -> 1.0",
-                    class: MC::WrongInit,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::bump_first_zero_init(k, "cell"),
-                },
-                Mutation {
-                    name: "A[r][k] -> A[r+1][k] (reads past the rows)",
-                    class: MC::BoundsViolation,
-                    expect: RuntimeCheck,
-                    apply: |k| mutate::first_index_in_first_while_plus_one(k),
-                },
-            ],
-        },
-        KernelCase {
-            file: "softmax.hx",
-            kernel: "softmax",
-            // Note on softmax's stability trick: the output is *shift
-            // invariant* in the max estimate, so corrupting the max scan
-            // (flipping its bound to `>`, or shrinking it) produces the same
-            // numbers — there is no bug to catch. Mutations therefore target
-            // the accumulation and output loops; the one max-scan mutation
-            // that does bite (`<` -> `<=`) walks off the end and is caught
-            // by the always-on bounds floor.
-            mutations: vec![
-                Mutation {
-                    name: "swapped operand: xs[i] - m -> m - xs[i]",
-                    class: MC::SwappedOperands,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::swap_first_operand_order(k, helix_core::ast::BinOp::Sub),
-                },
-                Mutation {
-                    name: "output loop bound flipped (i < n -> i > n)",
-                    class: MC::FlippedComparison,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_while_at(k, 2, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
-                },
-                Mutation {
-                    name: "sum loop skips last element (i < n -> i < n-1)",
-                    class: MC::OffByOne,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::shrink_while_bound_at(k, 1),
-                },
-                Mutation {
-                    name: "denominator init 0.0 -> 1.0",
-                    class: MC::WrongInit,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::bump_first_zero_init(k, "s"),
-                },
-                Mutation {
-                    name: "max-scan bound < -> <= (walks off the end)",
-                    class: MC::FlippedComparison,
-                    expect: RuntimeCheck,
-                    apply: |k| mutate::flip_cmp_in_while_at(k, 0, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Le),
-                },
-                Mutation {
-                    name: "xs[i] -> xs[i+1] in the max scan (reads past the end)",
-                    class: MC::BoundsViolation,
-                    expect: RuntimeCheck,
-                    apply: |k| mutate::first_index_in_first_while_plus_one(k),
-                },
-            ],
-        },
-        KernelCase {
-            file: "bsearch.hx",
-            kernel: "bsearch",
-            mutations: vec![
-                Mutation {
-                    name: "loop bound flipped (lo < hi -> lo > hi)",
-                    class: MC::FlippedComparison,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
-                },
-                Mutation {
-                    name: "lo = mid + 1 -> mid + 2 (off-by-one stride)",
-                    class: MC::OffByOne,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::bump_first_plus_one(k),
-                },
-                Mutation {
-                    name: "lo init 0 -> 1 (skips index 0)",
-                    class: MC::WrongInit,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::bump_first_zero_init(k, "lo"),
-                },
-                Mutation {
-                    name: "hi init len(a) -> len(a) + 1 (reads past the end)",
-                    class: MC::BoundsViolation,
-                    expect: RuntimeCheck,
-                    apply: |k| mutate::wrap_first_init(k, "hi", 1),
-                },
-            ],
-        },
-        KernelCase {
-            file: "relu.hx",
-            kernel: "relu",
-            mutations: vec![
-                Mutation {
-                    name: "branch comparison flipped (x < 0 -> x > 0)",
-                    class: MC::FlippedComparison,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::flip_cmp_in_first_if(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
-                },
-                Mutation {
-                    name: "loop bound skips last element (i < n -> i < n-1)",
-                    class: MC::OffByOne,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::shrink_first_while_bound(k),
-                },
-                Mutation {
-                    name: "negative branch writes 1.0 instead of 0.0",
-                    class: MC::WrongInit,
-                    expect: Contract(ClauseKind::Ensures),
-                    apply: |k| mutate::bump_first_zero_init_inside_if(k, "out"),
-                },
-                Mutation {
-                    name: "xs[i] -> xs[i+1] (reads past the end)",
-                    class: MC::BoundsViolation,
-                    expect: RuntimeCheck,
-                    apply: |k| mutate::first_index_in_first_while_plus_one(k),
-                },
-            ],
-        },
-        KernelCase {
-            file: "under_contracted.hx",
-            kernel: "mean",
-            mutations: vec![
-                Mutation {
-                    name: "accumulator init 0.0 -> 1.0 (slips by design)",
-                    class: MC::WrongInit,
-                    expect: Slip,
-                    apply: |k| mutate::bump_first_zero_init(k, "acc"),
-                },
-                Mutation {
-                    name: "loop bound skips last element (slips by design)",
-                    class: MC::OffByOne,
-                    expect: Slip,
-                    apply: |k| mutate::shrink_first_while_bound(k),
-                },
-                Mutation {
-                    name: "loop bound flipped (slips by design)",
-                    class: MC::FlippedComparison,
-                    expect: Slip,
-                    apply: |k| mutate::flip_cmp_in_first_while(k, helix_core::ast::BinOp::Lt, helix_core::ast::BinOp::Gt),
-                },
-            ],
-        },
-    ]
 }
 
 #[test]
@@ -410,6 +205,8 @@ fn classify(rendered: &str) -> (String, String) {
         ("runtime-check".to_string(), "bounds".to_string())
     } else if rendered.starts_with("error[zero-division]:") {
         ("runtime-check".to_string(), "zero-division".to_string())
+    } else if rendered.starts_with("error[step-budget]:") {
+        ("runtime-check".to_string(), "step-budget".to_string())
     } else {
         ("other".to_string(), rendered.lines().next().unwrap_or("").to_string())
     }

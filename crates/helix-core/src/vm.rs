@@ -390,6 +390,18 @@ impl Vm {
                         }
                     }
                 }
+                Instr::AssertList => {
+                    let v = fr.stack.pop().unwrap_or(Value::None);
+                    if v.is_list_cell() {
+                        fr.stack.push(v);
+                    } else {
+                        return err(
+                            ErrorKind::Type,
+                            span,
+                            format!("list comprehension expects a list, got {}", v.type_name()),
+                        );
+                    }
+                }
                 Instr::FailName(idx) => {
                     let msg = const_str(&fr.chunk.consts, idx).to_string();
                     return err(ErrorKind::Name, span, msg);
@@ -1145,6 +1157,18 @@ impl Vm {
                                 format!("range bound must be an int, got {}", v.type_name()),
                             )
                         }
+                    }
+                }
+                Instr::AssertList => {
+                    let v = stack.pop().unwrap_or(Value::None);
+                    if v.is_list_cell() {
+                        stack.push(v);
+                    } else {
+                        return err(
+                            ErrorKind::Type,
+                            span,
+                            format!("list comprehension expects a list, got {}", v.type_name()),
+                        );
                     }
                 }
                 Instr::FailName(idx) => {

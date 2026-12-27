@@ -87,6 +87,8 @@ pub enum Instr {
     BoolCheck(u16),
     /// pop; require an int; error `"range bound must be an int, got {type}"`.
     AssertInt,
+    /// pop; require a list; error `"list comprehension expects a list, got {type}"`.
+    AssertList,
     /// `x = x + 1` in function scope: read slot (error at the extra span if
     /// never assigned), add 1 with the exact generic `+` semantics, store.
     IncLocal { slot: u16, sp: u16 },
@@ -952,6 +954,9 @@ impl FnCompiler {
                 }
                 self.emit(chunk, Instr::MakeList(items.len() as u16), *span);
             }
+            Expr::ListComp { expr, var, iter, cond, span } => {
+                self.compile_listcomp(chunk, expr, var, iter, cond.as_deref(), *span)
+            }
             Expr::Unary { op, expr: inner, span } => {
                 self.compile_expr(chunk, inner);
                 match op {
@@ -1067,6 +1072,76 @@ impl FnCompiler {
                 self.compile_maxof(chunk, var, lo, hi, body, *span)
             }
         }
+    }
+
+    /// `[e for x in it if c]` desugars to the loop specified in
+    /// docs/list-comprehensions.md, using hidden temporaries and a binder
+    /// scope for the loop variable (so it shadows an outer `x` inside only).
+    fn compile_listcomp(
+        &mut self,
+        chunk: &mut Chunk,
+        elem: &Expr,
+        var: &str,
+        iter: &Expr,
+        cond: Option<&Expr>,
+        span: Span,
+    ) {
+        self.compile_expr(chunk, iter);
+        self.emit(chunk, Instr::AssertList, span);
+        let it = self.new_temp("lc_it");
+        self.emit(chunk, Instr::StoreLocal(it), span);
+        self.emit(chunk, Instr::MakeList(0), span);
+        let acc = self.new_temp("lc_acc");
+        self.emit(chunk, Instr::StoreLocal(acc), span);
+        self.konst(chunk, Const::Int(0), span);
+        let i = self.new_temp("lc_i");
+        self.emit(chunk, Instr::StoreLocal(i), span);
+        let loop_start = self.here(chunk);
+        self.emit(chunk, Instr::LoadLocal(i), span);
+        self.emit(chunk, Instr::LoadLocal(it), span);
+        self.emit(chunk, Instr::CallBuiltin(crate::builtins::BuiltinId::Len as u8, 1), span);
+        self.emit(chunk, Instr::Lt, span);
+        let cond_name = self.str_const(chunk, "while condition");
+        self.emit(chunk, Instr::BoolCheck(cond_name), span);
+        let exit_at = self.here(chunk);
+        self.emit(chunk, Instr::JumpIfFalsePop(0), span);
+        // x = __it[__i]
+        self.emit(chunk, Instr::LoadLocal(it), span);
+        self.emit(chunk, Instr::LoadLocal(i), span);
+        self.emit(chunk, Instr::GetIndex, span);
+        let x_slot = self.new_temp("lc_var");
+        self.emit(chunk, Instr::StoreLocal(x_slot), span);
+        self.binder_scopes
+            .push([(var.to_string(), x_slot)].into_iter().collect());
+        let mut skip_at = None;
+        if let Some(c) = cond {
+            self.compile_expr(chunk, c);
+            let cname = self.str_const(chunk, "if condition");
+            self.emit(chunk, Instr::BoolCheck(cname), c.span());
+            let at = self.here(chunk);
+            self.emit(chunk, Instr::JumpIfFalsePop(0), c.span());
+            skip_at = Some(at);
+        }
+        // __acc = __acc + [e]
+        self.emit(chunk, Instr::LoadLocal(acc), span);
+        self.compile_expr(chunk, elem);
+        self.emit(chunk, Instr::MakeList(1), span);
+        self.emit(chunk, Instr::Add, span);
+        self.emit(chunk, Instr::StoreLocal(acc), span);
+        if let Some(at) = skip_at {
+            let after = self.here(chunk);
+            self.patch(chunk, at, after);
+        }
+        self.binder_scopes.pop();
+        // __i = __i + 1; loop
+        self.emit(chunk, Instr::LoadLocal(i), span);
+        self.konst(chunk, Const::Int(1), span);
+        self.emit(chunk, Instr::Add, span);
+        self.emit(chunk, Instr::StoreLocal(i), span);
+        self.emit(chunk, Instr::Jump(loop_start), span);
+        let after_loop = self.here(chunk);
+        self.patch(chunk, exit_at, after_loop);
+        self.emit(chunk, Instr::LoadLocal(acc), span);
     }
 
     fn compile_name_load(&mut self, chunk: &mut Chunk, name: &str, span: Span) {

@@ -160,6 +160,14 @@ pub enum Expr {
     Sum { var: String, lo: Box<Expr>, hi: Box<Expr>, body: Box<Expr>, span: Span },
     /// `maxof(i, lo, hi, body)` — maximum of `body` over the range.
     MaxOf { var: String, lo: Box<Expr>, hi: Box<Expr>, body: Box<Expr>, span: Span },
+    /// `[expr for var in iter if cond]` — list comprehension (stage N4).
+    ListComp {
+        expr: Box<Expr>,
+        var: String,
+        iter: Box<Expr>,
+        cond: Option<Box<Expr>>,
+        span: Span,
+    },
 }
 
 impl Expr {
@@ -179,7 +187,8 @@ impl Expr {
             | Expr::Old { span, .. }
             | Expr::Forall { span, .. }
             | Expr::Sum { span, .. }
-            | Expr::MaxOf { span, .. } => *span,
+            | Expr::MaxOf { span, .. }
+            | Expr::ListComp { span, .. } => *span,
         }
     }
 
@@ -194,6 +203,13 @@ impl Expr {
             | Expr::Name { .. }
             | Expr::Old { .. } => Vec::new(),
             Expr::List { items, .. } => items.iter_mut().collect(),
+            Expr::ListComp { expr, iter, cond, .. } => {
+                let mut v = vec![expr.as_mut(), iter.as_mut()];
+                if let Some(c) = cond {
+                    v.push(c.as_mut());
+                }
+                v
+            }
             Expr::Unary { expr, .. } => vec![expr.as_mut()],
             Expr::Binary { left, right, .. } => vec![left.as_mut(), right.as_mut()],
             Expr::Call { args, .. } => args.iter_mut().collect(),
@@ -283,6 +299,13 @@ fn collect_expr(expr: &Expr, names: &mut BTreeSet<String>) {
         Expr::List { items, .. } => {
             for item in items {
                 collect_expr(item, names);
+            }
+        }
+        Expr::ListComp { expr, iter, cond, .. } => {
+            collect_expr(expr, names);
+            collect_expr(iter, names);
+            if let Some(c) = cond {
+                collect_expr(c, names);
             }
         }
         Expr::Unary { expr, .. } => collect_expr(expr, names),

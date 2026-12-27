@@ -258,6 +258,13 @@ fn infer_sorts(func: &FunctionDef) -> HashMap<String, Sort> {
                     walk_expr(i, ev, float_adjacent, nested_depth, float_ctx);
                 }
             }
+            Expr::ListComp { expr, iter, cond, .. } => {
+                walk_expr(expr, ev, float_adjacent, nested_depth, float_ctx);
+                walk_expr(iter, ev, float_adjacent, nested_depth, float_ctx);
+                if let Some(c) = cond {
+                    walk_expr(c, ev, float_adjacent, nested_depth, float_ctx);
+                }
+            }
             Expr::Unary { expr, .. } => walk_expr(expr, ev, float_adjacent, nested_depth, float_ctx),
             Expr::Binary { op, left, right, .. } => {
                 let fctx = float_ctx || matches!(op, BinOp::Div);
@@ -335,6 +342,9 @@ fn infer_sorts(func: &FunctionDef) -> HashMap<String, Sort> {
                         fa.insert(target.clone(), true);
                     }
                     Expr::Bool { .. } | Expr::None_ { .. } | Expr::Str { .. } => {}
+                    Expr::ListComp { .. } => {
+                        mark(ev, target, |x| x.indexed_flat = true);
+                    }
                     Expr::List { items, .. } => {
                         let nested = items.iter().any(|i| {
                             matches!(i, Expr::Index { obj, .. }
@@ -717,6 +727,9 @@ impl<'c> Session<'c> {
                 .cloned()
                 .ok_or_else(|| Unsup(format!("old({name}) is not a parameter"))),
             Expr::List { items, .. } => self.translate_list_literal(items),
+            Expr::ListComp { .. } => {
+                Err(Unsup("list comprehension is outside the SMT fragment".into()))
+            }
             Expr::Unary { op, expr, .. } => {
                 let v = self.translate(expr)?;
                 match op {
@@ -1958,6 +1971,13 @@ fn free_names_in(e: &Expr) -> Vec<String> {
             Expr::Int { .. } | Expr::Float { .. } | Expr::Bool { .. } | Expr::None_ { .. }
             | Expr::Str { .. } => {}
             Expr::List { items, .. } => items.iter().for_each(|i| go(i, bound, out)),
+            Expr::ListComp { expr, iter, cond, .. } => {
+                go(expr, bound, out);
+                go(iter, bound, out);
+                if let Some(c) = cond {
+                    go(c, bound, out);
+                }
+            }
             Expr::Unary { expr, .. } => go(expr, bound, out),
             Expr::Binary { left, right, .. } => {
                 go(left, bound, out);
@@ -2297,6 +2317,13 @@ fn collect_call_sites(program: &Program, defined: &HashSet<String>) -> Vec<CallS
                 }
             }
             Expr::List { items, .. } => items.iter().for_each(|i| walk_expr(i, context, out, defined)),
+            Expr::ListComp { expr, iter, cond, .. } => {
+                walk_expr(expr, context, out, defined);
+                walk_expr(iter, context, out, defined);
+                if let Some(c) = cond {
+                    walk_expr(c, context, out, defined);
+                }
+            }
             Expr::Unary { expr, .. } => walk_expr(expr, context, out, defined),
             Expr::Binary { left, right, .. } => {
                 walk_expr(left, context, out, defined);

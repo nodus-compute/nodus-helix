@@ -369,7 +369,64 @@ impl<'src> Interp<'src> {
             Expr::MaxOf { var, lo, hi, body, span } => {
                 self.eval_maxof(var, lo, hi, body, *span, frame)
             }
+            Expr::ListComp { expr, var, iter, cond, span } => {
+                self.eval_listcomp(expr, var, iter, cond.as_deref(), *span, frame)
+            }
         }
+    }
+
+    fn eval_listcomp(
+        &mut self,
+        elem: &Expr,
+        var: &str,
+        iter: &Expr,
+        cond: Option<&Expr>,
+        span: Span,
+        frame: &mut Frame,
+    ) -> IResult<Value> {
+        let it = self.eval(iter, frame)?;
+        let items: Vec<Value> = match it.with_list(|items| items.to_vec()) {
+            Some(items) => items,
+            None => {
+                return err(
+                    ErrorKind::Type,
+                    span,
+                    format!("list comprehension expects a list, got {}", it.type_name()),
+                )
+            }
+        };
+        let mut acc = Vec::new();
+        for item in items {
+            self.tick(span)?;
+            frame.shadows.push((var.to_string(), item));
+            let keep = match cond {
+                Some(c) => match self.eval(c, frame) {
+                    Ok(cv) => match cv.expect_bool(c.span(), "if condition") {
+                        Ok(b) => b,
+                        Err(e) => {
+                            frame.shadows.pop();
+                            return Err(e);
+                        }
+                    },
+                    Err(e) => {
+                        frame.shadows.pop();
+                        return Err(e);
+                    }
+                },
+                None => true,
+            };
+            if keep {
+                match self.eval(elem, frame) {
+                    Ok(v) => acc.push(v),
+                    Err(e) => {
+                        frame.shadows.pop();
+                        return Err(e);
+                    }
+                }
+            }
+            frame.shadows.pop();
+        }
+        Ok(Value::list(acc))
     }
 
     fn eval_range(

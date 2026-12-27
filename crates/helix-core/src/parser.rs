@@ -676,8 +676,19 @@ impl Parser {
     fn parse_list_literal(&mut self, start: Span) -> PResult<Expr> {
         let mut items = Vec::new();
         if !matches!(self.peek_kind(), Tok::RBracket) {
+            let first = self.parse_expr()?;
+            if matches!(self.peek_kind(), Tok::Kw(Keyword::For)) {
+                return self.parse_list_comp(start, first);
+            }
+            if matches!(self.peek_kind(), Tok::Kw(Keyword::If)) {
+                return err(
+                    ErrorKind::Parse,
+                    self.peek().span,
+                    "a list comprehension needs 'for' before 'if'",
+                );
+            }
+            items.push(first);
             loop {
-                items.push(self.parse_expr()?);
                 if matches!(self.peek_kind(), Tok::Comma) {
                     if matches!(self.tokens[self.pos + 1].kind, Tok::RBracket) {
                         return err(
@@ -687,6 +698,7 @@ impl Parser {
                         );
                     }
                     self.bump();
+                    items.push(self.parse_expr()?);
                 } else {
                     break;
                 }
@@ -695,6 +707,58 @@ impl Parser {
         let close = self.expect(Tok::RBracket, "']'")?;
         let span = start.to(close.span);
         Ok(Expr::List { items, span })
+    }
+
+    fn parse_list_comp(&mut self, start: Span, expr: Expr) -> PResult<Expr> {
+        self.bump(); // 'for'
+        let var = match self.peek_kind() {
+            Tok::Ident(name) => {
+                let name = name.clone();
+                self.bump();
+                name
+            }
+            _ => {
+                return err(
+                    ErrorKind::Parse,
+                    self.peek().span,
+                    "expected a loop variable name after 'for'",
+                )
+            }
+        };
+        match self.peek_kind() {
+            Tok::Kw(Keyword::In) => {
+                self.bump();
+            }
+            _ => {
+                return err(
+                    ErrorKind::Parse,
+                    self.peek().span,
+                    "expected 'in' after the comprehension loop variable",
+                )
+            }
+        }
+        let iter = self.parse_expr()?;
+        let mut cond = None;
+        if matches!(self.peek_kind(), Tok::Kw(Keyword::If)) {
+            self.bump();
+            cond = Some(Box::new(self.parse_expr()?));
+        }
+        if matches!(self.peek_kind(), Tok::Kw(Keyword::For)) {
+            return err(
+                ErrorKind::Parse,
+                self.peek().span,
+                "multiple 'for' clauses in a list comprehension are not supported",
+            );
+        }
+        let close = self.expect(Tok::RBracket, "']'")?;
+        let span = start.to(close.span);
+        Ok(Expr::ListComp {
+            expr: Box::new(expr),
+            var,
+            iter: Box::new(iter),
+            cond,
+            span,
+        })
     }
 }
 

@@ -134,6 +134,7 @@ fn format_instr(instr: &Instr) -> String {
         Instr::JumpIfTruePop(t) => ("JumpIfTruePop", Some(t.to_string())),
         Instr::BoolCheck(a) => ("BoolCheck", Some(a.to_string())),
         Instr::AssertInt => ("AssertInt", None),
+        Instr::AssertList => ("AssertList", None),
         Instr::FailName(a) => ("FailName", Some(a.to_string())),
         Instr::FailType(a) => ("FailType", Some(a.to_string())),
         Instr::MakeFunc(a) => ("MakeFunc", Some(a.to_string())),

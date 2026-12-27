@@ -18,6 +18,8 @@ pub enum Keyword {
     False,
     None_,
     Implies,
+    For,
+    In,
 }
 
 impl Keyword {
@@ -37,6 +39,8 @@ impl Keyword {
             "False" => Keyword::False,
             "None" => Keyword::None_,
             "implies" => Keyword::Implies,
+            "for" => Keyword::For,
+            "in" => Keyword::In,
             _ => return None,
         })
     }
@@ -57,6 +61,8 @@ impl Keyword {
             Keyword::False => "False",
             Keyword::None_ => "None",
             Keyword::Implies => "implies",
+            Keyword::For => "for",
+            Keyword::In => "in",
         }
     }
 }

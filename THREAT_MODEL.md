@@ -124,3 +124,13 @@ honesty. They are listed so nobody has to rediscover why:
 7. **Never claim proofs cover the emitted code end to end.** The L3
    theorems cover the loop-free fragment of the *Helix VM*; nothing
    connects them to LLVM, PTX, or silicon.
+
+10. **Step-budget span divergence on non-terminating loops.** The evaluator
+    charges the step budget per statement/expression and the VM per
+    instruction, so an infinite loop can exhaust the budget at a different
+    span on the two backends (found while expanding the mutation corpus in
+    N4: `while lo <= hi` in bsearch reports the budget at `mid = ...` on the
+    evaluator and at `hi = mid` on the VM). The error kind and message are
+    identical; the span is not. The differential corpus contains no
+    non-terminating programs, and the mutation harness excludes
+    infinite-loop mutants for this reason.

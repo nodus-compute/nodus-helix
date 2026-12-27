@@ -421,6 +421,10 @@ fn emit_expr(
         )),
         Expr::None_ { .. } => Err(em.boundary(&func.name, "`None` is outside the boundary".into())),
         Expr::Str { .. } => Err(em.boundary(&func.name, "strings are outside the boundary".into())),
+        Expr::ListComp { .. } => Err(em.boundary(
+            &func.name,
+            "list comprehensions are outside the MLIR boundary".into(),
+        )),
         Expr::List { .. } => Err(em.boundary(
             &func.name,
             "list literals are outside the boundary".into(),

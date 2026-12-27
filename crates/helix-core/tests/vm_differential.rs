@@ -88,6 +88,21 @@ const CORPUS: &[&str] = &[
     "def f():\n    pass\n\nf()\nprint(\"done\")\n",
     // Comments and blank lines.
     "# header\nx = 1  # trailing\n\n# blank above\nprint(x)\n",
+    // List comprehensions (stage N4; spec: docs/list-comprehensions.md).
+    "xs = [1.0, 2.0, 3.0, 4.0]\nprint([x * 2.0 for x in xs])\n",
+    "xs = [1.0, -2.0, 3.0, -4.0]\nprint([x for x in xs if x > 0.0])\n",
+    "print([x for x in [] if x > 0.0])\n",
+    "x = 99.0\nys = [x + 1.0 for x in [1.0, 2.0]]\nprint(x)\nprint(ys)\n",
+    "m = [[1.0, 2.0], [3.0, 4.0]]\nprint([[y * 2.0 for y in row] for row in m])\n",
+    "def make():\n    return [5.0, 6.0]\n\nprint([z + 1.0 for z in make()])\n",
+    "xs = [1.0, 2.0, 3.0]\nprint([x * x for x in xs if x != 2.0])\nprint(len([x for x in xs]))\n",
+    "@requires(n >= 0)\n@ensures(result == len([x for x in xs if x > 0.0]))\ndef count_pos(xs, n):\n    c = 0\n    i = 0\n    while i < n:\n        if xs[i] > 0.0:\n            c = c + 1\n        i = i + 1\n    return c\n\nprint(count_pos([1.0, -2.0, 3.0], 3))\n",
+    "print([x for x in 3])\n",
+    "print([x for x in [1.0] if 1])\n",
+    "print([x / 0.0 for x in [1.0]])\n",
+    "print([x for x in [1.0] for y in [2.0]])\n",
+    "print([x if x > 0.0])\n",
+    "xs = [1.0, 2.0]\nprint([xs[i] for i in [0, 5]])\n",
 ];
 
 #[test]
