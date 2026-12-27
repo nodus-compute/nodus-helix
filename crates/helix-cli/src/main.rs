@@ -8,6 +8,8 @@
 //! Exit codes: 0 success, 1 runtime error (incl. contract violations),
 //! 2 syntax error, 64 usage error.
 
+mod bench;
+
 use helix_core::{run_source, Backend, Limits};
 use std::cell::RefCell;
 use std::process::ExitCode;
@@ -61,6 +63,8 @@ enum CliError {
 const USAGE: &str = "usage:
   helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM)
   helix dis <file.hx>           print the compiled bytecode
+  helix bench [--warmup N] [--runs N]
+                                regenerate the benchmark tables
   helix --help                   show this help";
 
 fn run_cli(args: Vec<String>) -> Result<(), CliError> {
@@ -93,6 +97,21 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             }
             let file = file.ok_or_else(|| CliError::Usage("run: missing file".into()))?;
             exec_file(&file, if vm { Backend::Vm } else { Backend::Interp })
+        }
+        "bench" => {
+            let mut warmup = 10usize;
+            let mut runs = 40usize;
+            let mut it = it.clone();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--warmup" => warmup = it.next().and_then(|v| v.parse().ok()).unwrap_or(warmup),
+                    "--runs" => runs = it.next().and_then(|v| v.parse().ok()).unwrap_or(runs),
+                    other => return Err(CliError::Usage(format!("unknown flag '{other}' for bench"))),
+                }
+            }
+            let outcome = bench::run_bench(warmup, runs);
+            print!("{}", outcome.report);
+            Ok(())
         }
         "dis" => {
             let file = match it.next() {

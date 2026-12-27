@@ -1,0 +1,10 @@
+[package]
+name = "helix-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Z3-backed static discharge for Helix contracts: VERIFIED / CHECKED / UNSUPPORTED labels."
+
+[dependencies]
+helix-core = { path = "../helix-core" }
+z3 = "0.12"

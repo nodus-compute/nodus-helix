@@ -105,21 +105,18 @@ impl Vm {
                 Instr::Null => self.push(Value::None),
                 Instr::LoadLocal(slot) => {
                     let s = slot as usize;
-                    let (ok, name) = {
-                        let f = self.frames.last().unwrap();
-                        (
-                            f.init.get(s).copied().unwrap_or(true),
-                            f.chunk.slot_names.get(s).cloned().unwrap_or_default(),
-                        )
-                    };
-                    if !ok {
+                    // Hot path: one bounds check + clone. The slot-name
+                    // lookup (a String clone) is paid only on the error path.
+                    let f = self.frames.last().unwrap();
+                    if !f.init.get(s).copied().unwrap_or(true) {
+                        let name = f.chunk.slot_names.get(s).cloned().unwrap_or_default();
                         return err(
                             ErrorKind::Name,
                             span,
                             format!("name '{name}' is not defined"),
                         );
                     }
-                    let v = self.frames.last().unwrap().slots[s].clone();
+                    let v = f.slots[s].clone();
                     self.push(v);
                 }
                 Instr::StoreLocal(slot) => {
@@ -352,10 +349,11 @@ impl Vm {
     }
 
     fn arith(&mut self, span: Span, op: crate::ast::BinOp) -> VResult<()> {
-        let r = self.pop();
-        let l = self.pop();
+        let f = self.frames.last_mut().unwrap();
+        let r = f.stack.pop().unwrap_or(Value::None);
+        let l = f.stack.pop().unwrap_or(Value::None);
         let v = value::binop(op, &l, &r, span)?;
-        self.push(v);
+        f.stack.push(v);
         Ok(())
     }
 

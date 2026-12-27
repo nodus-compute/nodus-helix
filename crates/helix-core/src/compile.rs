@@ -146,7 +146,7 @@ pub struct FnProto {
     pub has_ensures: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CompiledModule {
     pub funcs: Vec<Rc<FnProto>>,
     pub func_index: HashMap<String, usize>,

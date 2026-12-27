@@ -8,3 +8,10 @@ description = "Helix language core: lexer, parser, contracts, tree-walking evalu
 [lib]
 name = "helix_core"
 path = "src/lib.rs"
+
+[dev-dependencies]
+criterion = "0.5"
+
+[[bench]]
+name = "backends"
+harness = false
