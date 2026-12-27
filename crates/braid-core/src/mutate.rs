@@ -462,6 +462,94 @@ fn find_assign_mut(
     false
 }
 
+/// Flip the first comparison operator matching `from` inside the first
+/// `if` condition (relu's `xs[i] < 0.0` → `xs[i] > 0.0`).
+pub fn flip_cmp_in_first_if(kernel: &mut FunctionDef, from: BinOp, to: BinOp) -> Result<(), String> {
+    fn find_if_mut(stmts: &mut [Stmt]) -> Option<&mut Stmt> {
+        for i in 0..stmts.len() {
+            if matches!(stmts[i], Stmt::If { .. }) {
+                return Some(&mut stmts[i]);
+            }
+        }
+        for i in 0..stmts.len() {
+            let nested = match &mut stmts[i] {
+                Stmt::While { body, .. } => find_if_mut(body),
+                _ => None,
+            };
+            if nested.is_some() {
+                return nested;
+            }
+        }
+        None
+    }
+    let cond = match find_if_mut(&mut kernel.body) {
+        Some(Stmt::If { arms, .. }) => &mut arms[0].cond,
+        Some(_) => unreachable!(),
+        None => return Err("no if statement found".into()),
+    };
+    let mut done = false;
+    walk_expr_mut(cond, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Binary { op, .. } = e {
+            if *op == from {
+                *op = to;
+                done = true;
+                return true;
+            }
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err(format!(
+            "no '{:?}' comparison found in the first if condition",
+            from
+        ))
+    }
+}
+
+/// Change the first `x + 1` (an Add whose right operand is the literal 1)
+/// into `x + 2` — an off-by-one stride in the only place it bites.
+pub fn bump_first_plus_one(kernel: &mut FunctionDef) -> Result<(), String> {
+    let mut done = false;
+    walk_stmts_exprs_mut(&mut kernel.body, &mut |e: &mut Expr| {
+        if done {
+            return true;
+        }
+        if let Expr::Binary { op: BinOp::Add, right, .. } = e {
+            if let Expr::Int { value: 1, span } = **right {
+                **right = Expr::Int { value: 2, span };
+                done = true;
+                return true;
+            }
+        }
+        false
+    });
+    if done {
+        Ok(())
+    } else {
+        Err("no '+ 1' found".into())
+    }
+}
+
+/// Find a top-level `def` by name for mutation.
+pub fn find_kernel_mut<'a>(
+    program: &'a mut crate::ast::Program,
+    name: &str,
+) -> Option<&'a mut FunctionDef> {
+    for stmt in &mut program.items {
+        if let Stmt::Def { func, .. } = stmt {
+            if func.name == name {
+                return Some(func);
+            }
+        }
+    }
+    None
+}
+
 /// Names assigned in a kernel body (used by harness sanity checks).
 pub fn assigned_names(kernel: &FunctionDef) -> BTreeSet<String> {
     crate::ast::collect_assigned_names(&kernel.body)

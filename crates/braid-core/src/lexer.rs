@@ -42,14 +42,16 @@ impl<'s> Lexer<'s> {
         while self.pos < self.bytes.len() {
             if self.at_line_start && self.bracket_depth == 0 {
                 self.handle_line_start()?;
-            }
-            if self.pos >= self.bytes.len() {
-                break;
+                if self.at_line_start {
+                    // A blank or comment-only line was consumed; loop to
+                    // measure the next line's indentation.
+                    continue;
+                }
             }
             self.step()?;
         }
         // End of input: close the final logical line and all open blocks.
-        if !self.at_line_start || self.last_line_had_content() {
+        if self.last_line_had_content() {
             self.emit_newline()?;
         }
         while self.indents.len() > 1 {
@@ -61,9 +63,9 @@ impl<'s> Lexer<'s> {
     }
 
     fn last_line_had_content(&self) -> bool {
-        // If we consumed tokens after the last NEWLINE, the final line had
+        // If the final token is not a line terminator, the last line had
         // content and still needs a terminating NEWLINE.
-        matches!(self.tokens.last().map(|t| &t.kind), Some(k) if !matches!(k, Tok::Newline | Tok::Indent | Tok::Dedent))
+        matches!(self.tokens.last().map(|t| &t.kind), Some(k) if !matches!(k, Tok::Newline | Tok::Dedent))
     }
 
     fn handle_line_start(&mut self) -> Result<(), crate::error::BraidError> {
@@ -88,13 +90,14 @@ impl<'s> Lexer<'s> {
                 _ => break,
             }
         }
-        self.line_start_pos = self.pos;
-        // Blank line or comment-only line: skip entirely.
+        // Blank line or comment-only line: skip entirely and stay at line
+        // start so the next line's indentation is measured fresh.
         if self.pos >= self.bytes.len() || self.bytes[self.pos] == b'\n' || self.bytes[self.pos] == b'#'
         {
             self.skip_to_line_end();
             return Ok(());
         }
+        self.line_start_pos = self.pos;
         let cur = *self.indents.last().unwrap();
         if col > cur {
             self.indents.push(col);
@@ -146,7 +149,12 @@ impl<'s> Lexer<'s> {
                 self.emit_newline()
             }
             b'#' => {
-                self.skip_to_line_end();
+                // Consume the comment up to (not including) the newline; the
+                // newline itself is emitted as a NEWLINE token on the next
+                // step so statement boundaries survive trailing comments.
+                while self.pos < self.bytes.len() && self.bytes[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
                 Ok(())
             }
             b'0'..=b'9' => self.lex_number(start),
@@ -193,8 +201,9 @@ impl<'s> Lexer<'s> {
                 Ok(())
             }
             b'!' => {
+                self.pos += 1;
                 if self.peek() == Some(b'=') {
-                    self.pos += 2;
+                    self.pos += 1;
                     self.push(Tok::Ne, Span::new(start, self.pos));
                     Ok(())
                 } else {

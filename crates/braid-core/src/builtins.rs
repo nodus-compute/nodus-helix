@@ -56,7 +56,8 @@ pub fn arity_of(id: BuiltinId) -> (usize, usize) {
     match id {
         BuiltinId::Print => (0, usize::MAX),
         BuiltinId::Len => (1, 1),
-        BuiltinId::Min | BuiltinId::Max | BuiltinId::Abs => (2, 2),
+        BuiltinId::Min | BuiltinId::Max => (2, 2),
+        BuiltinId::Abs => (1, 1),
         BuiltinId::Exp | BuiltinId::Log | BuiltinId::Sqrt => (1, 1),
     }
 }

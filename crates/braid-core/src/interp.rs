@@ -305,8 +305,7 @@ impl<'src> Interp<'src> {
                         return Ok(Value::Bool(false));
                     }
                     let r = self.eval(right, frame)?;
-                    r.expect_bool(right.span(), "right operand of 'and'")?;
-                    Ok(Value::Bool(true))
+                    Ok(Value::Bool(r.expect_bool(right.span(), "right operand of 'and'")?))
                 }
                 BinOp::Or => {
                     let l = self.eval(left, frame)?;
@@ -314,8 +313,7 @@ impl<'src> Interp<'src> {
                         return Ok(Value::Bool(true));
                     }
                     let r = self.eval(right, frame)?;
-                    r.expect_bool(right.span(), "right operand of 'or'")?;
-                    Ok(Value::Bool(false))
+                    Ok(Value::Bool(r.expect_bool(right.span(), "right operand of 'or'")?))
                 }
                 BinOp::Implies => {
                     let l = self.eval(left, frame)?;
@@ -323,8 +321,7 @@ impl<'src> Interp<'src> {
                         return Ok(Value::Bool(true));
                     }
                     let r = self.eval(right, frame)?;
-                    r.expect_bool(right.span(), "right operand of 'implies'")?;
-                    Ok(Value::Bool(true))
+                    Ok(Value::Bool(r.expect_bool(right.span(), "right operand of 'implies'")?))
                 }
                 _ => {
                     let l = self.eval(left, frame)?;
@@ -607,9 +604,17 @@ impl<'src> Interp<'src> {
         };
 
         // Check ensures clauses at every return point, in source order.
+        // Contracts see the function's interface only: parameters with their
+        // current (possibly rebound) values, `result`, and `old()` snapshots
+        // — never other locals. The VM compiles the same visibility.
         if let Some(snaps) = old_snapshots.as_ref() {
+            let param_values: HashMap<String, Value> = func
+                .params
+                .iter()
+                .map(|p| (p.clone(), frame.locals.get(p).cloned().unwrap_or(Value::None)))
+                .collect();
             for (ordinal, clause) in func.ensures().enumerate() {
-                match self.eval_contract(clause, &frame.locals, Some(&result), Some(snaps), &func.name) {
+                match self.eval_contract(clause, &param_values, Some(&result), Some(snaps), &func.name) {
                     Ok(true) => {}
                     Ok(false) => {
                         self.depth -= 1;

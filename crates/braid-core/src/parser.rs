@@ -86,6 +86,17 @@ impl Parser {
         }
     }
 
+    fn expect_ident(&mut self, what: &str) -> PResult<Token> {
+        match self.peek_kind().clone() {
+            Tok::Ident(_) => Ok(self.bump()),
+            _ => err(
+                ErrorKind::Parse,
+                self.peek().span,
+                format!("expected {what}, found {}", self.peek().describe()),
+            ),
+        }
+    }
+
     fn expect_newline(&mut self) -> PResult<()> {
         match self.peek_kind() {
             Tok::Newline => {
@@ -183,7 +194,7 @@ impl Parser {
         let mut contracts = Vec::new();
         while matches!(self.peek_kind(), Tok::At) {
             let at = self.bump();
-            let name_tok = self.expect(Tok::Ident("".into()), "a decorator name after '@'")?;
+            let name_tok = self.expect_ident("a decorator name after '@'")?;
             let name = match &name_tok.kind {
                 Tok::Ident(n) => n.clone(),
                 _ => unreachable!(),
@@ -260,7 +271,7 @@ impl Parser {
 
     fn parse_def(&mut self, contracts: Vec<ContractClause>) -> PResult<Stmt> {
         let start = self.bump().span; // 'def'
-        let name_tok = self.expect(Tok::Ident("".into()), "a function name after 'def'")?;
+        let name_tok = self.expect_ident("a function name after 'def'")?;
         let name = match &name_tok.kind {
             Tok::Ident(n) => n.clone(),
             _ => unreachable!(),
@@ -276,7 +287,7 @@ impl Parser {
         let mut params = Vec::new();
         if !matches!(self.peek_kind(), Tok::RParen) {
             loop {
-                let p = self.expect(Tok::Ident("".into()), "a parameter name")?;
+                let p = self.expect_ident("a parameter name")?;
                 match &p.kind {
                     Tok::Ident(n) => {
                         if params.contains(n) {

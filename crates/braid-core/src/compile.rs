@@ -210,9 +210,20 @@ fn compile_function(func: &FunctionDef, src: &str) -> FnProto {
     let body = Rc::new(body);
 
     // Contract chunks. Slot layout: params, [$result], [old:<param>...].
+    // Ordinals count per kind, matching the evaluator's clause numbering.
     let mut contracts = Vec::new();
-    for (ordinal, clause) in func.contracts.iter().enumerate() {
+    let mut req_seen = 0usize;
+    let mut ens_seen = 0usize;
+    for clause in func.contracts.iter() {
         let is_ensures = clause.kind == ClauseKind::Ensures;
+        let ordinal = if is_ensures {
+            ens_seen += 1;
+            ens_seen
+        } else {
+            req_seen += 1;
+            req_seen
+        };
+        let ordinal = ordinal - 1;
         let mut cc = FnCompiler::function();
         cc.owner = Some(func.name.clone());
         cc.in_ensures = is_ensures;

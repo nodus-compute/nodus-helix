@@ -157,9 +157,10 @@ impl Vm {
                     self.push(v);
                 }
                 Instr::SetIndex => {
-                    let val = self.pop();
+                    // Stack holds [value, obj, index] (RHS compiled first).
                     let idx = self.pop();
                     let obj = self.pop();
+                    let val = self.pop();
                     value::index_assign(&obj, &idx, val, span)?;
                 }
                 Instr::Pop => {
@@ -561,9 +562,10 @@ impl Vm {
                     stack.push(value::index_value(&obj, &idx, span)?);
                 }
                 Instr::SetIndex => {
-                    let val = stack.pop().unwrap_or(Value::None);
+                    // Stack holds [value, obj, index] (RHS compiled first).
                     let idx = stack.pop().unwrap_or(Value::None);
                     let obj = stack.pop().unwrap_or(Value::None);
+                    let val = stack.pop().unwrap_or(Value::None);
                     value::index_assign(&obj, &idx, val, span)?;
                 }
                 Instr::Pop => {
