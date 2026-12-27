@@ -1,0 +1,7 @@
+name = "helixrefine"
+version = "0.1.0"
+defaultTargets = ["Refinement"]
+
+[[lean_lib]]
+name = "Refinement"
+roots = ["Refinement", "MutantCheck"]
