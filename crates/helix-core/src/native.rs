@@ -1,10 +1,13 @@
-//! Cranelift native-codegen pilot (performance campaign P3).
+//! Cranelift native-codegen pilot (performance campaign P3, extended by N1).
 //!
-//! Eligible Helix functions (the arithmetic kernel subset: no user calls, no
-//! globals, no strings, no mutation of argument lists) are compiled to native
-//! code with cranelift and invoked at the contract-checked call boundary: the
-//! VM checks `requires`, calls the native function, and checks `ensures` on
-//! the returned value.
+//! Eligible Helix functions (the arithmetic kernel subset: no globals, no
+//! strings, no mutation of argument lists, and user calls only to eligible
+//! callees defined at or before the caller with no contracts) are compiled to
+//! native code with cranelift and invoked at the contract-checked call
+//! boundary: the VM checks `requires`, calls the native function, and checks
+//! `ensures` on the returned value. Native code calls other native functions
+//! directly (including itself, for self-recursion) under a shared call-depth
+//! guard seeded from the VM's frame count.
 //!
 //! Execution is speculative. The native code implements only the fast paths
 //! (doubles, in-range immediate ints, in-bounds list indices, no errors) and
@@ -35,10 +38,22 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
-/// Native function ABI: `(args, nargs, out, max_steps, sink) -> 0 ok | 1 fallback`.
-pub type NativeFn = extern "C" fn(*const u64, usize, *mut u64, u64, *const SharedSink) -> i64;
+/// Per-call context shared by native functions: the native call depth and
+/// its limit (the VM's `max_call_depth`). A call that would exceed the limit
+/// bails out to the VM, which raises the exact recursion error.
+#[repr(C)]
+pub struct NativeCtx {
+    pub depth: u64,
+    pub max_depth: u64,
+}
+
+/// Native function ABI:
+/// `(args, nargs, out, max_steps, sink, ctx) -> 0 ok | 1 fallback`.
+pub type NativeFn =
+    extern "C" fn(*const u64, usize, *mut u64, u64, *const SharedSink, *mut NativeCtx) -> i64;
 
 const BAND: u64 = value::BITS_BAND;
 const NONINT: u64 = value::BITS_NONINT;
@@ -201,11 +216,16 @@ thread_local! {
 /// Native entry point for `proto`, compiled on first use and cached on the
 /// prototype. `None` when the function is outside the natively compilable
 /// subset.
-pub fn lookup(proto: &FnProto) -> Option<NativeFn> {
+pub fn lookup(proto: &FnProto, module: &crate::compile::CompiledModule) -> Option<NativeFn> {
     if native_disabled() {
         return None;
     }
-    *proto.native.get_or_init(|| compile_function(proto))
+    let idx = module
+        .func_index
+        .get(&proto.name)
+        .copied()
+        .unwrap_or(usize::MAX);
+    *proto.native.get_or_init(|| compile_function(proto, module, idx))
 }
 
 fn native_disabled() -> bool {
@@ -218,31 +238,71 @@ fn layout_ok() -> bool {
     *OK.get_or_init(value::heap_layout_ok)
 }
 
-fn compile_function(proto: &FnProto) -> Option<NativeFn> {
+fn compile_function(
+    proto: &FnProto,
+    module: &crate::compile::CompiledModule,
+    idx: usize,
+) -> Option<NativeFn> {
     if !layout_ok() {
         return None;
     }
     if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
-        eprintln!("native: {} eligible={} layout_ok={}", proto.name, eligible(proto), layout_ok());
+        eprintln!(
+            "native: {} eligible={} layout_ok={}",
+            proto.name,
+            eligible(proto, module, idx),
+            layout_ok()
+        );
     }
-    if !eligible(proto) {
+    if !eligible(proto, module, idx) {
         return None;
     }
+    let (f, jit_module) = compile_into(proto, module, idx)?;
     ENGINE.with(|cell| {
         let mut guard = cell.borrow_mut();
         if guard.is_none() {
             *guard = Some(Engine { modules: Vec::new() });
         }
-        let engine = guard.as_mut().unwrap();
-        compile_into(engine, proto)
-    })
+        guard.as_mut().unwrap().modules.push(jit_module);
+    });
+    Some(f)
 }
 
 // ---------------------------------------------------------------------------
 // Eligibility
 // ---------------------------------------------------------------------------
 
-fn eligible(proto: &FnProto) -> bool {
+/// Resolve a `Call(name_idx, argc)` to a natively callable callee: the
+/// callee must be defined at or before the caller (so it is registered by
+/// the time the caller can run; self-recursion is allowed), have no
+/// contracts (the native caller cannot run contract chunks), and itself be
+/// eligible.
+fn resolve_callee(
+    proto: &FnProto,
+    module: &crate::compile::CompiledModule,
+    idx: usize,
+    name_idx: u16,
+) -> Option<usize> {
+    let chunk = &proto.body;
+    let name = match chunk.consts.get(name_idx as usize) {
+        Some(Const::Str(s)) => s.as_ref(),
+        _ => return None,
+    };
+    let callee_idx = *module.func_index.get(name)?;
+    if callee_idx > idx {
+        return None;
+    }
+    let callee = module.funcs.get(callee_idx)?;
+    if !callee.contracts.is_empty() {
+        return None;
+    }
+    if callee_idx != idx && !eligible(callee, module, callee_idx) {
+        return None;
+    }
+    Some(callee_idx)
+}
+
+fn eligible(proto: &FnProto, module: &crate::compile::CompiledModule, idx: usize) -> bool {
     let chunk = &proto.body;
     let nparams = proto.nparams as usize;
     if chunk.code.is_empty() {
@@ -305,6 +365,11 @@ fn eligible(proto: &FnProto) -> bool {
             | Instr::CmpLocalJump { .. }
             | Instr::CallBuiltin(_, _)
             | Instr::Ret => {}
+            Instr::Call(name_idx, _) => {
+                if resolve_callee(proto, module, idx, *name_idx).is_none() {
+                    return false;
+                }
+            }
             _ => return false,
         }
     }
@@ -470,7 +535,7 @@ fn fresh_lists_ok(chunk: &Chunk) -> bool {
             Instr::AxpyStep { acc, .. } | Instr::MatmulStep { acc, .. } => {
                 out.slots[*acc as usize] = false;
             }
-            Instr::CallBuiltin(_, argc) => {
+            Instr::CallBuiltin(_, argc) | Instr::Call(_, argc) => {
                 for _ in 0..*argc {
                     pop(&mut out);
                 }
@@ -508,6 +573,12 @@ struct Helpers {
     builtin: FuncId,
 }
 
+#[derive(Clone, Copy)]
+enum CalleeTarget {
+    SelfFn,
+    Imported(FuncId),
+}
+
 struct Emit<'a, 'b, 'c> {
     b: FunctionBuilder<'a>,
     module: &'c mut JITModule,
@@ -523,14 +594,42 @@ struct Emit<'a, 'b, 'c> {
     out_ptr: CValue,
     sink_ptr: CValue,
     max_steps: CValue,
+    ctx_ptr: CValue,
+    call_out: CValue,
+    callees: HashMap<u16, CalleeTarget>,
+    self_func: FuncId,
     helpers: Helpers,
 }
 
-fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
+fn compile_into(
+    proto: &FnProto,
+    module: &crate::compile::CompiledModule,
+    idx: usize,
+) -> Option<(NativeFn, JITModule)> {
     let chunk = &proto.body;
     let nlocals = chunk.nlocals as usize;
     let nparams = proto.nparams as usize;
     let ntemps = chunk.code.len() + 2;
+
+    // Resolve every Call in the body to a native target: self-recursion
+    // calls the local function id; any other callee is compiled (and kept
+    // alive in the engine) and imported as a symbol.
+    let mut callee_specs: Vec<(u16, usize, Option<NativeFn>)> = Vec::new();
+    for ins in &chunk.code {
+        if let Instr::Call(name_idx, _) = ins {
+            if callee_specs.iter().any(|(n, _, _)| n == name_idx) {
+                continue;
+            }
+            let callee_idx = resolve_callee(proto, module, idx, *name_idx)?;
+            let nf = if callee_idx == idx {
+                None
+            } else {
+                let callee = module.funcs.get(callee_idx)?;
+                Some(lookup(callee, module)?)
+            };
+            callee_specs.push((*name_idx, callee_idx, nf));
+        }
+    }
 
     let mut flag_builder = settings::builder();
     flag_builder.set("use_colocated_libcalls", "false").ok()?;
@@ -546,11 +645,16 @@ fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
     jit_builder.symbol("helix_rt_index_assign", helix_rt_index_assign as *const u8);
     jit_builder.symbol("helix_rt_make_list", helix_rt_make_list as *const u8);
     jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
+    for (_, callee_idx, nf) in &callee_specs {
+        if let Some(nf) = nf {
+            jit_builder.symbol(&format!("helix_callee_{callee_idx}"), *nf as *const u8);
+        }
+    }
     let mut module = JITModule::new(jit_builder);
 
     let mut ctx = module.make_context();
     let mut sig = module.make_signature();
-    for _ in 0..5 {
+    for _ in 0..6 {
         sig.params.push(AbiParam::new(types::I64));
     }
     sig.returns.push(AbiParam::new(types::I64));
@@ -578,6 +682,23 @@ fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
 
     let func_id = module.declare_function("helix_native", Linkage::Export, &sig).ok()?;
 
+    let mut callees: HashMap<u16, CalleeTarget> = HashMap::new();
+    for (name_idx, callee_idx, nf) in &callee_specs {
+        if nf.is_some() {
+            let mut s = module.make_signature();
+            for _ in 0..6 {
+                s.params.push(AbiParam::new(types::I64));
+            }
+            s.returns.push(AbiParam::new(types::I64));
+            let fid = module
+                .declare_function(&format!("helix_callee_{callee_idx}"), Linkage::Import, &s)
+                .ok()?;
+            callees.insert(*name_idx, CalleeTarget::Imported(fid));
+        } else {
+            callees.insert(*name_idx, CalleeTarget::SelfFn);
+        }
+    }
+
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
     let entry = b.create_block();
@@ -589,6 +710,7 @@ fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
     let out_ptr = params[2];
     let max_steps = params[3];
     let sink_ptr = params[4];
+    let ctx_ptr = params[5];
 
     let sp = b.declare_var(types::I64);
     let loop_var = b.declare_var(types::I64);
@@ -604,6 +726,12 @@ fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
         3,
     ));
     let temp_base = b.ins().stack_addr(types::I64, temp_slot, 0);
+    let call_out_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        8,
+        3,
+    ));
+    let call_out = b.ins().stack_addr(types::I64, call_out_slot, 0);
 
     let uninit = b.ins().iconst(types::I64, UNINIT as i64);
     for i in 0..nlocals {
@@ -641,6 +769,10 @@ fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
         out_ptr,
         sink_ptr,
         max_steps,
+        ctx_ptr,
+        call_out,
+        callees,
+        self_func: func_id,
         helpers,
     };
     e.emit_all();
@@ -690,11 +822,10 @@ fn compile_into(engine: &mut Engine, proto: &FnProto) -> Option<NativeFn> {
     }
     let code = module.get_finalized_function(func_id);
     let f: NativeFn = unsafe { std::mem::transmute(code) };
-    engine.modules.push(module);
     if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
         eprintln!("native: compiled {} -> {:p}", proto.name, code);
     }
-    Some(f)
+    Some((f, module))
 }
 
 impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
@@ -1223,6 +1354,58 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 let r = self.call(self.helpers.builtin, &[idk, ptr, nk, self.sink_ptr]);
                 self.guard_err(r);
                 self.push(r);
+                self.jump_next(next);
+            }
+            Instr::Call(name_idx, argc) => {
+                // Depth guard: a call that would exceed the VM's call-depth
+                // limit bails out before the arguments are popped, so the
+                // fallback path still owns and drops them; the VM then raises
+                // the exact recursion error.
+                let d = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx_ptr, 0);
+                let d1 = self.b.ins().iadd_imm(d, 1);
+                let maxd = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx_ptr, 8);
+                let over = self.b.ins().icmp(IntCC::UnsignedGreaterThan, d1, maxd);
+                self.guard(over);
+                self.b.ins().store(MemFlagsData::trusted(), d1, self.ctx_ptr, 0);
+                let sp = self.b.use_var(self.sp);
+                let new_sp = self.b.ins().iadd_imm(sp, -(argc as i64));
+                self.b.def_var(self.sp, new_sp);
+                let off = self.b.ins().ishl_imm(new_sp, 3);
+                let args_ptr = self.b.ins().iadd(self.temp_base, off);
+                let nk = self.b.ins().iconst(types::I64, argc as i64);
+                let target = self.callees[&name_idx];
+                let which = match target {
+                    CalleeTarget::SelfFn => self.self_func,
+                    CalleeTarget::Imported(fid) => fid,
+                };
+                let rc = self.call(
+                    which,
+                    &[
+                        args_ptr,
+                        nk,
+                        self.call_out,
+                        self.max_steps,
+                        self.sink_ptr,
+                        self.ctx_ptr,
+                    ],
+                );
+                let d2 = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx_ptr, 0);
+                let d3 = self.b.ins().iadd_imm(d2, -1);
+                self.b.ins().store(MemFlagsData::trusted(), d3, self.ctx_ptr, 0);
+                // The callee borrowed the arguments; the caller still owns them.
+                for i in 0..argc {
+                    let v = self.b.ins().load(
+                        types::I64,
+                        MemFlagsData::trusted(),
+                        args_ptr,
+                        (i * 8) as i32,
+                    );
+                    self.drop_if_handle(v);
+                }
+                let bad = self.b.ins().icmp_imm(IntCC::NotEqual, rc, 0);
+                self.guard(bad);
+                let res = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.call_out, 0);
+                self.push(res);
                 self.jump_next(next);
             }
             Instr::Ret => {

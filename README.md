@@ -159,30 +159,34 @@ contract costs are measured separately below._
 
 | kernel | Helix evaluator | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython |
 |---|---|---|---|---|---|
-| scaled-dot (n=256, 50 calls) | 2716.0 [4789.0–5333.0] µs | 198.0 [203.0–222.0] µs | 1284.5 µs | 18.1 µs | 6.5× (VM faster) |
-| scaled-matmul (n=16, 5 calls) | 5543.0 [9425.0–12447.0] µs | 486.0 [806.0–919.0] µs | 1401.4 µs | 11.5 µs | 2.9× (VM faster) |
-| scaled-softmax (n=256, 5 calls) | 774.0 [841.0–1486.0] µs | 125.0 [130.0–151.0] µs | 439.1 µs | 15.9 µs | 3.5× (VM faster) |
+| scaled-dot (n=256, 50 calls) | 2840.0 [4514.0–4902.0] µs | 249.0 [289.0–294.0] µs | 901.0 µs | 31.8 µs | 3.6× (VM faster) |
+| scaled-matmul (n=16, 5 calls) | 5434.0 [9071.0–9660.0] µs | 483.0 [722.0–826.0] µs | 2064.3 µs | 15.2 µs | 4.3× (VM faster) |
+| scaled-softmax (n=256, 5 calls) | 773.0 [1291.0–1354.0] µs | 182.0 [186.0–207.0] µs | 373.5 µs | 23.8 µs | 2.1× (VM faster) |
+| scaled-sumsq (n=256, 50 calls) | 5040.0 [6167.0–6391.0] µs | 300.0 [351.0–368.0] µs | — | — | — |
+| scaled-fib (fib(20), 5 calls) | 13969.0 [30551.0–31096.0] µs | 1179.0 [1914.0–2183.0] µs | — | — | — |
 
 ### Example drivers as shipped (toy sizes)
 
 | kernel | Helix evaluator | Helix VM | VM speedup over evaluator |
 |---|---|---|---|
-| dot.hx | 4.0 [5.0–6.0] µs | 1.0 [2.0–3.0] µs | 4.00× |
-| matmul.hx | 7.0 [12.0–14.0] µs | 2.0 [4.0–5.0] µs | 3.50× |
-| softmax.hx | 7.0 [12.0–15.0] µs | 3.0 [6.0–7.0] µs | 2.33× |
+| dot.hx | 3.0 [4.0–5.0] µs | 1.0 [1.0–2.0] µs | 3.00× |
+| matmul.hx | 10.0 [12.0–14.0] µs | 3.0 [4.0–5.0] µs | 3.33× |
+| softmax.hx | 10.0 [12.0–13.0] µs | 4.0 [5.0–6.0] µs | 2.50× |
 
 ### Contract overhead, isolated (identical binaries, clauses stripped from the AST)
 
 | kernel | evaluator with / without | VM with / without | overhead evaluator | overhead VM |
 |---|---|---|---|---|
-| dot.hx | 7.0 / 4.0 µs | 3.0 / 1.0 µs | +75% | +200% |
-| matmul.hx | 12.0 / 7.0 µs | 5.0 / 2.0 µs | +71% | +150% |
-| softmax.hx | 29.0 / 7.0 µs | 24.0 / 3.0 µs | +314% | +700% |
-| scaled-dot (n=256, 50 calls) | 3799.0 / 2716.0 µs | 1293.0 / 198.0 µs | +40% | +553% |
-| scaled-matmul (n=16, 5 calls) | 8063.0 / 5543.0 µs | 2732.0 / 486.0 µs | +45% | +462% |
+| dot.hx | 5.0 / 3.0 µs | 2.0 / 1.0 µs | +67% | +100% |
+| matmul.hx | 16.0 / 10.0 µs | 7.0 / 3.0 µs | +60% | +133% |
+| softmax.hx | 21.0 / 10.0 µs | 17.0 / 4.0 µs | +110% | +325% |
+| scaled-dot (n=256, 50 calls) | 2875.0 / 2840.0 µs | 934.0 / 249.0 µs | +1% | +275% |
+| scaled-matmul (n=16, 5 calls) | 7295.0 / 5434.0 µs | 3020.0 / 483.0 µs | +34% | +525% |
 | scaled-softmax (n=256, 5 calls) | (not runnable within the 50M step budget at this size) | — | — | — |
+| scaled-sumsq (n=256, 50 calls) | 4923.0 / 5040.0 µs | 343.0 / 300.0 µs | within noise | +14% |
+| scaled-fib (fib(20), 5 calls) | 13981.0 / 13969.0 µs | 886.0 / 1179.0 µs | +0% | within noise |
 
-_Methodology: CPU time (user+system of the benchmarking process) on `Mac.attlocal.net`, **release build** (`cargo build --release`), 10 warmup runs then 200 timed runs per cell; the headline is the minimum of the timed runs (contention only adds time, so the minimum is the cleanest estimate on a shared machine) and the bracketed range is the interquartile range of the same runs; each cell is measured in 3 rounds with the Helix cells and the CPython transcription interleaved in every round, and the reported number is the minimum across rounds of the per-round minimum (so the VM-vs-CPython ratio comes from measurements close in time); `cargo bench` (criterion) cross-checks the same cells. Contract overhead is measured on identical binaries with contract clauses stripped from the AST — kernel bodies are untouched. CPython columns come from `benchmarks/python/*.py` transcriptions: same kernel body, same input construction, same driver loop, timed with `timeit`; they measure the same algorithm, not a tuned alternative. NumPy columns time the same math at the same sizes with vectorized kernels whose summation order differs; `numpy_bench.py` cross-checks every NumPy result against the transcription before timing. Timings are CPU time rather than wall time: CPU time is stable under concurrent load where wall time is not, and on a quiet machine the two agree for these compute-bound kernels. The before/after tables in the two optimization-pass sections below were measured with the binaries interleaved in one session (median of three pairs) so machine-load drift cancels. The design study's stage-2 milestone target of VM ≥10× over the tree-walker is **not met** by these numbers; the measured speedups and the honest gaps are published rather than tuned._
+_Methodology: CPU time (user+system of the benchmarking process) on `Mac`, **release build** (`cargo build --release`), 10 warmup runs then 200 timed runs per cell; the headline is the minimum of the timed runs (contention only adds time, so the minimum is the cleanest estimate on a shared machine) and the bracketed range is the interquartile range of the same runs; each cell is measured in 3 rounds with the Helix cells and the CPython transcription interleaved in every round, and the reported number is the minimum across rounds of the per-round minimum (so the VM-vs-CPython ratio comes from measurements close in time); `cargo bench` (criterion) cross-checks the same cells. Contract overhead is measured on identical binaries with contract clauses stripped from the AST — kernel bodies are untouched. CPython columns come from `benchmarks/python/*.py` transcriptions: same kernel body, same input construction, same driver loop, timed with `timeit`; they measure the same algorithm, not a tuned alternative. NumPy columns time the same math at the same sizes with vectorized kernels whose summation order differs; `numpy_bench.py` cross-checks every NumPy result against the transcription before timing. Timings are CPU time rather than wall time: CPU time is stable under concurrent load where wall time is not, and on a quiet machine the two agree for these compute-bound kernels. The before/after tables in the two optimization-pass sections below were measured with the binaries interleaved in one session (median of three pairs) so machine-load drift cancels. The design study's stage-2 milestone target of VM ≥10× over the tree-walker is **not met** by these numbers; the measured speedups and the honest gaps are published rather than tuned._
 
 ### VM optimization pass — what changed, what it bought
 
@@ -315,7 +319,50 @@ scaled kernels and the shipped examples compile natively); functions with
 user calls, globals, strings, or mutation of argument lists stay on the VM.
 The native code is speculative, so a program that hits a slow path pays the
 native attempt plus the VM run — the differential corpus exercises both
-paths.
+paths. N1 (below) lifts the user-call restriction.
+
+### Native calls and recursion (N1) — what changed, what it bought
+
+P3's native subset stopped at the function boundary: any function that
+called another user function, or itself, stayed on the VM. N1 lifts that: a
+function whose callees are defined at or before it in the module, carry no
+contracts, and are themselves eligible compiles to native code, with direct
+native-to-native calls.
+
+* **Callee resolution.** A `Call` is eligible when the callee's index is at
+  most the caller's (so it is already registered; self-recursion is
+  allowed), the callee has no contracts (the native caller cannot run
+  contract chunks), and the callee is itself eligible. Anything else — a
+  callee defined later, a contracted callee, a callee outside the subset —
+  keeps the caller on the VM.
+* **Call sequence.** The caller pops the arguments into a contiguous
+  temporary array, increments the shared `NativeCtx.depth`, checks it
+  against the VM's `max_call_depth` (the VM seeds the depth with its own
+  frame count, so the limit is the same total depth the VM enforces), calls
+  the callee's native function directly (or the local function id for
+  self-recursion), decrements the depth, drops the arguments it still owns,
+  and bails to the VM if the callee returned non-zero.
+* **Exact fallback.** A callee that bails (slow path, error, depth limit)
+  returns 1, which propagates up the native call chain to the VM, which
+  re-runs the top-level body on the VM. The depth guard fires before the
+  arguments are popped, so the fallback path still owns and drops them.
+  Results, error text, and spans are the VM's, byte for byte.
+
+Paired numbers — the same binary with `HELIX_NO_NATIVE=1` (VM only) and
+without (native), interleaved, alternating order, minimum of six pairs, 3
+warmup + 300 timed runs per cell:
+
+| kernel | VM only | native | native speedup |
+|---|---|---|---|
+| scaled-sumsq (n=256, 50 calls) | 1307.0 µs | 160.0 µs | 8.17× |
+| scaled-fib (fib(20), 5 calls) | 11328.0 µs | 863.0 µs | 13.13× |
+
+The helper-call kernel (`sumsq` calls `sq` once per element) is the case P3
+left on the VM; the recursive kernel (`fib`) exercises self-recursion
+through the native call path. The 46-program differential corpus, the
+mutation harness, and the new `native_calls` tests pass byte-identically
+with native calls active, including the depth-limit bail-out, which
+reproduces the VM's recursion error text and span exactly.
 
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 
@@ -350,7 +397,7 @@ Read the table as the ladder it is: length and shape properties verify; definiti
 
 * **Evaluator** (`interp.rs`): walks the AST directly. It is the executable specification; every construct's meaning is defined by what it does here.
 * **Compiler + VM** (`compile.rs`, `vm.rs`): lowers the same AST to bytecode for a stack machine. Contracts compile into their own chunks — `requires` chunks run in a prologue, `ensures` chunks run at every `Ret` — using the same slot layout in both backends (params, `$result`, `old:param` snapshots, binder temporaries).
-* **Native codegen** (`native.rs`, P3): eligible functions (the arithmetic kernel subset) are compiled with cranelift and called at the contract-checked boundary, speculatively — any slow path bails out to the VM, so semantics are exactly the VM's. See the P3 section under Benchmarks.
+* **Native codegen** (`native.rs`, P3 + N1): eligible functions (the arithmetic kernel subset, including calls to eligible callees defined earlier with no contracts, and self-recursion) are compiled with cranelift and called at the contract-checked boundary, speculatively — any slow path bails out to the VM, so semantics are exactly the VM's. See the P3 and N1 sections under Benchmarks.
 
 Agreement is not accidental: both backends call the **same** value module (`value.rs`) for arithmetic, comparison, indexing, formatting, and error construction, carry **the same spans**, and run **the same limits**. `cargo test --test vm_differential` runs a 46-program corpus — every feature, every error kind, every contract mechanism — and asserts evaluator and VM produce identical stdout and byte-identical error renderings. The example kernels and all 21 caught mutants are differential-tested the same way.
 

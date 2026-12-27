@@ -756,15 +756,20 @@ impl Vm {
         // compiled function if one exists. On any slow path the native code
         // returns 1 and the VM body below runs instead, so semantics are
         // exactly the VM's.
-        if let Some(nf) = crate::native::lookup(&proto) {
+        if let Some(nf) = crate::native::lookup(&proto, &self.module) {
             let arg_bits: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
             let mut out: u64 = 0;
+            let mut nctx = crate::native::NativeCtx {
+                depth: self.frames.len() as u64,
+                max_depth: self.limits.max_call_depth as u64,
+            };
             let rc = nf(
                 arg_bits.as_ptr(),
                 arg_bits.len(),
                 &mut out,
                 self.limits.max_steps,
                 &self.sink as *const SharedSink,
+                &mut nctx,
             );
             if rc == 0 {
                 let result = unsafe { Value::from_bits(out) };

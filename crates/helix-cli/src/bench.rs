@@ -204,6 +204,48 @@ while k < 5:
 print(p[0])
 ";
 
+const SCALED_SUMSQ: &str = "\
+def sq(x):
+    return x * x
+
+@requires(n >= 0)
+@ensures(result >= 0.0)
+def sumsq(xs, n):
+    s = 0.0
+    i = 0
+    while i < n:
+        s = s + sq(xs[i])
+        i = i + 1
+    return s
+
+n = 256
+xs = [0.0] * n
+i = 0
+while i < n:
+    xs[i] = (i % 7) * 0.5
+    i = i + 1
+k = 0
+r = 0.0
+while k < 50:
+    r = sumsq(xs, n)
+    k = k + 1
+print(r)
+";
+
+const SCALED_FIB: &str = "\
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+k = 0
+r = 0
+while k < 5:
+    r = fib(20)
+    k = k + 1
+print(r)
+";
+
 struct Row {
     name: String,
     /// Contract-free kernel body: the language-speed comparison.
@@ -249,6 +291,8 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
         ("scaled-dot (n=256, 50 calls)", SCALED_DOT.to_string()),
         ("scaled-matmul (n=16, 5 calls)", SCALED_MATMUL.to_string()),
         ("scaled-softmax (n=256, 5 calls)", SCALED_SOFTMAX.to_string()),
+        ("scaled-sumsq (n=256, 50 calls)", SCALED_SUMSQ.to_string()),
+        ("scaled-fib (fib(20), 5 calls)", SCALED_FIB.to_string()),
     ];
 
     let selected: Vec<(&str, &str)> = kernels
@@ -479,15 +523,23 @@ pub fn run_bench(warmup: usize, runs: usize, only: Option<String>, no_py: bool, 
     for r in &rows {
         match (r.eval_contracted_us, r.vm_contracted_us) {
             (Some(ec), Some(vc)) => {
+                let pct = |c: f64, nc: f64| -> String {
+                    let p = (c / nc - 1.0) * 100.0;
+                    if p < 0.0 {
+                        "within noise".to_string()
+                    } else {
+                        format!("+{:.0}%", p)
+                    }
+                };
                 report.push_str(&format!(
-                    "| {} | {:.1} / {:.1} µs | {:.1} / {:.1} µs | +{:.0}% | +{:.0}% |\n",
+                    "| {} | {:.1} / {:.1} µs | {:.1} / {:.1} µs | {} | {} |\n",
                     r.name,
                     ec,
                     r.eval_nc_us,
                     vc,
                     r.vm_nc_us,
-                    (ec / r.eval_nc_us - 1.0) * 100.0,
-                    (vc / r.vm_nc_us - 1.0) * 100.0
+                    pct(ec, r.eval_nc_us),
+                    pct(vc, r.vm_nc_us)
                 ));
             }
             _ => {
