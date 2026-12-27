@@ -1,6 +1,6 @@
 # Helix
 
-**Helix** is a small Python-shaped kernel DSL whose functions carry Rattle-style `@requires` / `@ensures` contracts that are always **checked at run time** and additionally **statically discharged where an SMT solver can** — every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
+**Helix** is a small Python-shaped kernel DSL whose functions carry `@requires` / `@ensures` contracts that are always **checked at run time** and additionally **statically discharged where an SMT solver can** — every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
 
 This is **stage 1** of the Nodus roadmap (see the design study): the evaluator is the executable specification, the VM is its compiled twin, and contracts are the verification floor. Static discharge (Z3), a machine-checked VM refinement, and codegen are explicitly *later stages* — see [What this is not](#what-this-is-not).
 
@@ -97,7 +97,7 @@ Everything else follows Python semantics: `/` always yields a float, `//` floors
 
 ## Contracts
 
-Contracts are expressions attached to a function and evaluated by the runtime — this is the *checked* floor of the verification ladder, the inverse of Rattle (whose contracts are proven and never run).
+Contracts are expressions attached to a function and evaluated by the runtime — this is the *checked* floor of the verification ladder: contracts are enforced when programs run, while the static rungs above it discharge the fragment a solver or proof assistant can settle.
 
 ```helix
 @requires(n == len(xs) and n > 0)
@@ -454,16 +454,6 @@ Verification: the emitted module parses and canonicalizes under LLVM's `mlir-opt
 * **Outside** (rejected with a named reason): scalar/control-flow functions (`clamp`, `bsearch`), integer kernels, user calls, and anything that is not one of the four templates. Contracts are checked host-side by `helix run`, never on the GPU, and are not emitted.
 * **Claim under test** (`gpu/triton_differential.sh`, run on the GPU box): the emitted elementwise kernel's output is **byte-identical** to the Helix VM reference on the same input (IEEE-754 elementwise fp64 ops are exact and deterministic); the emitted reduction kernels are compared with a **tolerance** (max relative error < 1e-12) and are never claimed byte-identical, because GPU tree-reductions reorder floating-point adds. The committed `gpu/emitted/*.py` files are exactly what `helix emit --triton` produces (a test enforces it), and the reference outputs are captured from `helix run --vm` on the same inputs.
 
-## Rattle emission (declared boundary, N3)
-
-`helix emit --rattle <file.hx>` lowers the integer fragment to Rattle dialect-Rust with `@requires`/`@ensures` carried across as Rattle contracts, consuming the same parsed AST as the other two emitters. The emitted file carries its own boundary header, and the structural validator (`validate_rattle`) checks the output before it is printed: boundary header, balanced delimiters, `#[total]` functions, contract blocks, no forbidden constructs (`unsafe`, `axiom`, `sorry`, `proved = False`).
-
-* **Inside** (emitted): integer scalar functions (`i64` parameters and return, straight-line assignment, `if`/`elif`/`else`, `while`, `return`, integer arithmetic/comparisons), with contracts translated to AnTT over ℤ (`==` → `≡`, `!=` → `≢`, `and` → `×`, `or` → `∨`, `not` → `¬`, `implies` → `→`, `//` → `/`); and the five integer list-kernel templates, emitted in the stage-7 handoff's unsigned-integer forms (u16 lanes, u64 accumulators, ℕ specs, `Option<usize>` for bsearch): `sum_list` → `sum`, `dot`, `clamp` (list form), `relu`, `bsearch`. The Helix contracts are matched against the AnTT spec vocabulary (`sum-list`, `dot`, `clamp-list`, `relu-list`, `sorted`, `pointwise-below`) and carried across; a contract outside the vocabulary is rejected, not dropped.
-* **Outside** (rejected with a named reason): floats, strings, bools, globals, user calls, nested lists, mutation of argument lists; and proofs/loop invariants, which are the handoff's hand-written AnTT files (`proofs/Invariants.antt`, `proofs/Lemmas.antt`), not emitted.
-* **Golden check**: the five emitted list-kernel functions are byte-identical to the `#[total]` blocks in the handoff's verified `lib.rt` (committed as `rattle/golden/lib.rt`; a test enforces it). The scalar `inc` maps Helix's i64 to Rattle `i64` (the toy's `u8` is the handoff's narrower choice).
-* **Verification** (`rattle/verify.sh`, run on the box after the Rattle bootstrap): drops `rattle/emitted/kernels.rt` into the handoff's `helixk` crate (specs + proofs unchanged) and runs `bazel build //helix/helixk`, plus a build of the emitted scalar `inc`. The result is reported honestly — a build that leaves open goals is a FAIL, not a pass.
-* **Semantic note**: Helix checks 64-bit overflow at runtime; Rattle demands a static no-overflow proof, so the domain contracts (`pointwise-below`, `length < 2^32`) are load-bearing in the emitted Rattle and must be present in the Helix source.
-
 ## Grammar
 
 Informal EBNF; `+`/`*` are repetition as usual. Indentation defines blocks; tabs in indentation are rejected.
@@ -540,5 +530,5 @@ Out of scope by design, listed here so nobody has to guess:
 * **No ownership system**, no borrow checking, no concurrency.
 * **No package manager, macros, or module system** beyond one file = one module.
 
-The verification boundary is declared honestly, in Rattle's own style: Helix checks contracts when programs run (L1), statically discharges the fragment Z3 can settle (L2), machine-checks the loop-free refinement in Lean (L3), and declares the emitter trust boundary in writing (L4). The full trust base, hole list, and the **never-claim list** live in THREAT_MODEL.md—the never-claims, in short: never say "verified" without a rung label; never claim Python compatibility beyond the documented subset; never claim GPU/throughput leadership; never imply proofs exist where only runtime checks run; never claim the emitted backend is verified.
+The verification boundary is declared honestly: Helix checks contracts when programs run (L1), statically discharges the fragment Z3 can settle (L2), machine-checks the loop-free refinement in Lean (L3), and declares the emitter trust boundary in writing (L4). The full trust base, hole list, and the **never-claim list** live in THREAT_MODEL.md—the never-claims, in short: never say "verified" without a rung label; never claim Python compatibility beyond the documented subset; never claim GPU/throughput leadership; never imply proofs exist where only runtime checks run; never claim the emitted backend is verified.
 

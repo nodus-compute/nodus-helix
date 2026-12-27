@@ -6,7 +6,6 @@ pub mod builtins;
 pub mod compile;
 pub mod dis;
 pub mod emit;
-pub mod emit_rattle;
 pub mod emit_triton;
 pub mod error;
 pub mod interp;

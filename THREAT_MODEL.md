@@ -1,8 +1,7 @@
 # THREAT_MODEL.md — what Helix trusts, checks, and proves
 
-This document follows Rattle's threat-model tradition: state the trust
-base explicitly, enumerate the holes, and keep proven / checked / trusted
-separate. Every verification claim in the README is meant to be traceable
+This document states the trust base explicitly, enumerates the holes,
+and keeps proven / checked / trusted separate. Every verification claim in the README is meant to be traceable
 to a line here. If a claim and this document disagree, this document wins
 and the claim is a bug.
 
@@ -117,10 +116,10 @@ honesty. They are listed so nobody has to rediscover why:
    verified.** No validated formal model of PTX/Triton-IR of usable size
    exists in any production stack; the declared boundary (L4) is the
    honest substitute.
-6. **Never claim Rattle/AnTT-carried proofs.** Rattle is a research
-   preview, x86-64-Linux-only, not maintained; Helix borrows Rattle's
-   *method* (obligations over a defined IR, untrusted prover, trusted
-   checker), not its artifact chain.
+6. **Never claim proofs carried over from an external toolchain.**
+   Helix's proof rungs are its own — the Z3 discharge (L2) and the Lean 4
+   refinement theorem (L3) — and each covers only the fragment it states;
+   no external prover's artifact is imported as evidence.
 7. **Never claim proofs cover the emitted code end to end.** The L3
    theorems cover the loop-free fragment of the *Helix VM*; nothing
    connects them to LLVM, PTX, or silicon.

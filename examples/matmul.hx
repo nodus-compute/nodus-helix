@@ -1,7 +1,7 @@
 # Square matrix multiply on nested lists (row-major: A[r] is row r).
 #
-# The shape contract (requires #3) is what Rattle-style kernel contracts
-# look like: element-wise, over indices and lengths. The ensures clauses
+# The shape contract (requires #3) is what kernel contracts look like:
+# element-wise, over indices and lengths. The ensures clauses
 # restate the definition of matrix multiplication, so any wrong cell value
 # or wrong loop bound violates them.
 
