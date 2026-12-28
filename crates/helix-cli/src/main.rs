@@ -3,7 +3,8 @@
 //! Usage:
 //!   helix run file.hx        run on the tree-walking evaluator
 //!   helix run --vm file.hx   run on the bytecode VM
-//!   helix build file.hx      compile with static discharge (Z3) and report
+//!   helix build file.hx      compile with static discharge (Z3), report, and
+//!                            write a native executable (-o path)
 //!   helix dis file.hx        print the disassembly
 //!
 //! Verification is the compiler's default: `run`, `bench`, and `build` run
@@ -149,13 +150,30 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             Ok(())
         }
         "build" => {
-            let file = match it.next() {
-                Some(f) => f.clone(),
-                None => return Err(CliError::Usage("build: missing file".into())),
-            };
-            if it.next().is_some() {
-                return Err(CliError::Usage("build: expected exactly one file".into()));
+            let mut file: Option<String> = None;
+            let mut out: Option<String> = None;
+            let mut it = it.clone();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "-o" => {
+                        out = Some(
+                            it.next()
+                                .ok_or_else(|| CliError::Usage("build: -o needs a path".into()))?
+                                .to_string(),
+                        )
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(CliError::Usage(format!("unknown flag '{other}' for build")))
+                    }
+                    other => {
+                        if file.is_some() {
+                            return Err(CliError::Usage("build: expected exactly one file".into()));
+                        }
+                        file = Some(other.to_string());
+                    }
+                }
             }
+            let file = file.ok_or_else(|| CliError::Usage("build: missing file".into()))?;
             let src = std::fs::read_to_string(&file)
                 .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
             let (program, report, plan, bounds) = compile_checked(&src, &file)?;
@@ -182,7 +200,7 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             );
             let summary = helix_check::module_summary(&report, &plan, &bounds);
             print!("{}", summary.render(&file, &report, &plan));
-            Ok(())
+            build_native(&file, &src, &module, out)
         }
         "verify" => {
             let file = match it.next() {
@@ -364,6 +382,78 @@ fn bounds_plan_for(report: &helix_check::BoundsReport) -> helix_core::BoundsElis
     } else {
         helix_check::bounds_elision(report)
     }
+}
+
+/// C1: produce a native executable for `file`. The executable embeds the
+/// program source and the Helix runtime (VM + Cranelift native codegen); at
+/// startup the eligible functions are compiled to native code and the rest
+/// run in the embedded VM, with contracts checked at call boundaries. The
+/// build output labels the native/VM split.
+fn build_native(
+    file: &str,
+    src: &str,
+    module: &helix_core::compile::CompiledModule,
+    out: Option<String>,
+) -> Result<(), CliError> {
+    let plan = helix_core::native::plan(module);
+    let native: Vec<&str> = plan.iter().filter(|(_, n)| *n).map(|(s, _)| s.as_str()).collect();
+    let vm: Vec<&str> = plan.iter().filter(|(_, n)| !*n).map(|(s, _)| s.as_str()).collect();
+    let out_path = out.unwrap_or_else(|| {
+        std::path::Path::new(file)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("a.out")
+            .to_string()
+    });
+    let cache = std::env::var_os("HELIX_AOT_DIR")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache/helix-aot")))
+        .ok_or_else(|| CliError::Io("build: cannot locate a cache directory (set HELIX_AOT_DIR)".into()))?;
+    let shim_dir = cache.join("shim");
+    let target_dir = cache.join("target");
+    std::fs::create_dir_all(shim_dir.join("src"))
+        .map_err(|e| CliError::Io(format!("build: cannot create {}: {e}", shim_dir.display())))?;
+    let core_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../helix-core");
+    let cargo_toml = format!(
+        "[package]\nname = \"helix-aot-shim\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nhelix-core = {{ path = {:?} }}\n\n[profile.release]\nopt-level = 3\n",
+        core_path.to_string_lossy()
+    );
+    std::fs::write(shim_dir.join("Cargo.toml"), cargo_toml)
+        .map_err(|e| CliError::Io(format!("build: cannot write shim manifest: {e}")))?;
+    let main_rs = format!(
+        "use std::cell::RefCell;\nuse std::rc::Rc;\n\nconst SRC: &str = {src:?};\nconst FILE: &str = {file:?};\n\nfn main() {{\n    let sink: helix_core::interp::SharedSink = Rc::new(RefCell::new(|s: &str| {{\n        use std::io::Write;\n        let _ = std::io::stdout().write_all(s.as_bytes());\n    }}));\n    match helix_core::run_source(SRC, FILE, helix_core::Backend::Vm, helix_core::Limits::default(), sink) {{\n        Ok(()) => {{}}\n        Err(e) => {{\n            use std::io::Write;\n            let _ = std::io::stdout().flush();\n            eprintln!(\"{{}}\", helix_core::error::render_error_full(&e, SRC, FILE));\n            std::process::exit(1);\n        }}\n    }}\n}}\n"
+    );
+    std::fs::write(shim_dir.join("src/main.rs"), main_rs)
+        .map_err(|e| CliError::Io(format!("build: cannot write shim source: {e}")))?;
+    let status = std::process::Command::new("cargo")
+        .arg("build")
+        .arg("--release")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(shim_dir.join("Cargo.toml"))
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .status()
+        .map_err(|e| CliError::Io(format!("build: cannot run cargo: {e}")))?;
+    if !status.success() {
+        return Err(CliError::Io("build: shim compilation failed".into()));
+    }
+    let built = target_dir.join("release").join("helix-aot-shim");
+    std::fs::copy(&built, &out_path)
+        .map_err(|e| CliError::Io(format!("build: cannot write {out_path}: {e}")))?;
+    println!(
+        "helix build: wrote {out_path} — native executable (embedded Helix runtime: {} of {} functions run as native Cranelift code, {} in the embedded VM; contracts checked at call boundaries)",
+        native.len(),
+        plan.len(),
+        vm.len()
+    );
+    if !native.is_empty() {
+        println!("helix build: native functions: {}", native.join(", "));
+    }
+    if !vm.is_empty() {
+        println!("helix build: VM functions: {}", vm.join(", "));
+    }
+    Ok(())
 }
 
 fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {

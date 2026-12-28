@@ -228,6 +228,19 @@ pub fn lookup(proto: &FnProto, module: &crate::compile::CompiledModule) -> Optio
     *proto.native.get_or_init(|| compile_function(proto, module, idx))
 }
 
+/// Per-function native plan for a compiled module: `(name, native)` in
+/// definition order. A function is native when it is in the eligible subset
+/// (arithmetic kernel fragment, no globals/strings/prints, callees resolve to
+/// native targets). Used by `helix build` to label the native/VM split.
+pub fn plan(module: &crate::compile::CompiledModule) -> Vec<(String, bool)> {
+    module
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(idx, proto)| (proto.name.clone(), eligible(proto, module, idx)))
+        .collect()
+}
+
 fn native_disabled() -> bool {
     static DISABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *DISABLED.get_or_init(|| std::env::var_os("HELIX_NO_NATIVE").is_some())
