@@ -100,6 +100,11 @@ without a label is treated as L0.
     are checked at runtime, or elided only when VERIFIED and total) and the
     path condition at the site; the differential corpus (with and without
     the plan) is the guard, and the honesty gate refuses unbacked elisions.
+    R3 adds a proof-carrying artifact: `helix build` writes a manifest
+    (`<binary>.manifest.json`) citing the discharge cache key and source
+    SHA-256 for every elided check, and `helix verify --manifest` re-derives
+    it from the source and rejects any mismatch. The manifest records what
+    was proven and by which verdict; it does not make the solver sound.
 13. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

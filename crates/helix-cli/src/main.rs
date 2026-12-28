@@ -200,20 +200,50 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             );
             let summary = helix_check::module_summary(&report, &plan, &bounds);
             print!("{}", summary.render(&file, &report, &plan));
-            build_native(&file, &src, &module, out)
+            let native_plan = helix_core::native::plan(&module);
+            let out_path = build_native(&file, &src, &module, &native_plan, out)?;
+            let manifest = helix_check::manifest::build_manifest(
+                &file, &src, &report, &plan, &bounds, &native_plan,
+            );
+            let manifest_path = format!("{out_path}.manifest.json");
+            std::fs::write(&manifest_path, &manifest)
+                .map_err(|e| CliError::Io(format!("build: cannot write {manifest_path}: {e}")))?;
+            println!(
+                "helix build: wrote {manifest_path} — verification manifest ({} clauses, {} bounds sites, discharge key {})",
+                plan.len(),
+                bounds.total(),
+                helix_check::manifest::discharge_key(&src)
+            );
+            Ok(())
         }
         "verify" => {
-            let file = match it.next() {
-                Some(f) => f.clone(),
-                None => return Err(CliError::Usage("verify: missing file".into())),
-            };
-            if it.next().is_some() {
-                return Err(CliError::Usage("verify: expected exactly one file".into()));
+            let mut file: Option<String> = None;
+            let mut manifest: Option<String> = None;
+            let mut it = it.clone();
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--manifest" => {
+                        manifest = Some(
+                            it.next()
+                                .ok_or_else(|| CliError::Usage("verify: --manifest needs a path".into()))?
+                                .to_string(),
+                        )
+                    }
+                    other if other.starts_with('-') => {
+                        return Err(CliError::Usage(format!("unknown flag '{other}' for verify")))
+                    }
+                    other => {
+                        if file.is_some() {
+                            return Err(CliError::Usage("verify: expected exactly one file".into()));
+                        }
+                        file = Some(other.to_string());
+                    }
+                }
             }
+            let file = file.ok_or_else(|| CliError::Usage("verify: missing file".into()))?;
             let src = std::fs::read_to_string(&file)
                 .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
             let (program, report, plan, bounds) = compile_checked(&src, &file)?;
-            let _ = program;
             let bounds_plan = bounds_plan_for(&bounds);
             let summary = helix_check::module_summary(&report, &plan, &bounds);
             print!("{}", summary.render(&file, &report, &plan));
@@ -221,6 +251,42 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             print!("{}", helix_check::render_compile_log(&report, &src, &plan));
             print!("{}", bounds.render());
             let _ = bounds_plan;
+            if let Some(mpath) = manifest {
+                // R3: re-derive the manifest from the source (fresh check,
+                // bypassing the discharge cache) and compare it with the
+                // manifest that travelled with the build.
+                let expected = std::fs::read_to_string(&mpath)
+                    .map_err(|e| CliError::Io(format!("verify: cannot read {mpath}: {e}")))?;
+                let fresh_report = helix_check::check_program(&program, &src);
+                let fresh_bounds = helix_check::discharge_bounds(&program, &src);
+                let fresh_plan = helix_check::verified_clauses(&fresh_report);
+                let module = helix_core::compile::compile_with_plans(
+                    &program,
+                    &src,
+                    &fresh_plan,
+                    &bounds_plan_for(&fresh_bounds),
+                );
+                let native_plan = helix_core::native::plan(&module);
+                let derived = helix_check::manifest::build_manifest(
+                    &file,
+                    &src,
+                    &fresh_report,
+                    &fresh_plan,
+                    &fresh_bounds,
+                    &native_plan,
+                );
+                match helix_check::manifest::compare_manifest(&expected, &derived) {
+                    Ok(()) => println!(
+                        "helix verify: manifest {mpath} matches the re-derived verification (discharge key {})",
+                        helix_check::manifest::discharge_key(&src)
+                    ),
+                    Err(diff) => {
+                        eprintln!("helix verify: manifest {mpath} does NOT match the re-derived verification");
+                        eprintln!("{diff}");
+                        return Err(CliError::Io("verify: manifest mismatch".into()));
+                    }
+                }
+            }
             Ok(())
         }
         "check" => {
@@ -393,9 +459,10 @@ fn build_native(
     file: &str,
     src: &str,
     module: &helix_core::compile::CompiledModule,
+    native_plan: &[(String, bool)],
     out: Option<String>,
-) -> Result<(), CliError> {
-    let plan = helix_core::native::plan(module);
+) -> Result<String, CliError> {
+    let plan = native_plan;
     let native: Vec<&str> = plan.iter().filter(|(_, n)| *n).map(|(s, _)| s.as_str()).collect();
     let vm: Vec<&str> = plan.iter().filter(|(_, n)| !*n).map(|(s, _)| s.as_str()).collect();
     let out_path = out.unwrap_or_else(|| {
@@ -453,7 +520,7 @@ fn build_native(
     if !vm.is_empty() {
         println!("helix build: VM functions: {}", vm.join(", "));
     }
-    Ok(())
+    Ok(out_path)
 }
 
 fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {

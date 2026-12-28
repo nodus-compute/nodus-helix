@@ -33,6 +33,8 @@ use std::fmt::Write as _;
 use z3::ast::{Ast as _, Bool as ZBool, Int as ZInt, Real as ZReal};
 use z3::{Config, Context, SatResult, Solver};
 
+pub mod manifest;
+
 // ---------------------------------------------------------------------------
 // Public report types
 // ---------------------------------------------------------------------------
@@ -4253,7 +4255,7 @@ fn check_bounds_site(session: &mut Session, obj: &Expr, index: &Expr) -> (bool, 
 
 /// Version tag mixed into the cache key: any change to the checker's
 /// analysis (or the Z3 crate it links) must invalidate cached verdicts.
-const CACHE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+z3-0.12");
+pub(crate) const CACHE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+z3-0.12");
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -4267,7 +4269,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 /// Cache key: the exact source text plus the checker and Z3 versions. The
 /// source determines the contract IR, the body walk, and the module's call
 /// sites/facts, so any byte change invalidates the whole file's entry.
-fn cache_key(src: &str) -> u64 {
+pub(crate) fn cache_key(src: &str) -> u64 {
     let mut buf = Vec::with_capacity(src.len() + 64);
     buf.extend_from_slice(b"helix-discharge\0");
     buf.extend_from_slice(CACHE_VERSION.as_bytes());

@@ -410,7 +410,7 @@ Three additions in one stage:
 
 ### Spec-level programs (T2): the whole-module verification report
 
-Verification is reported for the whole file, not just clause by clause. `helix verify <file.hx>` is the single human-facing command: it prints the per-file summary (functions, clauses, rungs, elided checks, coverage %) followed by the per-clause detail and the bounds report. `helix build` prints the same summary after its build line.
+Verification is reported for the whole file, not just clause by clause. `helix verify <file.hx>` is the single human-facing command: it prints the per-file summary (functions, clauses, rungs, elided checks, coverage %) followed by the per-clause detail and the bounds report. `helix build` prints the same summary after its build line and writes a **verification manifest** (`<binary>.manifest.json`, R3) next to the binary: a machine-readable JSON document listing every function, clause, rung, elided check, and bounds site with its exact backing evidence — the discharge cache key that identifies the unsat verdict, and the Lean lemma name (`vm_refines_eval_bounded`) where the machine-checked refinement covers the fragment. `helix verify <file.hx> --manifest <path>` re-derives the manifest from the source (fresh check, bypassing the discharge cache) and compares it byte for byte; a tampered manifest is rejected with the first differing line.
 
 ```text
 Helix verification report — examples/dot.hx
