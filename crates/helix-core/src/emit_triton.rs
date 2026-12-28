@@ -637,30 +637,39 @@ fn emit_elementwise(name: &str, _input: &str, _n: &str, expr: &str) -> String {
     let k = format!(
         "@triton.jit\ndef {name}_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    mask = offs < n\n    x = tl.load(x_ptr + offs, mask=mask, other=0.0)\n    y = {expr}\n    tl.store(out_ptr + offs, y, mask=mask)\n"
     );
-    let body = format!("    xs = data\n    x = torch.tensor(xs, dtype=torch.float64, device=\"cuda\")\n    out = torch.empty_like(x)\n    n = x.numel()\n    grid = (triton.cdiv(n, 1024),)\n    {name}_kernel[grid](x, out, n, BLOCK=1024)\n    print(helix_repr(out.cpu().tolist()))\n    return 0");
+    let body = format!("    xs = data\n    x = torch.tensor(xs, dtype=torch.float64, device=\"cuda\")\n    out = torch.empty_like(x)\n    n = x.numel()\n    grid = (triton.cdiv(n, 1024),)\n    {name}_kernel[grid](x, out, n, BLOCK=1024, num_warps=4)\n    print(helix_repr(out.cpu().tolist()))\n    return 0");
     format!("{k}{}", driver_tail(name, &body))
 }
 
 fn emit_dot(name: &str, _a: &str, _b: &str, _n: &str) -> String {
+    // C4: tiled reduction template — BLOCK=1024 elements per tile, a loop
+    // over tiles accumulating into a vector, one final tl.sum. num_warps=4
+    // matches the 1024-element tile (4 warps x 256 lanes).
     let k = format!(
-        "@triton.jit\ndef {name}_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    offs = tl.arange(0, BLOCK)\n    mask = offs < n\n    a = tl.load(a_ptr + offs, mask=mask, other=0.0)\n    b = tl.load(b_ptr + offs, mask=mask, other=0.0)\n    partial = tl.sum(a * b, axis=0)\n    tl.store(out_ptr, partial)\n"
+        "@triton.jit\ndef {name}_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    offs = tl.arange(0, BLOCK)\n    acc = tl.zeros((BLOCK,), dtype=tl.float64)\n    for start in range(0, n, BLOCK):\n        idx = start + offs\n        mask = idx < n\n        a = tl.load(a_ptr + idx, mask=mask, other=0.0)\n        b = tl.load(b_ptr + idx, mask=mask, other=0.0)\n        acc += a * b\n    partial = tl.sum(acc, axis=0)\n    tl.store(out_ptr, partial)\n"
     );
-    let body = format!("    a_list, b_list = data\n    a = torch.tensor(a_list, dtype=torch.float64, device=\"cuda\")\n    b = torch.tensor(b_list, dtype=torch.float64, device=\"cuda\")\n    n = a.numel()\n    out = torch.empty(1, dtype=torch.float64, device=\"cuda\")\n    block = triton.next_power_of_2(n)\n    {name}_kernel[(1,)](a, b, out, n, BLOCK=block)\n    print(helix_repr(out.cpu().tolist()[0]))\n    return 0");
+    let body = format!("    a_list, b_list = data\n    a = torch.tensor(a_list, dtype=torch.float64, device=\"cuda\")\n    b = torch.tensor(b_list, dtype=torch.float64, device=\"cuda\")\n    n = a.numel()\n    out = torch.empty(1, dtype=torch.float64, device=\"cuda\")\n    {name}_kernel[(1,)](a, b, out, n, BLOCK=1024, num_warps=4)\n    print(helix_repr(out.cpu().tolist()[0]))\n    return 0");
     format!("{k}{}", driver_tail(name, &body))
 }
 
 fn emit_softmax(name: &str, _xs: &str, _n: &str) -> String {
+    // C4: one-block softmax template sized to the input (BLOCK =
+    // next_power_of_2(n)), num_warps=4 for blocks up to 4096.
     let k = format!(
         "@triton.jit\ndef {name}_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    offs = tl.arange(0, BLOCK)\n    mask = offs < n\n    x = tl.load(x_ptr + offs, mask=mask, other=-float(\"inf\"))\n    m = tl.max(x, axis=0)\n    e = tl.exp(x - m)\n    s = tl.sum(tl.where(mask, e, 0.0), axis=0)\n    y = e / s\n    tl.store(out_ptr + offs, y, mask=mask)\n"
     );
-    let body = format!("    xs = data\n    x = torch.tensor(xs, dtype=torch.float64, device=\"cuda\")\n    out = torch.empty_like(x)\n    n = x.numel()\n    block = triton.next_power_of_2(n)\n    {name}_kernel[(1,)](x, out, n, BLOCK=block)\n    print(helix_repr(out.cpu().tolist()))\n    return 0");
+    let body = format!("    xs = data\n    x = torch.tensor(xs, dtype=torch.float64, device=\"cuda\")\n    out = torch.empty_like(x)\n    n = x.numel()\n    block = triton.next_power_of_2(n)\n    warps = 4 if block <= 4096 else 8\n    {name}_kernel[(1,)](x, out, n, BLOCK=block, num_warps=warps)\n    print(helix_repr(out.cpu().tolist()))\n    return 0");
     format!("{k}{}", driver_tail(name, &body))
 }
 
 fn emit_matmul(name: &str, _a: &str, _b: &str, _n: &str) -> String {
+    // C4: tiled 2D matmul template — BLOCK_M=32, BLOCK_N=32, BLOCK_K=16,
+    // num_warps=4; the k-loop steps by BLOCK_K with masked 2D loads and
+    // accumulates the outer-product sum (tl.dot does not accept fp64 in
+    // Triton 3.3, so the tile product is a broadcast multiply + sum).
     let k = format!(
-        "@triton.jit\ndef {name}_kernel(a_ptr, b_ptr, c_ptr, n, BLOCK: tl.constexpr):\n    pid_r = tl.program_id(0)\n    pid_c = tl.program_id(1)\n    offs_r = pid_r * BLOCK + tl.arange(0, BLOCK)\n    offs_c = pid_c * BLOCK + tl.arange(0, BLOCK)\n    acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float64)\n    for k in range(0, n):\n        a = tl.load(a_ptr + offs_r[:, None] * n + k, mask=offs_r[:, None] < n, other=0.0)\n        b = tl.load(b_ptr + k * n + offs_c[None, :], mask=offs_c[None, :] < n, other=0.0)\n        acc += a * b\n    tl.store(c_ptr + offs_r[:, None] * n + offs_c[None, :], acc, mask=(offs_r[:, None] < n) & (offs_c[None, :] < n))\n"
+        "@triton.jit\ndef {name}_kernel(a_ptr, b_ptr, c_ptr, n, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):\n    pid_m = tl.program_id(0)\n    pid_n = tl.program_id(1)\n    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)\n    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)\n    offs_k = tl.arange(0, BLOCK_K)\n    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float64)\n    for k0 in range(0, n, BLOCK_K):\n        k = k0 + offs_k\n        a = tl.load(a_ptr + offs_m[:, None] * n + k[None, :], mask=(offs_m[:, None] < n) & (k[None, :] < n), other=0.0)\n        b = tl.load(b_ptr + k[:, None] * n + offs_n[None, :], mask=(k[:, None] < n) & (offs_n[None, :] < n), other=0.0)\n        acc += tl.sum(a[:, :, None] * b[None, :, :], axis=1)\n    tl.store(c_ptr + offs_m[:, None] * n + offs_n[None, :], acc, mask=(offs_m[:, None] < n) & (offs_n[None, :] < n))\n"
     );
-    let body = format!("    a_list, b_list = data\n    a = torch.tensor(a_list, dtype=torch.float64, device=\"cuda\")\n    b = torch.tensor(b_list, dtype=torch.float64, device=\"cuda\")\n    n = a.shape[0]\n    c = torch.empty((n, n), dtype=torch.float64, device=\"cuda\")\n    block = 16\n    grid = (triton.cdiv(n, block), triton.cdiv(n, block))\n    {name}_kernel[grid](a, b, c, n, BLOCK=block)\n    print(helix_repr(c.cpu().tolist()))\n    return 0");
+    let body = format!("    a_list, b_list = data\n    a = torch.tensor(a_list, dtype=torch.float64, device=\"cuda\")\n    b = torch.tensor(b_list, dtype=torch.float64, device=\"cuda\")\n    n = a.shape[0]\n    c = torch.empty((n, n), dtype=torch.float64, device=\"cuda\")\n    grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))\n    {name}_kernel[grid](a, b, c, n, BLOCK_M=32, BLOCK_N=32, BLOCK_K=16, num_warps=4)\n    print(helix_repr(c.cpu().tolist()))\n    return 0");
     format!("{k}{}", driver_tail(name, &body))
 }

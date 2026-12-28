@@ -32,6 +32,32 @@ Two differentials live here:
 The VM reference outputs are committed (`gpu/reference/`), so the GPU-side
 check is independent of where Helix itself runs.
 
+## C4 — improved templates and the differential result
+
+The emitted templates now carry tile sizes and launch hints: elementwise
+`BLOCK=1024, num_warps=4`; dot is a tiled reduction (`BLOCK=1024`, loop
+over tiles, one final `tl.sum`, `num_warps=4`); softmax is one block sized
+`next_power_of_2(n)` with `num_warps=4` (8 above 4096); matmul is a tiled
+2D kernel (`BLOCK_M=32, BLOCK_N=32, BLOCK_K=16, num_warps=4`) with masked
+2D loads and an outer-product accumulate (`tl.sum(a[:, :, None] *
+b[None, :, :], axis=1)`; Triton 3.3's `tl.dot` rejects fp64, so the tile
+product is a broadcast multiply + sum).
+
+Differential run on the RTX A6000 box (68.209.107.211, torch 2.7.0,
+triton 3.3.0, CUDA 12.8), `bash gpu/triton_differential.sh`:
+
+| kernel | case | result |
+|---|---|---|
+| relu | fixed / random | BYTE-IDENTICAL / BYTE-IDENTICAL |
+| dot | fixed / random | TOLERANCE-AGREE, max rel error 0.000e+00 / 1.787e-15 |
+| softmax | fixed / random | TOLERANCE-AGREE, max rel error 2.164e-16 / 4.039e-16 |
+| matmul | fixed / random | TOLERANCE-AGREE, max rel error 0.000e+00 / 8.723e-14 |
+
+`TRITON DIFFERENTIAL: PASS — elementwise byte-identical; reductions agree
+within 1e-12 relative error`. The first attempt used `tl.dot` for matmul
+and failed on the box with `Unsupported lhs dtype fp64`; the template was
+changed to the broadcast multiply + sum and the differential re-run.
+
 ## Run (on the GPU box, from the repo root)
 
 ```console

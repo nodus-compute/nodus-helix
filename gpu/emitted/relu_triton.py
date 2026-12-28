@@ -46,7 +46,7 @@ def main():
     out = torch.empty_like(x)
     n = x.numel()
     grid = (triton.cdiv(n, 1024),)
-    relu_kernel[grid](x, out, n, BLOCK=1024)
+    relu_kernel[grid](x, out, n, BLOCK=1024, num_warps=4)
     print(helix_repr(out.cpu().tolist()))
     return 0
 

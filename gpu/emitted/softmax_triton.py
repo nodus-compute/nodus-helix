@@ -48,7 +48,8 @@ def main():
     out = torch.empty_like(x)
     n = x.numel()
     block = triton.next_power_of_2(n)
-    softmax_kernel[(1,)](x, out, n, BLOCK=block)
+    warps = 4 if block <= 4096 else 8
+    softmax_kernel[(1,)](x, out, n, BLOCK=block, num_warps=warps)
     print(helix_repr(out.cpu().tolist()))
     return 0
 

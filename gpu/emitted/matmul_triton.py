@@ -17,17 +17,19 @@ import triton
 import triton.language as tl
 
 @triton.jit
-def matmul_kernel(a_ptr, b_ptr, c_ptr, n, BLOCK: tl.constexpr):
-    pid_r = tl.program_id(0)
-    pid_c = tl.program_id(1)
-    offs_r = pid_r * BLOCK + tl.arange(0, BLOCK)
-    offs_c = pid_c * BLOCK + tl.arange(0, BLOCK)
-    acc = tl.zeros((BLOCK, BLOCK), dtype=tl.float64)
-    for k in range(0, n):
-        a = tl.load(a_ptr + offs_r[:, None] * n + k, mask=offs_r[:, None] < n, other=0.0)
-        b = tl.load(b_ptr + k * n + offs_c[None, :], mask=offs_c[None, :] < n, other=0.0)
-        acc += a * b
-    tl.store(c_ptr + offs_r[:, None] * n + offs_c[None, :], acc, mask=(offs_r[:, None] < n) & (offs_c[None, :] < n))
+def matmul_kernel(a_ptr, b_ptr, c_ptr, n, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
+    pid_m = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    offs_k = tl.arange(0, BLOCK_K)
+    acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float64)
+    for k0 in range(0, n, BLOCK_K):
+        k = k0 + offs_k
+        a = tl.load(a_ptr + offs_m[:, None] * n + k[None, :], mask=(offs_m[:, None] < n) & (k[None, :] < n), other=0.0)
+        b = tl.load(b_ptr + k[:, None] * n + offs_n[None, :], mask=(k[:, None] < n) & (offs_n[None, :] < n), other=0.0)
+        acc += tl.sum(a[:, :, None] * b[None, :, :], axis=1)
+    tl.store(c_ptr + offs_m[:, None] * n + offs_n[None, :], acc, mask=(offs_m[:, None] < n) & (offs_n[None, :] < n))
 
 
 def helix_repr(v):
@@ -50,9 +52,8 @@ def main():
     b = torch.tensor(b_list, dtype=torch.float64, device="cuda")
     n = a.shape[0]
     c = torch.empty((n, n), dtype=torch.float64, device="cuda")
-    block = 16
-    grid = (triton.cdiv(n, block), triton.cdiv(n, block))
-    matmul_kernel[grid](a, b, c, n, BLOCK=block)
+    grid = (triton.cdiv(n, 32), triton.cdiv(n, 32))
+    matmul_kernel[grid](a, b, c, n, BLOCK_M=32, BLOCK_N=32, BLOCK_K=16, num_warps=4)
     print(helix_repr(c.cpu().tolist()))
     return 0
 
