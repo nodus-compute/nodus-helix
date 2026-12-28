@@ -11,5 +11,6 @@ path = "src/main.rs"
 
 [dependencies]
 libc = "0.2"
+rustyline = "19"
 helix-core = { path = "../helix-core" }
 helix-check = { path = "../helix-check" }

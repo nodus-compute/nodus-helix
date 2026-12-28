@@ -875,6 +875,18 @@ Line continuations inside `(...)` and `[...]` work as in Python; comments (`#`) 
 * **Comments and blank lines.** Full-line and trailing comments are preserved (trailing comments normalized to two spaces before `#`); runs of blank lines collapse to one; a comment inside a bracket continuation is kept and moved above the logical line.
 * **Idempotent and semantics-preserving.** Formatting twice is a no-op, and formatting never changes what a program does: `crates/helix-core/tests/fmt.rs` formats every program in the differential corpus and every example and asserts byte-identical stdout and error renderings on both backends; programs that do not parse are refused with the normal syntax diagnostic (exit 2). CLI tests in `crates/helix-cli/tests/fmt.rs` cover in-place formatting, `--check`, `--stdout`, and refusal.
 
+### `helix repl` (G3)
+
+`helix repl` is an interactive read-eval-print loop over the same tree-walking evaluator as `helix run`:
+
+* **Values and state.** A top-level expression prints its value (`1 + 2` → `3`, `xs` → `[1.0, 2.0, 3.0]`); statements run for effect; assignments, globals, and `def`s persist across inputs, and a redefinition replaces the earlier one.
+* **Live contract checking.** Every call checks its `requires`/`ensures` clauses at runtime (the REPL keeps all runtime checks; nothing is elided), and a violation is rendered with the normal `error[contract-violation]` diagnostic and the failing clause, then the session continues.
+* **Verification status per definition.** When a `def` is entered, the static discharge pass runs over the whole session so far and prints the function's clause rungs, e.g. `total: requires #1 CHECKED (no call sites in module; runtime-checked); ensures #1 VERIFIED` or `f: no contracts (unchecked)`.
+* **Multiline input.** A block (`def`/`if`/`while`/`else`/`elif`, or a contract clause block starting with `@`) continues until a blank line; an open bracket or string continues onto the next line; the prompt changes to `...> ` while a continuation is pending.
+* **Editing and history.** On a terminal the REPL uses `rustyline` (arrow-key editing, history, Ctrl-C to drop the current input, Ctrl-D to leave); when stdin is piped it reads plain lines with the same multiline rules, so the REPL is scriptable and tested that way.
+* **Errors never end the session.** Syntax, name, type, bounds, zero-division, and contract errors are rendered and the loop continues. `:help`, `:clear` (forget definitions and globals), and `:quit`/`:exit` are the session commands.
+* **Tests.** `crates/helix-cli/src/repl.rs` unit tests (8: values, multiline, live contracts and status, verified status, error survival, redefinition/clear, quit, multiline detection) and `crates/helix-cli/tests/repl.rs` (5 subprocess tests over piped stdin).
+
 ## Semantics notes
 
 * **List comprehensions** (`[e for x in it if c]`, stage N4): one `for` clause and an optional `if` filter; the iterable must be a list (`error[type]: list comprehension expects a list, got <type>`), the filter must be a bool, the loop variable is scoped to the comprehension (it shadows an outer binding inside only and does not leak), and the result is a new list. The normative desugaring and the full spec live in `docs/list-comprehensions.md`; multiple `for` clauses and `if` without `for` are syntax errors. A comprehension-returning function compiles to native code when its body fits the native instruction set (G1: `AssertList`/`AssertInt` are native-eligible), and its length contract `@ensures(len(result) == len([x for x in xs if c]))` discharges against the comprehension's own counting loop.

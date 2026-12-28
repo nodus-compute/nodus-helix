@@ -17,6 +17,7 @@
 //! 2 syntax error, 64 usage error.
 
 mod bench;
+mod repl;
 
 use helix_core::emit::EmitError;
 use helix_core::{run_program_ast_with_plans, Backend, Limits};
@@ -92,6 +93,9 @@ const USAGE: &str = "usage:
                                 elided checks, coverage %) + per-clause detail
   helix check [--json] <file.hx>  explicit static discharge report (Z3):
                                 VERIFIED / CHECKED / UNSUPPORTED
+  helix repl                    interactive read-eval-print: the same evaluator
+                                with live contract checks, verification status
+                                per definition, multiline input, history
   helix fmt [--check] <file.hx> format the source in place (canonical spacing,
                                 4-space indent, width 100, contract clauses
                                 above their def); --check exits 1 if the file
@@ -333,6 +337,12 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 print!("{}", report.render(&src));
             }
             Ok(())
+        }
+        "repl" => {
+            if it.next().is_some() {
+                return Err(CliError::Usage("repl: takes no arguments".into()));
+            }
+            repl::run_repl().map_err(CliError::Io)
         }
         "fmt" => {
             let mut check = false;
