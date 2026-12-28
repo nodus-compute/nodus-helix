@@ -13,12 +13,17 @@ def softmax(xs, n):
     while i < n:
         s = s + exp(xs[i] - m)
         i = i + 1
-    out = [0.0] * n
+    out = zeros(n)
     i = 0
     while i < n:
         out[i] = exp(xs[i] - m) / s
         i = i + 1
     return out
 
-xs = [1.0, 2.0, 3.0, 4.0]
+xs_data = [1.0, 2.0, 3.0, 4.0]
+xs = zeros(len(xs_data))
+i = 0
+while i < len(xs_data):
+    xs[i] = xs_data[i]
+    i = i + 1
 print(softmax(xs, len(xs)))

@@ -8,12 +8,19 @@ Two differentials live here:
   VM). Status: RUN — PASSED on the RTX A6000 box (2026-12-27), fixed input
   and a 4096-element seeded-random round both byte-identical.
 * **N2 (emitted code):** `gpu/emitted/{relu,dot,softmax,matmul}_triton.py`
-  are produced by `helix emit --triton examples/<kernel>.hx` (a test enforces
-  they are exactly the emitter's output). `gpu/triton_differential.sh` runs
-  them on the GPU box against the Helix VM references in
+  are produced by `helix emit --triton gpu/array_kernels/<kernel>.hx` (a
+  test enforces they are exactly the emitter's output). `gpu/triton_differential.sh`
+  runs them on the GPU box against the Helix VM references in
   `gpu/reference/*_triton_*.expected`, with inputs from
   `gpu/triton_inputs/` (regenerate with `python3 gpu/gen_triton_inputs.py`,
   seed 20261227).
+* **E1 (array-fed emission):** the emitted kernels take the dense array
+  buffers directly — a contiguous f64 pointer per array plus the length `n`
+  as a kernel arg — matching the D1 representation. The committed emitted
+  files are generated from the array kernels in `gpu/array_kernels/`, and
+  the differential drivers in `gpu/triton_inputs/*.hx` build dense arrays
+  (`zeros(n)`) from the literal inputs (the VM references are unchanged:
+  the array kernels are bit-identical to the list kernels).
 
 ## What is claimed — and what is not
 
