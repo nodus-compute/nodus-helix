@@ -193,6 +193,30 @@ without a label is treated as L0.
     violation; `HELIX_NO_NATIVE=1` disables the whole native path for
     paired A/B.
 
+18. **Integer-reduction reassociation trusts the overflow discharge.**
+    I1b runs a counted integer accumulator loop (`acc = acc + a[i] * b[i]`)
+    with four accumulators only when the same-compile Z3 discharge proves
+    `|acc0| + trip * max|g| <= i64::MAX` under the function's `@requires`
+    facts (element bounds from `forall` facts, trip bound from the loop
+    bound). Integer addition is exact when no partial sum overflows, so
+    the reassociated result is bit-identical to the scalar loop; the
+    honesty gate (`assert_overflow_backed`) refuses any loop not in the
+    discharge report, and unprovable loops stay scalar. The element bound
+    M is derived by interval arithmetic from the `forall` facts and then
+    verified by Z3 (unsat of `|g(k)| > M` over the loop range); the verdict
+    is the solver's. A soundness bug in the discharge (or in the interval
+    bound) would be a wrong answer (a wrapped sum), not a memory-safety
+    bug; the differential corpus (with and without the plan) is the guard.
+    The helper still checks every element is an imm int and bails to the
+    VM on non-int elements or a result outside the imm-int range (the VM
+    boxes large ints or raises the exact overflow error). The default
+    scalar integer path checks overflow with `smul_overflow`/
+    `sadd_overflow` and bails to the VM on overflow or out-of-range
+    results. The default exact elementwise helper (I1a) has no
+    reassociation at all: each element uses the scalar loop's operations
+    and rounding, so it needs no tolerance gate; it bails to the VM on
+    non-array, borrowed, short, non-double-scalar or zero-divisor inputs.
+
 ## What a checked build guarantees — and does not
 
 **Guarantees** (each with its rung):

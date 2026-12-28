@@ -229,6 +229,10 @@ pub struct FnProto {
     /// Index-expression spans whose bounds check was statically discharged
     /// (V2): the native compiler skips the bounds guard at these sites.
     pub bounds_elided: Vec<Span>,
+    /// Accumulator-assignment spans of counted integer reduction loops whose
+    /// reassociated sum was statically discharged as overflow-free (I1b):
+    /// the native compiler may run those loops with several accumulators.
+    pub overflow_elided: Vec<Span>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -264,6 +268,24 @@ pub fn compile_with_plans(
     verified: &crate::verify::VerifiedClauses,
     bounds: &crate::verify::BoundsElision,
 ) -> CompiledModule {
+    compile_with_all_plans(
+        program,
+        src,
+        verified,
+        bounds,
+        &crate::verify::OverflowElision::new(),
+    )
+}
+
+/// Compile with all three elision plans: VERIFIED contract clauses, discharged
+/// bounds checks, and discharged overflow-free integer reductions (I1b).
+pub fn compile_with_all_plans(
+    program: &Program,
+    src: &str,
+    verified: &crate::verify::VerifiedClauses,
+    bounds: &crate::verify::BoundsElision,
+    overflow: &crate::verify::OverflowElision,
+) -> CompiledModule {
     let mut module = CompiledModule::default();
 
     // Main chunk: top-level statements in order; each `def` emits MakeFunc.
@@ -279,7 +301,7 @@ pub fn compile_with_plans(
     // Compile every top-level function and its contract chunks.
     for stmt in &program.items {
         if let Stmt::Def { func, .. } = stmt {
-            let proto = compile_function(func, src, verified, bounds);
+            let proto = compile_function(func, src, verified, bounds, overflow);
             let idx = module.funcs.len();
             module.func_index.insert(func.name.clone(), idx);
             module.funcs.push(Rc::new(proto));
@@ -295,6 +317,7 @@ fn compile_function(
     src: &str,
     verified: &crate::verify::VerifiedClauses,
     bounds: &crate::verify::BoundsElision,
+    overflow: &crate::verify::OverflowElision,
 ) -> FnProto {
     let nparams = func.params.len() as u16;
     let mut has_ensures = false;
@@ -385,6 +408,12 @@ fn compile_function(
             bounds_elided.push(Span::new(*start, *end));
         }
     }
+    let mut overflow_elided: Vec<Span> = Vec::new();
+    if !overflow.is_empty() {
+        for (start, end) in overflow.iter() {
+            overflow_elided.push(Span::new(*start, *end));
+        }
+    }
     FnProto {
         name: func.name.clone(),
         params: func.params.clone(),
@@ -394,6 +423,7 @@ fn compile_function(
         has_ensures,
         native: std::cell::OnceCell::new(),
         bounds_elided,
+        overflow_elided,
     }
 }
 

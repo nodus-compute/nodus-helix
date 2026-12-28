@@ -343,6 +343,93 @@ pub extern "C" fn helix_rt_axpy_loop(
     0
 }
 
+/// I1b: vectorized counted integer axpy loop. Runs
+/// `while i < n: acc = acc + a[i] * b[i]; i = i + 1` over two lists of
+/// imm ints with four independent accumulators. Integer addition is exact
+/// when no partial sum overflows, and the overflow discharge proves
+/// `|acc0| + trip * max|g| <= i64::MAX` for this site, so every partial sum
+/// in the reassociated order fits in i64 and the result is bit-identical to
+/// the scalar loop. Wrapping arithmetic is used because the proof makes
+/// overflow impossible; the helper still checks that every element is an
+/// imm int and that the result fits the imm-int range (bails otherwise, so
+/// the VM boxes large ints or raises the exact error). Writes the new acc
+/// bits and i bits to `out[0..2]`. Returns 0 on success; 1 on bail.
+#[no_mangle]
+pub extern "C" fn helix_rt_axpy_loop_int(
+    acc: u64,
+    a: u64,
+    ia: u64,
+    b: u64,
+    ib: u64,
+    n: u64,
+    out: *mut u64,
+) -> u64 {
+    let Some(i0) = value::bits_as_i64(ia) else { return 1 };
+    let Some(i1) = value::bits_as_i64(ib) else { return 1 };
+    let Some(nn) = value::bits_as_i64(n) else { return 1 };
+    if i0 != i1 || i0 < 0 || nn < i0 {
+        return 1;
+    }
+    if !value::bits_is_handle(a) || !value::bits_is_handle(b) {
+        return 1;
+    }
+    let is_imm = |x: u64| (x & (value::BITS_BAND | value::BITS_NONINT)) == value::BITS_BAND;
+    if !is_imm(acc) {
+        return 1;
+    }
+    let acc0 = (((acc & INT_PAYLOAD) << 17) as i64) >> 17;
+    let cell_a = unsafe { &*((a & INT_PAYLOAD) as *const value::HeapCell) };
+    let cell_b = unsafe { &*((b & INT_PAYLOAD) as *const value::HeapCell) };
+    let (value::HeapCell::List(la), value::HeapCell::List(lb)) = (cell_a, cell_b) else {
+        return 1;
+    };
+    if la.borrow.get() < 0 || lb.borrow.get() < 0 {
+        return 1;
+    }
+    let (start, end) = (i0 as usize, nn as usize);
+    if end > la.len || end > lb.len {
+        return 1;
+    }
+    let pa = la.ptr;
+    let pb = lb.ptr;
+    for k in start..end {
+        let xa = unsafe { (*pa.add(k)).to_bits() };
+        let xb = unsafe { (*pb.add(k)).to_bits() };
+        if !is_imm(xa) || !is_imm(xb) {
+            return 1;
+        }
+    }
+    let elem = |p: *mut value::Value, k: usize| -> i64 {
+        let bits = unsafe { (*p.add(k)).to_bits() };
+        (((bits & INT_PAYLOAD) << 17) as i64) >> 17
+    };
+    let mut s0 = acc0;
+    let mut s1 = 0i64;
+    let mut s2 = 0i64;
+    let mut s3 = 0i64;
+    let mut k = start;
+    while k + 4 <= end {
+        s0 = s0.wrapping_add(elem(pa, k).wrapping_mul(elem(pb, k)));
+        s1 = s1.wrapping_add(elem(pa, k + 1).wrapping_mul(elem(pb, k + 1)));
+        s2 = s2.wrapping_add(elem(pa, k + 2).wrapping_mul(elem(pb, k + 2)));
+        s3 = s3.wrapping_add(elem(pa, k + 3).wrapping_mul(elem(pb, k + 3)));
+        k += 4;
+    }
+    while k < end {
+        s0 = s0.wrapping_add(elem(pa, k).wrapping_mul(elem(pb, k)));
+        k += 1;
+    }
+    let res = s0.wrapping_add(s1).wrapping_add(s2.wrapping_add(s3));
+    if res < -(1i64 << 46) || res >= (1i64 << 46) {
+        return 1;
+    }
+    unsafe {
+        *out = int_bits(res);
+        *out.add(1) = int_bits(nn);
+    }
+    0
+}
+
 /// D5: canonicalize a double the way `Value::Float` does (a negative NaN
 /// collides with the tag band and becomes +NaN).
 #[inline(always)]
@@ -1369,6 +1456,7 @@ fn compile_main(
     jit_builder.symbol("helix_rt_make_list", helix_rt_make_list as *const u8);
     jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
     jit_builder.symbol("helix_rt_axpy_loop", helix_rt_axpy_loop as *const u8);
+    jit_builder.symbol("helix_rt_axpy_loop_int", helix_rt_axpy_loop_int as *const u8);
     jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
     jit_builder.symbol("helix_rt_ew_array", helix_rt_ew_array as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
@@ -1407,6 +1495,7 @@ fn compile_main(
         make_list: declare("helix_rt_make_list", 2, true)?,
         builtin: declare("helix_rt_builtin", 4, true)?,
         axpy_loop: declare("helix_rt_axpy_loop", 7, true)?,
+        axpy_loop_int: declare("helix_rt_axpy_loop_int", 7, true)?,
         relu_array: declare("helix_rt_relu_array", 5, true)?,
         ew_array: declare("helix_rt_ew_array", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
@@ -1499,6 +1588,7 @@ fn compile_main(
         blocks: blocks.clone(),
         chunk,
         bounds_elided: &[],
+        overflow_elided: &[],
         bounds_elided_count: 0,
         sink_ptr,
         max_steps,
@@ -1920,6 +2010,7 @@ struct Helpers {
     make_list: FuncId,
     builtin: FuncId,
     axpy_loop: FuncId,
+    axpy_loop_int: FuncId,
     relu_array: FuncId,
     ew_array: FuncId,
     matmul_array: FuncId,
@@ -1951,6 +2042,7 @@ struct Emit<'a, 'b, 'c> {
     /// Index-expression spans whose bounds check was statically discharged
     /// (V2): the bounds guard is skipped at exactly these sites.
     bounds_elided: &'b [Span],
+    overflow_elided: &'b [Span],
     bounds_elided_count: usize,
     sink_ptr: CValue,
     max_steps: CValue,
@@ -2020,6 +2112,7 @@ fn compile_into(
     jit_builder.symbol("helix_rt_make_list", helix_rt_make_list as *const u8);
     jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
     jit_builder.symbol("helix_rt_axpy_loop", helix_rt_axpy_loop as *const u8);
+    jit_builder.symbol("helix_rt_axpy_loop_int", helix_rt_axpy_loop_int as *const u8);
     jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
     jit_builder.symbol("helix_rt_ew_array", helix_rt_ew_array as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
@@ -2058,6 +2151,7 @@ fn compile_into(
         make_list: declare("helix_rt_make_list", 2, true)?,
         builtin: declare("helix_rt_builtin", 4, true)?,
         axpy_loop: declare("helix_rt_axpy_loop", 7, true)?,
+        axpy_loop_int: declare("helix_rt_axpy_loop_int", 7, true)?,
         relu_array: declare("helix_rt_relu_array", 5, true)?,
         ew_array: declare("helix_rt_ew_array", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
@@ -2157,6 +2251,7 @@ fn compile_into(
         blocks: blocks.clone(),
         chunk,
         bounds_elided: &proto.bounds_elided,
+        overflow_elided: &proto.overflow_elided,
         bounds_elided_count: 0,
         sink_ptr,
         max_steps,
@@ -2733,6 +2828,55 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.jump_next(next);
             }
             Instr::AxpyStep { acc, a, ia, b, ib, sp } => {
+                // I1b: when the same-compile overflow discharge proved
+                // |acc0| + trip * max|g| <= i64::MAX for this loop, the
+                // reassociated integer sum is exact, so run the whole loop
+                // in the vectorized integer helper. The helper bails on
+                // non-int elements (leaving no writes), and the scalar path
+                // below still handles doubles.
+                if array_helpers_enabled() && self.overflow_elided_at(i) {
+                    if let Some(exit) = self.axpy_vec_pattern(i, ia, ib) {
+                        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+                            eprintln!(
+                                "native: int axpy vectorized loop at {} (overflow discharged)",
+                                i
+                            );
+                        }
+                        let accv = self.slot(acc as usize);
+                        let ao = self.slot(a as usize);
+                        let aiv = self.slot(ia as usize);
+                        let bo = self.slot(b as usize);
+                        let biv = self.slot(ib as usize);
+                        let nv = self.slot(self.axpy_vec_bound(i).unwrap_or(0) as usize);
+                        let r = self.call(
+                            self.helpers.axpy_loop_int,
+                            &[accv, ao, aiv, bo, biv, nv, self.vec_out],
+                        );
+                        let ok = self.b.ins().icmp_imm(IntCC::Equal, r, 0);
+                        let ok_blk = self.b.create_block();
+                        let cont_blk = self.b.create_block();
+                        self.b.ins().brif(ok, ok_blk, &[], cont_blk, &[]);
+                        self.b.switch_to_block(ok_blk);
+                        self.b.seal_block(ok_blk);
+                        let new_acc = self.b.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            self.vec_out,
+                            0,
+                        );
+                        let new_i = self.b.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            self.vec_out,
+                            8,
+                        );
+                        self.set_slot(acc as usize, new_acc);
+                        self.set_slot(ia as usize, new_i);
+                        self.jump_next(Some(self.blocks[exit]));
+                        self.b.switch_to_block(cont_blk);
+                        self.b.seal_block(cont_blk);
+                    }
+                }
                 // C2: when HELIX_SIMD_REASSOC is set and the loop is the
                 // counted axpy pattern (AxpyStep followed by IncLocalJump on
                 // the same index, whose header is CmpLocalJump Lt i, n ->
@@ -2793,10 +2937,17 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 let da = self.is_double(va);
                 let db = self.is_double(vb);
                 let both_d = self.b.ins().band(da, db);
-                let not_both = self.b.ins().icmp_imm(IntCC::Equal, both_d, 0);
+                let accv = self.slot(acc as usize);
+                let ia_ = self.is_imm_int(va);
+                let ib_ = self.is_imm_int(vb);
+                let iacc = self.is_imm_int(accv);
+                let both_i0 = self.b.ins().band(ia_, ib_);
+                let both_i = self.b.ins().band(both_i0, iacc);
+                let fast = self.b.ins().bor(both_d, both_i);
+                let not_fast = self.b.ins().icmp_imm(IntCC::Equal, fast, 0);
                 let fb_blk = self.b.create_block();
                 let fast_blk = self.b.create_block();
-                self.b.ins().brif(not_both, fb_blk, &[], fast_blk, &[]);
+                self.b.ins().brif(not_fast, fb_blk, &[], fast_blk, &[]);
                 self.b.switch_to_block(fb_blk);
                 self.b.seal_block(fb_blk);
                 self.drop_if_handle(va);
@@ -2804,10 +2955,16 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.b.ins().jump(self.fallback, &[]);
                 self.b.switch_to_block(fast_blk);
                 self.b.seal_block(fast_blk);
+                let d_blk = self.b.create_block();
+                let i_blk = self.b.create_block();
+                let merge = self.b.create_block();
+                self.b.ins().brif(both_d, d_blk, &[], i_blk, &[]);
+                // Double path.
+                self.b.switch_to_block(d_blk);
+                self.b.seal_block(d_blk);
                 let fa = self.b.ins().bitcast(types::F64, bitcast_flags(), va);
                 let fb = self.b.ins().bitcast(types::F64, bitcast_flags(), vb);
                 let prod = self.b.ins().fmul(fa, fb);
-                let accv = self.slot(acc as usize);
                 let is_d = self.is_double(accv);
                 let not_d = self.b.ins().icmp_imm(IntCC::Equal, is_d, 0);
                 self.guard(not_d);
@@ -2815,7 +2972,32 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 let sum = self.b.ins().fadd(facc, prod);
                 let rb = self.b.ins().bitcast(types::I64, bitcast_flags(), sum);
                 let cb = self.canon_double(rb);
-                self.set_slot(acc as usize, cb);
+                self.b.ins().jump(merge, &[cb.into()]);
+                // Integer path: checked multiply and add; overflow or a
+                // result outside the imm-int range bails to the VM, which
+                // boxes large ints or raises the exact overflow error.
+                self.b.switch_to_block(i_blk);
+                self.b.seal_block(i_blk);
+                let xa = self.sext47(va);
+                let xb = self.sext47(vb);
+                let (iprod, ov1) = self.b.ins().smul_overflow(xa, xb);
+                let xacc = self.sext47(accv);
+                let (isum, ov2) = self.b.ins().sadd_overflow(xacc, iprod);
+                let in_range = self.int_in_range(isum);
+                let no_ov1 = self.b.ins().icmp_imm(IntCC::Equal, ov1, 0);
+                let no_ov2 = self.b.ins().icmp_imm(IntCC::Equal, ov2, 0);
+                let no_ov = self.b.ins().band(no_ov1, no_ov2);
+                let okc = self.b.ins().band(in_range, no_ov);
+                let ok_blk = self.b.create_block();
+                self.b.ins().brif(okc, ok_blk, &[], self.fallback, &[]);
+                self.b.switch_to_block(ok_blk);
+                self.b.seal_block(ok_blk);
+                let boxed = self.box_int(isum);
+                self.b.ins().jump(merge, &[boxed.into()]);
+                self.b.switch_to_block(merge);
+                let new_acc = self.b.append_block_param(merge, types::I64);
+                self.b.seal_block(merge);
+                self.set_slot(acc as usize, new_acc);
                 self.jump_next(next);
             }
             Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, sp } => {
@@ -3119,6 +3301,16 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
     /// Inlined list-index fast path: obj must be a list handle and idx an
     /// int-like in bounds; anything else bails out to the VM. Returns an
     /// owned element (cloned if it is a handle).
+    /// I1b: true when the instruction's span is a counted integer
+    /// reduction loop whose reassociated sum the same-compile discharge
+    /// proved overflow-free.
+    fn overflow_elided_at(&self, i: usize) -> bool {
+        self.chunk
+            .spans
+            .get(i)
+            .is_some_and(|s| self.overflow_elided.contains(s))
+    }
+
     fn bounds_elided_at(&self, i: usize) -> bool {
         self.chunk
             .spans

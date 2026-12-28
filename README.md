@@ -724,6 +724,50 @@ the D5 session's Rust cell was 0.11 µs), while the default scalar list dot
 is 1.45 µs vs Rust 0.080 µs (18× behind — the scalar loop, not the call
 boundary).
 
+**I1 — default exact elementwise vectorization and proof-gated integer
+reductions.** Two default-path vectorizations, both exact (no tolerance
+gate):
+
+- **I1a — f64 elementwise loops over arrays.** Counted loops of the form
+  `while i < n: out[i] = <expr>(a[i], b[i], s); i += 1` over dense arrays
+  (copy, neg, add/sub/mul/div array-array, array-scalar, scalar-array,
+  `a*s + b`, `a + b*s`) run in a raw-buffer helper (`helix_rt_ew_array`)
+  by default. Each element uses the scalar loop's operations and rounding
+  (no reassociation), so the result is bit-identical; LLVM auto-vectorizes
+  the loops. The helper canonicalizes inputs/outputs like `Value::Float`,
+  pre-scans divisors so a zero-divisor bail leaves no partial writes, and
+  bails to the VM on anything outside the fast path (non-array, borrowed,
+  short, non-double scalar). Paired A/B (helper vs scalar native loop,
+  `HELIX_NO_ARRAY_HELPERS=1`, 5 interleaved pairs, per call): scale 1.90 →
+  0.084 / 3.73 → 0.139 / 7.42 → 0.244 µs at n=256/512/1024 (22.6–30.4×);
+  add 2.22 → 0.099 / 4.38 → 0.169 / 8.72 → 0.309 (22.3–28.2×); saxpy 2.60
+  → 0.108 / 5.16 → 0.187 / 10.18 → 0.355 (24.2–28.7×). Outputs identical
+  to the scalar loop and the evaluator; the corpus gains scale/add/saxpy/
+  neg/div over arrays plus the list version (scalar path).
+- **I1b — integer reductions, reassociated only where the discharge proves
+  overflow-freedom.** A counted integer accumulator loop
+  (`acc = acc + a[i] * b[i]`) runs with four accumulators only when the
+  same-compile Z3 discharge proves `|acc0| + trip * max|g| <= i64::MAX`
+  under the function's `@requires` facts (element bounds from `forall`
+  facts, trip bound from the loop bound). Integer addition is exact when
+  no partial sum overflows, so the reassociated result is bit-identical to
+  the scalar loop; the honesty gate (`assert_overflow_backed`) ties the
+  vectorization to the unsat verdict, and unprovable loops stay scalar.
+  The element bound is derived by interval arithmetic from the `forall`
+  facts and then verified by Z3 (unsat of `|g(k)| > M` over the loop
+  range). The helper checks every element is an imm int and bails to the
+  VM on non-int elements or a result outside the imm-int range (the VM
+  boxes large ints or raises the exact overflow error); the default scalar
+  integer path checks overflow with `smul_overflow`/`sadd_overflow` and
+  bails to the VM on overflow. Paired A/B (vectorized int helper vs scalar
+  int path, 5 interleaved pairs, per call): n=256 1.374 → 0.227 µs (6.05×),
+  n=512 2.716 → 0.334 µs (8.13×), n=1024 5.428 → 0.652 µs (8.33×); the VM
+  is 6.47/11.89/23.54 µs. `helix run` prints the overflow report
+  (`OVERFLOW DISCHARGED` / `integer reduction stays scalar`); the forall
+  enumeration cap was raised from 512 to 4096 so constant-range foralls at
+  n=1024 verify at the call site, and the discharge cache version was
+  bumped. THREAT_MODEL hole 18 documents the trust boundary.
+
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
 wins every softmax cell at n=256/512/1024 (vs Rust, Codon, Julia, Numba,

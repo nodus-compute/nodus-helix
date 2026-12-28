@@ -21,7 +21,7 @@ mod lsp;
 mod repl;
 
 use helix_core::emit::EmitError;
-use helix_core::{run_program_ast_with_plans, Backend, Limits};
+use helix_core::{run_program_ast_with_all_plans, run_program_ast_with_plans, Backend, Limits};
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -268,6 +268,8 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             println!();
             print!("{}", helix_check::render_compile_log(&report, &src, &plan));
             print!("{}", bounds.render());
+            let (overflow_report, _overflow_plan) = overflow_plan_for(&program, &src)?;
+            print!("{}", overflow_report.render());
             let _ = bounds_plan;
             if let Some(mpath) = manifest {
                 // R3: re-derive the manifest from the source (fresh check,
@@ -510,6 +512,20 @@ fn compile_checked(
     Ok((program, report, plan, bounds))
 }
 
+/// I1b: overflow-freedom discharge for counted integer reductions and the
+/// elision plan built from it (only unsat-backed loops enter the plan).
+fn overflow_plan_for(
+    program: &helix_core::ast::Program,
+    src: &str,
+) -> Result<(helix_check::OverflowReport, helix_core::OverflowElision), CliError> {
+    let report = helix_check::discharge_overflow(program, src);
+    let plan = helix_check::overflow_elision(&report);
+    if let Err(msg) = helix_check::assert_overflow_backed(&report, &plan) {
+        return Err(CliError::Emit(format!("honesty gate: {msg}")));
+    }
+    Ok((report, plan))
+}
+
 /// A/B measurement switch: `HELIX_NO_BOUNDS_ELISION=1` keeps the native
 /// bounds guards even at discharged sites (same binary, same discharge).
 fn bounds_plan_for(report: &helix_check::BoundsReport) -> helix_core::BoundsElision {
@@ -599,6 +615,8 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
     let (program, report, plan, bounds) = compile_checked(&src, file)?;
     eprint!("{}", helix_check::render_compile_log(&report, &src, &plan));
     eprint!("{}", bounds.render());
+    let (overflow_report, overflow_plan) = overflow_plan_for(&program, &src)?;
+    eprint!("{}", overflow_report.render());
     let stdout: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
     let writer = stdout.clone();
     let sink: helix_core::interp::SharedSink = Rc::new(RefCell::new(move |s: &str| {
@@ -609,7 +627,17 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
     }));
     let limits = Limits::default();
     let bounds_plan = bounds_plan_for(&bounds);
-    match run_program_ast_with_plans(&program, &src, file, backend, limits, sink, &plan, &bounds_plan) {
+    match run_program_ast_with_all_plans(
+        &program,
+        &src,
+        file,
+        backend,
+        limits,
+        sink,
+        &plan,
+        &bounds_plan,
+        &overflow_plan,
+    ) {
         Ok(()) => Ok(()),
         Err(e) => {
             // Flush any printed output before reporting the error.

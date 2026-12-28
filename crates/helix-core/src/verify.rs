@@ -74,3 +74,41 @@ impl BoundsElision {
         self.spans.iter()
     }
 }
+
+/// Integer-overflow elision plan (I1b): spans of counted integer
+/// accumulator loops whose reassociated (vectorized) sum a same-compile
+/// discharge proved overflow-free under the function's `@requires` facts
+/// (`|acc0| + trip * max|g| <= i64::MAX`). Integer addition is exact when
+/// no partial sum overflows, so the native compiler may run the loop with
+/// several accumulators at exactly these sites; every other integer
+/// reduction stays scalar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OverflowElision {
+    spans: HashSet<(usize, usize)>,
+}
+
+impl OverflowElision {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, start: usize, end: usize) {
+        self.spans.insert((start, end));
+    }
+
+    pub fn contains(&self, start: usize, end: usize) -> bool {
+        self.spans.contains(&(start, end))
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.spans.iter()
+    }
+}

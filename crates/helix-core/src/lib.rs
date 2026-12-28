@@ -24,7 +24,8 @@ pub mod vm;
 pub use error::{HelixError, ClauseKind, ErrorKind};
 pub use interp::Limits;
 pub use program::{
-    disassemble, disassemble_with_plans, run_program_ast, run_program_ast_with_plans,
-    run_program_ast_with_verified, run_source, run_source_with_verified, Backend,
+    disassemble, disassemble_with_plans, run_program_ast, run_program_ast_with_all_plans,
+    run_program_ast_with_plans, run_program_ast_with_verified, run_source,
+    run_source_with_verified, Backend,
 };
-pub use verify::{BoundsElision, VerifiedClauses};
+pub use verify::{BoundsElision, OverflowElision, VerifiedClauses};

@@ -842,7 +842,7 @@ impl<'c> Session<'c> {
         match (const_int_term(&lo_t), const_int_term(&hi_t)) {
             (Some(lo_v), Some(hi_v)) => {
                 // Finite range: enumerate — decidable, no quantifier.
-                if hi_v - lo_v > 512 {
+                if hi_v - lo_v > 4096 {
                     return Err(Unsup(format!(
                         "forall range {lo_v}..{hi_v} exceeds the enumeration cap"
                     )));
@@ -4613,12 +4613,588 @@ fn check_bounds_site(session: &mut Session, obj: &Expr, index: &Expr) -> (bool, 
 }
 
 // ---------------------------------------------------------------------------
+// Integer-overflow discharge (I1b): proof-gated reassociation of integer
+// reductions
+// ---------------------------------------------------------------------------
+
+/// One counted integer accumulator loop in a function body and whether the
+/// reassociated (multi-accumulator) sum was proved overflow-free under the
+/// function's `@requires` facts and path condition. The obligation is
+/// `|acc0| + trip * max|g| <= i64::MAX`: if the sum of absolute values fits
+/// in i64, every partial sum in any summation order fits, so integer
+/// reassociation is exact and the result is bit-identical to the scalar
+/// loop. Unprovable loops stay scalar.
+#[derive(Clone, Debug)]
+pub struct OverflowSite {
+    pub function: String,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub acc_text: String,
+    pub discharged: bool,
+    pub reason: Option<String>,
+    pub max_abs: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OverflowReport {
+    pub sites: Vec<OverflowSite>,
+}
+
+impl OverflowReport {
+    pub fn total(&self) -> usize {
+        self.sites.len()
+    }
+
+    pub fn discharged(&self) -> usize {
+        self.sites.iter().filter(|s| s.discharged).count()
+    }
+
+    /// Spans of the accumulator assignments whose reassociated sum was
+    /// proved overflow-free; the native compiler may vectorize exactly
+    /// these loops.
+    pub fn discharged_spans(&self) -> HashSet<(usize, usize)> {
+        self.sites
+            .iter()
+            .filter(|s| s.discharged)
+            .map(|s| (s.span_start, s.span_end))
+            .collect()
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for s in &self.sites {
+            let _ = writeln!(
+                out,
+                "  {} {}  {}",
+                s.function,
+                s.acc_text,
+                if s.discharged {
+                    format!(
+                        "OVERFLOW DISCHARGED (reassociated integer reduction, max|g| = {})",
+                        s.max_abs.unwrap_or(0)
+                    )
+                } else {
+                    format!(
+                        "integer reduction stays scalar ({})",
+                        s.reason.as_deref().unwrap_or("not discharged")
+                    )
+                }
+            );
+        }
+        let _ = writeln!(
+            out,
+            "overflow: {} of {} integer reductions discharged under @requires facts",
+            self.discharged(),
+            self.total()
+        );
+        out
+    }
+}
+
+/// Discharge overflow-freedom for every counted integer accumulator loop in
+/// every function body, assuming the function's translated `@requires`
+/// clauses and the path condition at the loop. A loop is discharged only
+/// when Z3 proves `|acc0| + trip * max|g| <= i64::MAX` (unsat of the
+/// negation) and returns a finite bound for `|g|` over the loop range.
+pub fn discharge_overflow(program: &Program, src: &str) -> OverflowReport {
+    let cfg = Config::new();
+    let ctx = Context::new(&cfg);
+    let mut report = OverflowReport::default();
+    for item in &program.items {
+        let Stmt::Def { func, .. } = item else {
+            continue;
+        };
+        let sorts = infer_sorts(func);
+        let mut session = Session::new(&ctx, &func.params, &[], &sorts);
+        for (_, r) in translate_requires(&mut session, func) {
+            if let Ok(b) = r {
+                session.facts.push(b);
+            }
+        }
+        let elem_bounds = forall_element_bounds(func);
+        walk_overflow_block(&mut session, &func.body, src, &func.name, &mut report, &elem_bounds);
+    }
+    report
+}
+
+/// Build the overflow elision plan from a report: only loops whose
+/// overflow-freedom obligation Z3 discharged (unsat) in this same compile.
+pub fn overflow_elision(report: &OverflowReport) -> helix_core::OverflowElision {
+    let mut elision = helix_core::OverflowElision::new();
+    for (start, end) in report.discharged_spans() {
+        elision.insert(start, end);
+    }
+    elision
+}
+
+/// Honesty gate for integer-reduction vectorization: every elided span must
+/// be a discharged loop in the same-compile overflow report.
+pub fn assert_overflow_backed(
+    report: &OverflowReport,
+    elision: &helix_core::OverflowElision,
+) -> Result<(), String> {
+    let discharged = report.discharged_spans();
+    for (start, end) in elision.iter() {
+        if !discharged.contains(&(*start, *end)) {
+            return Err(format!(
+                "integer-reduction vectorization at bytes {start}..{end} is not backed by a discharged overflow obligation in this compile"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn walk_overflow_block(
+    session: &mut Session,
+    stmts: &[Stmt],
+    src: &str,
+    fname: &str,
+    report: &mut OverflowReport,
+    elem_bounds: &HashMap<String, (f64, f64)>,
+) {
+    for stmt in stmts {
+        walk_overflow_stmt(session, stmt, src, fname, report, elem_bounds);
+    }
+}
+
+fn walk_overflow_stmt(
+    session: &mut Session,
+    stmt: &Stmt,
+    src: &str,
+    fname: &str,
+    report: &mut OverflowReport,
+    elem_bounds: &HashMap<String, (f64, f64)>,
+) {
+    match stmt {
+        Stmt::Assign { target, value, .. } => match session.translate(value) {
+            Ok(t) => {
+                session.state.insert(target.clone(), t);
+            }
+            Err(_) => {
+                let _ = session.havoc(target);
+            }
+        },
+        Stmt::IndexAssign { obj, .. } => {
+            if let Expr::Name { name, .. } = obj {
+                let _ = session.havoc(name);
+            }
+        }
+        Stmt::If { arms, else_body, .. } => {
+            let mut assigned: Vec<String> = Vec::new();
+            for arm in arms {
+                let cond = session.translate(&arm.cond).ok().and_then(|t| to_bool(&t).ok());
+                let pushed = cond.is_some();
+                if let Some(c) = cond {
+                    session.path.push(c);
+                }
+                walk_overflow_block(session, &arm.body, src, fname, report, elem_bounds);
+                if pushed {
+                    session.path.pop();
+                }
+                collect_mutated(&arm.body)
+                    .into_iter()
+                    .for_each(|n| if !assigned.contains(&n) { assigned.push(n) });
+            }
+            if let Some(body) = else_body {
+                let mut negs = Vec::new();
+                let mut ok = true;
+                for arm in arms {
+                    match session.translate(&arm.cond).ok().and_then(|t| to_bool(&t).ok()) {
+                        Some(c) => negs.push(c.not()),
+                        None => ok = false,
+                    }
+                }
+                if ok {
+                    for n in &negs {
+                        session.path.push(n.clone());
+                    }
+                }
+                walk_overflow_block(session, body, src, fname, report, elem_bounds);
+                if ok {
+                    for _ in &negs {
+                        session.path.pop();
+                    }
+                }
+                collect_mutated(body)
+                    .into_iter()
+                    .for_each(|n| if !assigned.contains(&n) { assigned.push(n) });
+            }
+            for n in &assigned {
+                let _ = session.havoc(n);
+            }
+        }
+        Stmt::While { cond, body, .. } => {
+            let mutated = collect_mutated(body);
+            if let Some((v, bound_expr)) = detect_counting(cond, body) {
+                if let Some((acc, g)) = detect_accumulator(body, &v) {
+                    let span = match &body[0] {
+                        Stmt::Assign { value, .. } => value.span(),
+                        _ => helix_core::span::Span::ZERO,
+                    };
+                    check_overflow_site(
+                        session,
+                        &acc,
+                        g,
+                        &v,
+                        &bound_expr,
+                        span,
+                        src,
+                        fname,
+                        report,
+                        elem_bounds,
+                    );
+                }
+            }
+            for n in &mutated {
+                let _ = session.havoc(n);
+            }
+            if let Some(c) = session.translate(cond).ok().and_then(|t| to_bool(&t).ok()) {
+                session.path.push(c);
+                walk_overflow_block(session, body, src, fname, report, elem_bounds);
+                session.path.pop();
+            }
+            for n in &mutated {
+                let _ = session.havoc(n);
+            }
+        }
+        Stmt::Return { value, .. } => {
+            if let Some(v) = value {
+                let _ = session.translate(v);
+            }
+        }
+        Stmt::Expr { expr } => {
+            let _ = session.translate(expr);
+        }
+        Stmt::Def { .. } | Stmt::Pass { .. } => {}
+    }
+}
+
+/// Element bounds `[lo, hi]` for array names from `forall(i, lo, hi, ...)`
+/// facts in the function's `@requires` clauses (constants only; a missing
+/// bound means the element is unbounded).
+fn forall_element_bounds(func: &FunctionDef) -> HashMap<String, (f64, f64)> {
+    let mut bounds: HashMap<String, (f64, f64)> = HashMap::new();
+    fn const_num(e: &Expr) -> Option<f64> {
+        match e {
+            Expr::Int { value, .. } => Some(*value as f64),
+            Expr::Float { value, .. } => Some(*value),
+            _ => None,
+        }
+    }
+    fn tighten(bounds: &mut HashMap<String, (f64, f64)>, name: &str, lo: Option<f64>, hi: Option<f64>) {
+        let e = bounds.entry(name.to_string()).or_insert((f64::NEG_INFINITY, f64::INFINITY));
+        if let Some(l) = lo {
+            if l > e.0 {
+                e.0 = l;
+            }
+        }
+        if let Some(h) = hi {
+            if h < e.1 {
+                e.1 = h;
+            }
+        }
+    }
+    fn walk_body(
+        body: &Expr,
+        var: &str,
+        bounds: &mut HashMap<String, (f64, f64)>,
+    ) {
+        match body {
+            Expr::Binary { op: BinOp::And, left, right, .. } => {
+                walk_body(left, var, bounds);
+                walk_body(right, var, bounds);
+            }
+            Expr::Binary { op, left, right, .. } => {
+                fn arr_of<'a>(e: &'a Expr, var: &str) -> Option<&'a str> {
+                    let Expr::Index { obj, index, .. } = e else {
+                        return None;
+                    };
+                    let (Expr::Name { name, .. }, Expr::Name { name: idx, .. }) =
+                        (obj.as_ref(), index.as_ref())
+                    else {
+                        return None;
+                    };
+                    if idx == var {
+                        Some(name.as_str())
+                    } else {
+                        None
+                    }
+                }
+                let l = left.as_ref();
+                let r = right.as_ref();
+                let found: Option<(&str, f64, bool, bool)> = match op {
+                    BinOp::Ge | BinOp::Gt => match (arr_of(l, var), const_num(r)) {
+                        (Some(a), Some(c)) => Some((a, c, true, false)),
+                        _ => match (const_num(l), arr_of(r, var)) {
+                            (Some(c), Some(a)) => Some((a, c, false, true)),
+                            _ => None,
+                        },
+                    },
+                    BinOp::Le | BinOp::Lt => match (arr_of(l, var), const_num(r)) {
+                        (Some(a), Some(c)) => Some((a, c, false, true)),
+                        _ => match (const_num(l), arr_of(r, var)) {
+                            (Some(c), Some(a)) => Some((a, c, true, false)),
+                            _ => None,
+                        },
+                    },
+                    BinOp::Eq => match (arr_of(l, var), const_num(r)) {
+                        (Some(a), Some(c)) => Some((a, c, true, true)),
+                        _ => match (const_num(l), arr_of(r, var)) {
+                            (Some(c), Some(a)) => Some((a, c, true, true)),
+                            _ => None,
+                        },
+                    },
+                    _ => None,
+                };
+                let Some((arr, c, lower, upper)) = found else {
+                    return;
+                };
+                tighten(
+                    bounds,
+                    arr,
+                    if lower { Some(c) } else { None },
+                    if upper { Some(c) } else { None },
+                );
+            }
+            _ => {}
+        }
+    }
+    for clause in &func.contracts {
+        if clause.kind != ClauseKind::Requires {
+            continue;
+        }
+        fn walk_requires(e: &Expr, bounds: &mut HashMap<String, (f64, f64)>) {
+            match e {
+                Expr::Binary { op: BinOp::And, left, right, .. } => {
+                    walk_requires(left, bounds);
+                    walk_requires(right, bounds);
+                }
+                Expr::Forall { var, lo, body, .. } => {
+                    if const_num(lo).is_some() {
+                        walk_body(body, var, bounds);
+                    }
+                }
+                _ => {}
+            }
+        }
+        walk_requires(&clause.expr, &mut bounds);
+    }
+    bounds
+}
+
+/// Interval of an integer summand over the loop index `var`, using the
+/// element bounds from the forall facts (constants, +, -, *, unary -).
+fn summand_interval(
+    e: &Expr,
+    var: &str,
+    bounds: &HashMap<String, (f64, f64)>,
+) -> Option<(f64, f64)> {
+    match e {
+        Expr::Int { value, .. } => Some((*value as f64, *value as f64)),
+        Expr::Float { value, .. } => Some((*value, *value)),
+        Expr::Index { obj, index, .. } => {
+            let (Expr::Name { name, .. }, Expr::Name { name: idx, .. }) =
+                (obj.as_ref(), index.as_ref())
+            else {
+                return None;
+            };
+            if idx != var {
+                return None;
+            }
+            let (lo, hi) = bounds.get(name).copied()?;
+            if !lo.is_finite() || !hi.is_finite() {
+                return None;
+            }
+            Some((lo, hi))
+        }
+        Expr::Unary { op: UnOp::Neg, expr, .. } => {
+            let (lo, hi) = summand_interval(expr, var, bounds)?;
+            Some((-hi, -lo))
+        }
+        Expr::Binary { op, left, right, .. } => {
+            let (l1, u1) = summand_interval(left, var, bounds)?;
+            let (l2, u2) = summand_interval(right, var, bounds)?;
+            match op {
+                BinOp::Add => Some((l1 + l2, u1 + u2)),
+                BinOp::Sub => Some((l1 - u2, u1 - l2)),
+                BinOp::Mul => {
+                    let ps = [l1 * l2, l1 * u2, u1 * l2, u1 * u2];
+                    let lo = ps.iter().cloned().fold(f64::INFINITY, f64::min);
+                    let hi = ps.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+                    Some((lo, hi))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_overflow_site(
+    session: &mut Session,
+    acc: &str,
+    g: &Expr,
+    v: &str,
+    bound_expr: &Expr,
+    span: helix_core::span::Span,
+    src: &str,
+    fname: &str,
+    report: &mut OverflowReport,
+    elem_bounds: &HashMap<String, (f64, f64)>,
+) {
+    let acc_text = src
+        .get(span.start..span.end)
+        .unwrap_or("<expr>")
+        .trim()
+        .to_string();
+    let mut site = OverflowSite {
+        function: fname.to_string(),
+        span_start: span.start,
+        span_end: span.end,
+        acc_text,
+        discharged: false,
+        reason: None,
+        max_abs: None,
+    };
+    let mut fail = |site: &mut OverflowSite, reason: &str| {
+        site.reason = Some(reason.to_string());
+        report.sites.push(site.clone());
+    };
+    let acc0 = match session.lookup(acc) {
+        Ok(Term::Int(i)) => i,
+        _ => {
+            fail(&mut site, "accumulator is not an integer in the SMT fragment");
+            return;
+        }
+    };
+    let start = match session.lookup(v) {
+        Ok(Term::Int(i)) => i,
+        _ => {
+            fail(&mut site, "loop counter is not an integer in the SMT fragment");
+            return;
+        }
+    };
+    let bound = match session.translate(bound_expr) {
+        Ok(Term::Int(i)) => i,
+        _ => {
+            fail(&mut site, "loop bound is not an integer in the SMT fragment");
+            return;
+        }
+    };
+    let ctx = session.ctx;
+    let k = ZInt::new_const(ctx, z3::Symbol::String(session.fresh_name("ovf_k")));
+    session.binders.push((v.to_string(), Term::Int(k.clone())));
+    let g_t = session.translate(g);
+    session.binders.pop();
+    let g_t = match g_t {
+        Ok(t @ (Term::Int(_) | Term::Real(_))) => t,
+        _ => {
+            fail(&mut site, "summand is not numeric in the SMT fragment");
+            return;
+        }
+    };
+    // Candidate bound M from the forall element bounds (interval arithmetic
+    // on the summand); the verdict is Z3's, not the interval's.
+    let Some((lo, hi)) = summand_interval(g, v, elem_bounds) else {
+        fail(
+            &mut site,
+            "no constant element bounds for the summand in the @requires forall facts",
+        );
+        return;
+    };
+    let m_f = lo.abs().max(hi.abs());
+    if !m_f.is_finite() || m_f > i64::MAX as f64 {
+        fail(&mut site, "summand bound is not finite");
+        return;
+    }
+    let m = m_f.ceil() as i64;
+    site.max_abs = Some(m);
+    let zero = int_const(ctx, 0);
+    let range = ZBool::and(ctx, &[&start.le(&k), &k.lt(&bound)]);
+    // Verify |g(k)| <= M over the loop range (unsat of the negation).
+    let m_t = int_const(ctx, m);
+    let over = match &g_t {
+        Term::Int(i) => {
+            let abs_g = {
+                let neg = i.unary_minus();
+                i.ge(&zero).ite(i, &neg)
+            };
+            abs_g.gt(&m_t)
+        }
+        Term::Real(r) => {
+            let zero_r = real_from_f64(ctx, 0.0);
+            let abs_g = {
+                let neg = r.unary_minus();
+                r.ge(&zero_r).ite(r, &neg)
+            };
+            abs_g.gt(&real_from_f64(ctx, m as f64))
+        }
+        _ => unreachable!(),
+    };
+    let solver = make_solver(ctx);
+    for f in &session.facts {
+        solver.assert(f);
+    }
+    for p in &session.path {
+        solver.assert(p);
+    }
+    solver.assert(&range);
+    solver.assert(&over);
+    match solver.check() {
+        SatResult::Unsat => {}
+        SatResult::Sat => {
+            fail(&mut site, "counterexample: |summand| exceeds the element bound");
+            return;
+        }
+        SatResult::Unknown => {
+            fail(&mut site, "solver returned unknown bounding the summand");
+            return;
+        }
+    }
+    // |acc0| + trip * M <= i64::MAX, where trip = max(0, bound - start).
+    let trip = bound
+        .gt(&start)
+        .ite(&ZInt::sub(ctx, &[&bound, &start]), &zero);
+    let abs_acc0 = {
+        let neg = acc0.unary_minus();
+        acc0.ge(&zero).ite(&acc0, &neg)
+    };
+    let total = ZInt::add(ctx, &[&abs_acc0, &ZInt::mul(ctx, &[&trip, &m_t])]);
+    let max_i64 = int_const(ctx, i64::MAX);
+    let ok = total.le(&max_i64);
+    let solver = make_solver(ctx);
+    for f in &session.facts {
+        solver.assert(f);
+    }
+    for p in &session.path {
+        solver.assert(p);
+    }
+    solver.assert(&ok.not());
+    match solver.check() {
+        SatResult::Unsat => {
+            site.discharged = true;
+            report.sites.push(site);
+        }
+        SatResult::Sat => {
+            fail(
+                &mut site,
+                "counterexample: |acc0| + trip * max|g| can exceed i64::MAX",
+            );
+        }
+        SatResult::Unknown => {
+            fail(&mut site, "solver returned unknown");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Discharge cache (T3): incremental recompiles
 // ---------------------------------------------------------------------------
 
 /// Version tag mixed into the cache key: any change to the checker's
 /// analysis (or the Z3 crate it links) must invalidate cached verdicts.
-pub(crate) const CACHE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+z3-0.12");
+pub(crate) const CACHE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+z3-0.12+i1b");
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;

@@ -144,6 +144,14 @@ pub const CORPUS: &[&str] = &[
     "@requires(len(a) == n and len(b) == n and n >= 0)\ndef div(a, b, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] / b[i]\n        i = i + 1\n    return out\n\nxs = zeros(3)\nys = zeros(3)\nxs[0] = 1.0\nys[0] = 2.0\nprint(div(xs, ys, 3))\n",
     // I1a: the same elementwise loop over lists stays on the scalar path.
     "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(scale([1.0, -2.0, 3.0], 3))\n",
+    // I1b: integer reductions. The discharged loop (element bounds + trip
+    // bound prove |acc0| + trip * max|g| <= i64::MAX) runs the reassociated
+    // integer helper; the unproved loop stays scalar; both are byte-identical
+    // to the evaluator. The overflow case raises the exact error.
+    "@requires(len(a) == n and len(b) == n and n >= 0 and n <= 1000000)\n@requires(forall(i, 0, n, a[i] >= 0 and a[i] <= 1000 and b[i] >= 0 and b[i] <= 1000))\ndef dot_int(a, b, n):\n    acc = 0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = [0] * 8\nys = [0] * 8\ni = 0\nwhile i < 8:\n    xs[i] = i + 1\n    ys[i] = 2\n    i = i + 1\nprint(dot_int(xs, ys, 8))\nprint(dot_int(xs, ys, 0))\n",
+    "def dot_plain(a, b, n):\n    acc = 0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = [3, -4, 5]\nys = [2, 6, -1]\nprint(dot_plain(xs, ys, 3))\n",
+    "def dot_plain(a, b, n):\n    acc = 0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = [4611686018427387904, 1]\nys = [4, 1]\nprint(dot_plain(xs, ys, 2))\n",
+    "@requires(len(a) == n and len(b) == n and n >= 0 and n <= 10)\n@requires(forall(i, 0, n, a[i] >= 0 and a[i] <= 100000000 and b[i] >= 0 and b[i] <= 100000000))\ndef dot_int(a, b, n):\n    acc = 0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = [100000000, 1]\nys = [100000000, 1]\nprint(dot_int(xs, ys, 2))\n",
     // D5: the same kernels on lists stay on the scalar path (no helper).
     "def relu(xs, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        if xs[i] > 0.0:\n            out[i] = xs[i]\n        else:\n            out[i] = 0.0\n        i = i + 1\n    return out\n\nprint(relu([1.0, -2.0, 3.0], 3))\n",
 ];
