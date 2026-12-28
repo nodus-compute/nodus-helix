@@ -862,6 +862,19 @@ Reserved names (cannot be redefined by `def`): the builtins `len print min max a
 
 Line continuations inside `(...)` and `[...]` work as in Python; comments (`#`) run to end of line, and blank/comment-only lines carry no structure.
 
+## Toolchain
+
+### `helix fmt` (G2)
+
+`helix fmt <file.hx>` formats a program in place; `--check` exits 1 if the file would change; `--stdout` prints the result without touching the file. The formatter is token-based and deterministic:
+
+* **Spacing.** Canonical spaces around binary operators (`+ - * / // % == != < <= > >= = and or implies`), after `,`, after keywords (`if`, `elif`, `while`, `def`, `return`, `for`, `in`, `not`), no space inside `(...)`/`[...]`, no space before `,`/`:`/`)`/`]`, no space between a callee/indexed name and its `(`/`[`, unary `-` tight to its operand (`-x`, `a - b`, `return -1`), `@requires(...)`/`@ensures(...)` tight.
+* **Indentation.** 4 spaces per block level, derived from the source's own INDENT/DEDENT structure (the lexer validates it first).
+* **Contract clause placement.** `@requires`/`@ensures` clauses sit directly above the `def` they decorate, with no blank line between clauses or between the last clause and the `def`; comments between them stay in place.
+* **Line width.** Lines longer than 100 columns wrap at the outermost bracket group with at least two comma-separated items (one item per line, closing bracket at the statement's indent); an item that is still too long breaks at its shallowest binary operator first, then at its own bracket groups. No trailing commas are added (the grammar does not accept them).
+* **Comments and blank lines.** Full-line and trailing comments are preserved (trailing comments normalized to two spaces before `#`); runs of blank lines collapse to one; a comment inside a bracket continuation is kept and moved above the logical line.
+* **Idempotent and semantics-preserving.** Formatting twice is a no-op, and formatting never changes what a program does: `crates/helix-core/tests/fmt.rs` formats every program in the differential corpus and every example and asserts byte-identical stdout and error renderings on both backends; programs that do not parse are refused with the normal syntax diagnostic (exit 2). CLI tests in `crates/helix-cli/tests/fmt.rs` cover in-place formatting, `--check`, `--stdout`, and refusal.
+
 ## Semantics notes
 
 * **List comprehensions** (`[e for x in it if c]`, stage N4): one `for` clause and an optional `if` filter; the iterable must be a list (`error[type]: list comprehension expects a list, got <type>`), the filter must be a bool, the loop variable is scoped to the comprehension (it shadows an outer binding inside only and does not leak), and the result is a new list. The normative desugaring and the full spec live in `docs/list-comprehensions.md`; multiple `for` clauses and `if` without `for` are syntax errors. A comprehension-returning function compiles to native code when its body fits the native instruction set (G1: `AssertList`/`AssertInt` are native-eligible), and its length contract `@ensures(len(result) == len([x for x in xs if c]))` discharges against the comprehension's own counting loop.

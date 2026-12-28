@@ -8,6 +8,7 @@ pub mod dis;
 pub mod emit;
 pub mod emit_triton;
 pub mod error;
+pub mod fmt;
 pub mod interp;
 pub mod lexer;
 pub mod mutate;

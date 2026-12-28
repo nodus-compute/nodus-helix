@@ -4,6 +4,7 @@
 #![allow(dead_code)]
 
 pub mod cases;
+pub mod corpus;
 
 use helix_core::error::render_error_full;
 use helix_core::interp::{collecting_sink, Limits};

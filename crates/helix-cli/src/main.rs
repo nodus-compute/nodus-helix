@@ -61,6 +61,10 @@ fn main() -> ExitCode {
             eprintln!("helix: {msg}");
             ExitCode::FAILURE
         }
+        Err(CliError::Unformatted(file)) => {
+            eprintln!("helix fmt: {file} is not formatted");
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -75,6 +79,7 @@ enum CliError {
     Runtime(helix_core::HelixError, String, Option<String>),
     Emit(String),
     Io(String),
+    Unformatted(String),
 }
 
 const USAGE: &str = "usage:
@@ -87,6 +92,10 @@ const USAGE: &str = "usage:
                                 elided checks, coverage %) + per-clause detail
   helix check [--json] <file.hx>  explicit static discharge report (Z3):
                                 VERIFIED / CHECKED / UNSUPPORTED
+  helix fmt [--check] <file.hx> format the source in place (canonical spacing,
+                                4-space indent, width 100, contract clauses
+                                above their def); --check exits 1 if the file
+                                would change; --stdout prints the result
   helix dis <file.hx>           print the compiled bytecode
   helix emit [--triton] <file.hx>
                                 emit MLIR (scalar i64 fragment) or Triton
@@ -323,6 +332,46 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             } else {
                 print!("{}", report.render(&src));
             }
+            Ok(())
+        }
+        "fmt" => {
+            let mut check = false;
+            let mut stdout = false;
+            let mut file: Option<String> = None;
+            for a in it {
+                match a.as_str() {
+                    "--check" => check = true,
+                    "--stdout" => stdout = true,
+                    f if f.starts_with('-') => {
+                        return Err(CliError::Usage(format!("unknown flag '{a}' for fmt")))
+                    }
+                    f => {
+                        if file.is_some() {
+                            return Err(CliError::Usage("fmt: expected exactly one file".into()));
+                        }
+                        file = Some(f.to_string());
+                    }
+                }
+            }
+            let file = file.ok_or_else(|| CliError::Usage("fmt: missing file".into()))?;
+            let src = std::fs::read_to_string(&file)
+                .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
+            let formatted = match helix_core::fmt::format_source(&src) {
+                Ok(f) => f,
+                Err(e) => return Err(CliError::Syntax(ReportedSyntax { file, error: e })),
+            };
+            if stdout {
+                print!("{formatted}");
+                return Ok(());
+            }
+            if formatted == src {
+                return Ok(());
+            }
+            if check {
+                return Err(CliError::Unformatted(file));
+            }
+            std::fs::write(&file, formatted)
+                .map_err(|e| CliError::Io(format!("fmt: cannot write {file}: {e}")))?;
             Ok(())
         }
         "dis" => {
