@@ -22,10 +22,16 @@ RUST = os.environ.get("RUST_BIN", f"{K}/rust_kernels")
 SIZES = {"dot": [256, 512, 1024], "matmul": [16, 32, 64], "softmax": [256, 512, 1024]}
 
 def calls_for(tool, kernel, n):
-    if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec"):
+    if tool in ("helix_native", "helix_vm"):
         return {("dot", 256): 40000, ("dot", 512): 20000, ("dot", 1024): 10000,
                 ("matmul", 16): 600, ("matmul", 32): 75, ("matmul", 64): 10,
                 ("softmax", 256): 2500, ("softmax", 512): 4000, ("softmax", 1024): 2500}[(kernel, n)]
+    if tool in ("helix_array", "helix_array_vec", "helix_array_mt"):
+        # F4: larger call counts so the timed-vs-warm CPU-time difference is
+        # well above process-startup noise (25-120 ms of kernel work).
+        return {("dot", 256): 200000, ("dot", 512): 100000, ("dot", 1024): 50000,
+                ("matmul", 16): 20000, ("matmul", 32): 8000, ("matmul", 64): 2000,
+                ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
     if tool == "cpython":
         return {("dot", 256): 20000, ("dot", 512): 10000, ("dot", 1024): 5000,
                 ("matmul", 16): 500, ("matmul", 32): 100, ("matmul", 64): 15,
@@ -39,12 +45,20 @@ def calls_for(tool, kernel, n):
             ("matmul", 16): 20000, ("matmul", 32): 5000, ("matmul", 64): 500,
             ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
 
-def run(cmd, env_extra=None):
+def run(cmd, env_extra=None, wall=False):
     env = dict(os.environ)
     env.pop("HELIX_NO_NATIVE", None)
     env.pop("HELIX_SIMD_REASSOC", None)
+    env.pop("HELIX_VEC_EXP", None)
+    env.pop("HELIX_MATMUL_THREADS", None)
     if env_extra:
         env.update(env_extra)
+    if wall:
+        import time as _time
+        t0 = _time.perf_counter()
+        p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        t1 = _time.perf_counter()
+        return (t1 - t0) * 1e6, p.stdout.decode().strip()
     t0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     t1 = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -57,17 +71,20 @@ def helix_cell(tool, kernel, n, pairs=3):
     if tool == "helix_vm":
         env = {"HELIX_NO_NATIVE": "1"}
     elif tool == "helix_array_vec":
-        env = {"HELIX_SIMD_REASSOC": "1"}
-    hdir = f"{H}_array" if tool in ("helix_array", "helix_array_vec") else f"{H}_nc"
+        env = {"HELIX_SIMD_REASSOC": "1", "HELIX_VEC_EXP": "1"}
+    elif tool == "helix_array_mt":
+        env = {"HELIX_MATMUL_THREADS": "4"}
+    hdir = f"{H}_array" if tool in ("helix_array", "helix_array_vec", "helix_array_mt") else f"{H}_nc"
     warm_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_warm.hx"]
     timed_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_timed.hx"]
     warm_t, timed_t = [], []
     out = None
+    wall = tool == "helix_array_mt"
     for i in range(pairs):
         if i % 2 == 0:
-            a, _ = run(warm_cmd, env); b, out = run(timed_cmd, env)
+            a, _ = run(warm_cmd, env, wall); b, out = run(timed_cmd, env, wall)
         else:
-            b, out = run(timed_cmd, env); a, _ = run(warm_cmd, env)
+            b, out = run(timed_cmd, env, wall); a, _ = run(warm_cmd, env, wall)
         warm_t.append(a); timed_t.append(b)
     kt = max(min(timed_t) - min(warm_t), 0.0)
     return kt / calls, out.split()[0] if out else ""
@@ -102,12 +119,12 @@ def inproc_cell(tool, kernel, n, runs=3):
         best = el if best is None else min(best, el)
     return (best / calls if best is not None else float("nan")), out
 
-TOOLS = ["helix_native", "helix_vm", "helix_array", "helix_array_vec", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
+TOOLS = ["helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
 results = {}
 for kernel in ["dot", "matmul", "softmax"]:
     for n in SIZES[kernel]:
         for tool in TOOLS:
-            if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec"):
+            if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt"):
                 us, out = helix_cell(tool, kernel, n)
             else:
                 us, out = inproc_cell(tool, kernel, n)

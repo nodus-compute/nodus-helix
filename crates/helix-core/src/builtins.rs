@@ -39,10 +39,20 @@ pub const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
 ];
 
 pub fn lookup(name: &str) -> Option<BuiltinId> {
-    BUILTIN_NAMES
-        .iter()
-        .find(|(n, _)| *n == name)
-        .map(|(_, id)| *id)
+    // F3: a direct match (length switch + compare) instead of a linear
+    // scan over BUILTIN_NAMES on the per-call hot path.
+    match name {
+        "len" => Some(BuiltinId::Len),
+        "print" => Some(BuiltinId::Print),
+        "min" => Some(BuiltinId::Min),
+        "max" => Some(BuiltinId::Max),
+        "abs" => Some(BuiltinId::Abs),
+        "exp" => Some(BuiltinId::Exp),
+        "log" => Some(BuiltinId::Log),
+        "sqrt" => Some(BuiltinId::Sqrt),
+        "zeros" => Some(BuiltinId::Zeros),
+        _ => None,
+    }
 }
 
 pub fn name_of(id: BuiltinId) -> &'static str {

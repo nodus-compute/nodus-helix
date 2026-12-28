@@ -421,9 +421,27 @@ impl Vm {
                     self.functions.insert(name, proto);
                 }
                 Instr::Call(name_idx, argc) => {
-                    let name = const_str(&fr.chunk.consts, name_idx).to_string();
+                    // F3: no per-call String/Vec allocation on the hot path
+                    // — the name is an Rc<str> clone and up to 8 args are
+                    // moved into a stack array.
+                    let name: Rc<str> = match &fr.chunk.consts[name_idx as usize] {
+                        Const::Str(s) => s.clone(),
+                        _ => panic!("constant is not a string"),
+                    };
                     let len = fr.stack.len();
-                    let args = fr.stack.split_off(len - argc as usize);
+                    let start = len - argc as usize;
+                    let mut small: [Value; 8] = std::array::from_fn(|_| Value::None);
+                    let mut big: Vec<Value> = Vec::new();
+                    let args: &[Value] = if (argc as usize) <= 8 {
+                        for i in 0..argc as usize {
+                            small[i] = std::mem::replace(&mut fr.stack[start + i], Value::None);
+                        }
+                        fr.stack.truncate(start);
+                        &small[..argc as usize]
+                    } else {
+                        big = fr.stack.split_off(start);
+                        &big
+                    };
                     // Sync the caller back, call, then lift the callee into
                     // the fast loop.
                     self.frames.push(CallFrame {
@@ -694,9 +712,9 @@ impl Vm {
     /// Apply a fused slot op: shared shape-checking for the superinstructions
     /// so the main loop and the contract loop stay byte-identical to the
     /// generic instruction sequences they replace.
-    fn call(&mut self, name: &str, args: Vec<Value>, span: Span) -> VResult<()> {
+    fn call(&mut self, name: &str, args: &[Value], span: Span) -> VResult<()> {
         if let Some(id) = builtins::lookup(name) {
-            let v = builtins::call(id, &args, span, &self.sink)?;
+            let v = builtins::call(id, args, span, &self.sink)?;
             self.push(v);
             return Ok(());
         }
@@ -717,7 +735,7 @@ impl Vm {
         )
     }
 
-    fn call_function(&mut self, proto: Rc<FnProto>, args: Vec<Value>, span: Span) -> VResult<()> {
+    fn call_function(&mut self, proto: Rc<FnProto>, args: &[Value], span: Span) -> VResult<()> {
         if args.len() != proto.params.len() {
             return err(
                 ErrorKind::Type,
@@ -746,7 +764,7 @@ impl Vm {
             if contract.clause != ClauseKind::Requires {
                 continue;
             }
-            let mut slots: Vec<Value> = args.clone();
+            let mut slots: Vec<Value> = args.to_vec();
             let mut init = vec![true; args.len()];
             init.resize(contract.chunk.nlocals as usize, false);
             slots.resize(contract.chunk.nlocals as usize, Value::None);
@@ -769,7 +787,19 @@ impl Vm {
         // returns 1 and the VM body below runs instead, so semantics are
         // exactly the VM's.
         if let Some(nf) = crate::native::lookup(&proto, &self.module) {
-            let arg_bits: Vec<u64> = args.iter().map(|v| v.to_bits()).collect();
+            // F3: stack-allocated argument bits for up to 8 args (no Vec
+            // allocation per native call).
+            let mut stack_bits = [0u64; 8];
+            let mut heap_bits: Vec<u64> = Vec::new();
+            let arg_bits: &[u64] = if args.len() <= 8 {
+                for (i, v) in args.iter().enumerate() {
+                    stack_bits[i] = v.to_bits();
+                }
+                &stack_bits[..args.len()]
+            } else {
+                heap_bits = args.iter().map(|v| v.to_bits()).collect();
+                &heap_bits
+            };
             let mut out: u64 = 0;
             let mut nctx = crate::native::NativeCtx {
                 depth: self.frames.len() as u64,
@@ -791,7 +821,7 @@ impl Vm {
             }
         }
 
-        let mut slots = args;
+        let mut slots: Vec<Value> = args.to_vec();
         let mut init = vec![true; proto.nparams as usize];
         init.resize(proto.body.nlocals as usize, false);
         slots.resize(proto.body.nlocals as usize, Value::None);

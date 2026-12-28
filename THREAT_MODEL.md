@@ -127,12 +127,18 @@ without a label is treated as L0.
     matmul, softmax over arrays) preserve the scalar loop's operation
     order and are bit-identical (no tolerance gate); they bail to the VM
     on anything outside the fast path, and `HELIX_NO_ARRAY_HELPERS=1`
-    disables them for paired A/B measurement. The E3 vector-exp softmax
-    path (`HELIX_VEC_EXP=1`) is opt-in and tolerance-only: its polynomial
-    exp is 1 ulp from libm over [-700, 10] and its sum is reassociated,
-    so the output differs in the last bits; the default path stays
-    bit-identical. The 8x4 matmul micro-kernel keeps the per-cell k order
-    and is bit-identical.
+    disables them for paired A/B measurement. The E3/F1 vector-exp softmax
+    path (`HELIX_VEC_EXP=1`) is opt-in and tolerance-only: its degree-10
+    polynomial exp is within 3e-13 relative error of libm over [-700, 0]
+    (inside the 1e-12 tolerance gate) and its sum is reassociated, so the
+    output differs in the last bits; the default path stays bit-identical.
+    The 8x4 matmul micro-kernel (NEON 2-wide, no FMA) keeps the per-cell k
+    order and is bit-identical; the no-canonicalization fast path is only
+    taken when the inputs contain no NaN (invalid operations produce the
+    positive default NaN). The opt-in threaded matmul
+    (`HELIX_MATMUL_THREADS=N`, default 1) splits rows only, so every
+    cell's k order is unchanged and the result is bit-identical to the
+    serial path; contract checks stay at the call boundary.
 14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

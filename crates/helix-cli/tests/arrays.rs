@@ -254,3 +254,77 @@ fn vec_exp_softmax_is_tolerance_gated() {
     assert!(a != b, "vec exp path should differ in the last bits (tolerance-only)");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const ARR_MATMUL_128: &str = "\
+@requires(n >= 0)
+@requires(len(A) == n and len(B) == n)
+@requires(forall(r, 0, n, len(A[r]) == n and len(B[r]) == n))
+def matmul(A, B, n):
+    result = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            cell = 0.0
+            k = 0
+            while k < n:
+                cell = cell + A[r][k] * B[k][c]
+                k = k + 1
+            row[c] = cell
+            c = c + 1
+        result = result + [row]
+        r = r + 1
+    return result
+
+n = 128
+A = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        row[c] = ((r * n + c) % 7) * 0.5
+        c = c + 1
+    A = A + [row]
+    r = r + 1
+B = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        row[c] = ((r + c) % 5) * 0.25
+        c = c + 1
+    B = B + [row]
+    r = r + 1
+C = matmul(A, B, n)
+print(C[0][0] + C[n - 1][n - 1])
+print(C[63][17])
+";
+
+#[test]
+fn threaded_matmul_is_bit_identical_to_serial() {
+    // F2: the opt-in row-blocked threaded matmul (HELIX_MATMUL_THREADS=4)
+    // must produce exactly the serial path's output (per-cell k order is
+    // unchanged; parallelism is over rows only).
+    let dir = std::env::temp_dir().join(format!("helix-f2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("matmul_threads.hx");
+    std::fs::write(&file, ARR_MATMUL_128).expect("write");
+
+    let serial = helix().arg("run").arg("--vm").arg(&file).output().expect("serial");
+    assert!(serial.status.success());
+    let threaded = helix()
+        .env("HELIX_MATMUL_THREADS", "4")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("threaded");
+    assert!(threaded.status.success());
+    assert_eq!(serial.stdout, threaded.stdout, "threaded matmul must be bit-identical to serial");
+    let eval = helix().arg("run").arg(&file).output().expect("eval");
+    assert_eq!(serial.stdout, eval.stdout, "serial matmul must match the evaluator");
+    let _ = std::fs::remove_dir_all(&dir);
+}

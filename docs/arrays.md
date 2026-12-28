@@ -136,7 +136,22 @@ E3 variants on the raw-buffer helpers:
 * **8x4 matmul micro-kernel** (default; `HELIX_MATMUL_4X4=1` selects the
   4x4 variant for A/B): 8 rows x 4 columns, the 4 B values loaded once per
   k and reused across the 8 rows, 32 fp64 accumulators; per-cell k order
-  is unchanged, so it stays bit-identical to the scalar loop.
+  is unchanged, so it stays bit-identical to the scalar loop. F2 adds a
+  2-wide NEON variant (separate vmulq + vaddq, no FMA, same rounding) and
+  a no-canonicalization fast path when the inputs contain no NaN (invalid
+  operations produce the positive default NaN, so the `Value::Float`
+  canonicalization is a no-op; NaN inputs take the canonicalizing path).
+* **Threaded matmul** (`HELIX_MATMUL_THREADS=N`, default 1 = serial,
+  clamped to 1..=16; active for n >= 128): rows are split across a lazy
+  persistent worker pool (the calling thread runs one row block); each
+  cell still accumulates over k in increasing order, so the result is
+  bit-identical to the serial path (a CLI test checks it). Parallelism is
+  over rows only; contract checks are unchanged at the call boundary.
+* **F1 vector exp**: the `HELIX_VEC_EXP=1` path uses a degree-10
+  polynomial (max relative error 3.0e-13 over [-700, 0], inside the 1e-12
+  tolerance gate), a four-lane max scan with the same `>` semantics
+  (bit-identical max), four sum accumulators (reassociated sum) and a
+  vectorizable normalize pass.
 
 ## Scope (declared)
 

@@ -16,7 +16,7 @@ while i < n:
     i = i + 1
 k = 0
 r = 0.0
-while k < 20001:
+while k < 100001:
     r = dot(xs, ys, n)
     k = k + 1
 print(r)

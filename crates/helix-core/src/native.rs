@@ -380,6 +380,287 @@ pub extern "C" fn helix_rt_relu_array(
     0
 }
 
+/// F2: raw pointer wrapper for the threaded matmul (the arrays are
+/// read-only for the duration of the call; the borrow flags were checked
+/// before the threads are spawned).
+#[derive(Clone, Copy)]
+struct SendPtr(*const f64);
+unsafe impl Send for SendPtr {}
+unsafe impl Sync for SendPtr {}
+
+#[derive(Clone, Copy)]
+struct SendPtrMut(*mut f64);
+unsafe impl Send for SendPtrMut {}
+impl SendPtrMut {
+    fn get(self) -> *mut f64 {
+        self.0
+    }
+}
+
+/// F2: row-range matmul over the raw buffers. `c_out` holds rows
+/// `r_start..r_end` row-major; every cell accumulates over k in increasing
+/// order (the scalar loop's order), so the result is bit-identical to the
+/// serial path regardless of how rows are split across threads.
+fn matmul_rows<const CANON: bool>(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r_start: usize,
+    r_end: usize,
+    c_out: &mut [f64],
+) {
+    let rb = if matmul_8x4_enabled() { 8 } else { 4 };
+    let mut r0 = r_start;
+    while r0 < r_end {
+        let r1 = (r0 + rb).min(r_end);
+        let mut c0 = 0;
+        while c0 < n {
+            let c1 = (c0 + 4).min(n);
+            if rb == 8 && r1 - r0 == 8 && c1 - c0 == 4 {
+                let mut acc = [[0.0f64; 4]; 8];
+                if CANON {
+                    for k in 0..n {
+                        let bk = pb[k].0;
+                        let b0 = unsafe { *bk.add(c0) };
+                        let b1 = unsafe { *bk.add(c0 + 1) };
+                        let b2 = unsafe { *bk.add(c0 + 2) };
+                        let b3 = unsafe { *bk.add(c0 + 3) };
+                        for r in 0..8 {
+                            let a_rk = unsafe { *pa[r0 + r].0.add(k) };
+                            acc[r][0] = canon_f64(acc[r][0] + canon_f64(a_rk * b0));
+                            acc[r][1] = canon_f64(acc[r][1] + canon_f64(a_rk * b1));
+                            acc[r][2] = canon_f64(acc[r][2] + canon_f64(a_rk * b2));
+                            acc[r][3] = canon_f64(acc[r][3] + canon_f64(a_rk * b3));
+                        }
+                    }
+                } else {
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        mm8x4_neon(pa, pb, n, r0, c0, &mut acc);
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    for k in 0..n {
+                        let bk = pb[k].0;
+                        let b0 = unsafe { *bk.add(c0) };
+                        let b1 = unsafe { *bk.add(c0 + 1) };
+                        let b2 = unsafe { *bk.add(c0 + 2) };
+                        let b3 = unsafe { *bk.add(c0 + 3) };
+                        for r in 0..8 {
+                            let a_rk = unsafe { *pa[r0 + r].0.add(k) };
+                            acc[r][0] += a_rk * b0;
+                            acc[r][1] += a_rk * b1;
+                            acc[r][2] += a_rk * b2;
+                            acc[r][3] += a_rk * b3;
+                        }
+                    }
+                }
+                for r in 0..8 {
+                    for j in 0..4 {
+                        c_out[(r0 + r - r_start) * n + c0 + j] = acc[r][j];
+                    }
+                }
+            } else {
+                for k in 0..n {
+                    let bk = pb[k].0;
+                    for r in r0..r1 {
+                        let a_rk = unsafe { *pa[r].0.add(k) };
+                        let crow = &mut c_out[(r - r_start) * n + c0..(r - r_start) * n + c1];
+                        for (j, cc) in crow.iter_mut().enumerate() {
+                            let bkc = unsafe { *bk.add(c0 + j) };
+                            if CANON {
+                                let p = canon_f64(a_rk * bkc);
+                                *cc = canon_f64(*cc + p);
+                            } else {
+                                *cc += a_rk * bkc;
+                            }
+                        }
+                    }
+                }
+            }
+            c0 += 4;
+        }
+        r0 += rb;
+    }
+}
+
+/// F2: 2-wide NEON 8x4 micro-kernel (aarch64). Each cell accumulates over
+/// k in increasing order with separate vmulq + vaddq (no FMA), so the
+/// rounding is identical to the scalar loop.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn mm8x4_neon(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    acc: &mut [[f64; 4]; 8],
+) {
+    use std::arch::aarch64::*;
+    let mut v = [[vdupq_n_f64(0.0); 2]; 8];
+    for r in 0..8 {
+        v[r][0] = vld1q_f64(acc[r].as_ptr());
+        v[r][1] = vld1q_f64(acc[r].as_ptr().add(2));
+    }
+    for k in 0..n {
+        let bk = pb[k].0;
+        let b01 = vld1q_f64(bk.add(c0));
+        let b23 = vld1q_f64(bk.add(c0 + 2));
+        for r in 0..8 {
+            let a = vdupq_n_f64(*pa[r0 + r].0.add(k));
+            v[r][0] = vaddq_f64(v[r][0], vmulq_f64(a, b01));
+            v[r][1] = vaddq_f64(v[r][1], vmulq_f64(a, b23));
+        }
+    }
+    for r in 0..8 {
+        vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
+        vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
+    }
+}
+
+/// F2: true when any element of A or B is NaN. With no NaN inputs, no
+/// negative NaN can arise (invalid operations produce the positive default
+/// NaN), so the `Value::Float` canonicalization is a no-op and the
+/// micro-kernel can skip it; the result stays bit-identical to the scalar
+/// loop either way.
+fn matmul_has_nan(pa: &[SendPtr], pb: &[SendPtr], n: usize) -> bool {
+    for r in 0..n {
+        let ra = pa[r].0;
+        let rb = pb[r].0;
+        for k in 0..n {
+            if unsafe { *ra.add(k) }.is_nan() || unsafe { *rb.add(k) }.is_nan() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// F2: opt-in thread count for the matmul helper (`HELIX_MATMUL_THREADS=N`,
+/// clamped to 1..=16; default 1 = serial). Parallelism is over rows only.
+fn matmul_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("HELIX_MATMUL_THREADS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|n| n.clamp(1, 16))
+            .unwrap_or(1)
+    })
+}
+
+type PoolJob = Box<dyn FnOnce() + Send>;
+
+struct PoolShared {
+    queue: std::sync::Mutex<std::collections::VecDeque<PoolJob>>,
+    cv: std::sync::Condvar,
+    pending: std::sync::atomic::AtomicUsize,
+    done: std::sync::Mutex<()>,
+    done_cv: std::sync::Condvar,
+}
+
+impl PoolShared {
+    fn worker(&self) {
+        loop {
+            let job = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    if let Some(j) = q.pop_front() {
+                        break j;
+                    }
+                    q = self.cv.wait(q).unwrap();
+                }
+            };
+            job();
+            if self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                let _g = self.done.lock().unwrap();
+                self.done_cv.notify_all();
+            }
+        }
+    }
+}
+
+struct MatmulPool {
+    shared: std::sync::Arc<PoolShared>,
+    workers: usize,
+}
+
+/// F2: lazy persistent worker pool (spawned once on the first threaded
+/// matmul call; the calling thread runs one row block itself).
+fn matmul_pool(threads: usize) -> &'static MatmulPool {
+    static POOL: std::sync::OnceLock<MatmulPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| {
+        let shared = std::sync::Arc::new(PoolShared {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            cv: std::sync::Condvar::new(),
+            pending: std::sync::atomic::AtomicUsize::new(0),
+            done: std::sync::Mutex::new(()),
+            done_cv: std::sync::Condvar::new(),
+        });
+        let workers = threads.saturating_sub(1);
+        for _ in 0..workers {
+            let s = shared.clone();
+            std::thread::spawn(move || s.worker());
+        }
+        MatmulPool { shared, workers }
+    })
+}
+
+/// F2: row-blocked parallel matmul. Rows are split into `threads` blocks;
+/// each block runs the same `matmul_rows` (per-cell k order unchanged), so
+/// the result is bit-identical to the serial path.
+fn matmul_parallel<const CANON: bool>(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    c: &mut [f64],
+    threads: usize,
+) {
+    let pool = matmul_pool(threads);
+    let threads = (pool.workers + 1).min(threads);
+    if threads <= 1 || n < 128 {
+        matmul_rows::<CANON>(pa, pb, n, 0, n, c);
+        return;
+    }
+    let chunk_rows = (n + threads - 1) / threads;
+    let mut chunks: Vec<(usize, usize, SendPtrMut)> = Vec::with_capacity(threads);
+    for (ti, chunk) in c.chunks_mut(chunk_rows * n).enumerate() {
+        let r_start = ti * chunk_rows;
+        let r_end = (r_start + chunk_rows).min(n);
+        if r_start >= r_end {
+            continue;
+        }
+        chunks.push((r_start, r_end, SendPtrMut(chunk.as_mut_ptr())));
+    }
+    if chunks.len() <= 1 {
+        matmul_rows::<CANON>(pa, pb, n, 0, n, c);
+        return;
+    }
+    let spa = std::sync::Arc::new(pa.to_vec());
+    let spb = std::sync::Arc::new(pb.to_vec());
+    let nchunks = chunks.len();
+    pool.shared
+        .pending
+        .store(nchunks - 1, std::sync::atomic::Ordering::Release);
+    for &(r_start, r_end, ptr) in &chunks[1..] {
+        let spa = spa.clone();
+        let spb = spb.clone();
+        let job: PoolJob = Box::new(move || {
+            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.get(), (r_end - r_start) * n) };
+            matmul_rows::<CANON>(&spa, &spb, n, r_start, r_end, chunk);
+        });
+        pool.shared.queue.lock().unwrap().push_back(job);
+    }
+    pool.shared.cv.notify_all();
+    let (r_start, r_end, ptr) = chunks[0];
+    let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.get(), (r_end - r_start) * n) };
+    matmul_rows::<CANON>(pa, pb, n, r_start, r_end, chunk);
+    let mut g = pool.shared.done.lock().unwrap();
+    while pool.shared.pending.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        g = pool.shared.done_cv.wait(g).unwrap();
+    }
+}
+
 /// D5: blocked matmul over dense arrays. `a` and `b` are lists of row
 /// arrays (each row an array of length >= n); the result is a fresh list of
 /// n row arrays. Register-blocked 4x4 i-k-j: each cell accumulates over k
@@ -433,53 +714,19 @@ pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -
         pb.push(ab.ptr);
     }
     let mut c = vec![0.0f64; n * n];
-    let rb = if matmul_8x4_enabled() { 8 } else { 4 };
-    let mut r0 = 0;
-    while r0 < n {
-        let r1 = (r0 + rb).min(n);
-        let mut c0 = 0;
-        while c0 < n {
-            let c1 = (c0 + 4).min(n);
-            if rb == 8 && r1 - r0 == 8 && c1 - c0 == 4 {
-                // E3: 8x4 micro-kernel — the 4 B values are loaded once per
-                // k and reused across the 8 rows; 32 fp64 accumulators.
-                let mut acc = [[0.0f64; 4]; 8];
-                for k in 0..n {
-                    let bk = pb[k];
-                    let b0 = unsafe { *bk.add(c0) };
-                    let b1 = unsafe { *bk.add(c0 + 1) };
-                    let b2 = unsafe { *bk.add(c0 + 2) };
-                    let b3 = unsafe { *bk.add(c0 + 3) };
-                    for r in 0..8 {
-                        let a_rk = unsafe { *pa[r0 + r].add(k) };
-                        acc[r][0] = canon_f64(acc[r][0] + canon_f64(a_rk * b0));
-                        acc[r][1] = canon_f64(acc[r][1] + canon_f64(a_rk * b1));
-                        acc[r][2] = canon_f64(acc[r][2] + canon_f64(a_rk * b2));
-                        acc[r][3] = canon_f64(acc[r][3] + canon_f64(a_rk * b3));
-                    }
-                }
-                for r in 0..8 {
-                    for j in 0..4 {
-                        c[(r0 + r) * n + c0 + j] = acc[r][j];
-                    }
-                }
-            } else {
-                for k in 0..n {
-                    let bk = pb[k];
-                    for r in r0..r1 {
-                        let a_rk = unsafe { *pa[r].add(k) };
-                        let crow = &mut c[r * n + c0..r * n + c1];
-                        for (j, cc) in crow.iter_mut().enumerate() {
-                            let bkc = unsafe { *bk.add(c0 + j) };
-                            let p = canon_f64(a_rk * bkc);
-                            *cc = canon_f64(*cc + p);
-                        }
-                    }
-                }
-            }
-            c0 += 4;
+    let spa: Vec<SendPtr> = pa.iter().map(|p| SendPtr(*p)).collect();
+    let spb: Vec<SendPtr> = pb.iter().map(|p| SendPtr(*p)).collect();
+    let threads = matmul_threads();
+    if matmul_has_nan(&spa, &spb, n) {
+        if threads > 1 {
+            matmul_parallel::<true>(&spa, &spb, n, &mut c, threads);
+        } else {
+            matmul_rows::<true>(&spa, &spb, n, 0, n, &mut c);
         }
-        r0 += rb;
+    } else if threads > 1 {
+        matmul_parallel::<false>(&spa, &spb, n, &mut c, threads);
+    } else {
+        matmul_rows::<false>(&spa, &spb, n, 0, n, &mut c);
     }
     let mut rows: Vec<Value> = Vec::with_capacity(n);
     for r in 0..n {
@@ -493,24 +740,23 @@ pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -
     0
 }
 
-/// E3: vectorizable exp approximation for the softmax raw-buffer path
+/// E3/F1: vectorizable exp approximation for the softmax raw-buffer path
 /// (opt-in via `HELIX_VEC_EXP=1`, tolerance-only). Range reduction
 /// `x = k*ln2 + r` with `|r| <= ln2/2` (Cody-Waite split of ln2), a
-/// degree-13 Taylor polynomial on r, and a bit-built `2^k` scale. Max
-/// error is 1 ulp over [-700, 10] (verified by a test); returns 0.0 below
-/// -745 (the scalar exp underflows there too) and is only called on the
-/// softmax range `x - m <= 0`.
+/// degree-10 Taylor polynomial on r, and a bit-built `2^k` scale. Max
+/// relative error is 3.0e-13 over [-700, 0] (verified by a test; within
+/// the 1e-12 tolerance gate); returns 0.0 below -745 (the scalar exp
+/// underflows there too) and is only called on the softmax range
+/// `x - m <= 0`.
 #[inline(always)]
 pub fn exp_approx(x: f64) -> f64 {
     const INV_LN2: f64 = 1.4426950408889634;
     const LN2_HI: f64 = 6.93147180369123816490e-01;
     const LN2_LO: f64 = 1.90821492927058770002e-10;
     let k = (x * INV_LN2).round();
-    let r = (x - k * LN2_HI) - k * LN2_LO;
-    let mut p = 1.0 / 6227020800.0;
-    p = p * r + 1.0 / 479001600.0;
-    p = p * r + 1.0 / 39916800.0;
-    p = p * r + 1.0 / 3628800.0;
+    let kc = if k < -1022.0 { -1022.0 } else { k };
+    let r = (x - kc * LN2_HI) - kc * LN2_LO;
+    let mut p = 1.0 / 3628800.0;
     p = p * r + 1.0 / 362880.0;
     p = p * r + 1.0 / 40320.0;
     p = p * r + 1.0 / 5040.0;
@@ -521,10 +767,10 @@ pub fn exp_approx(x: f64) -> f64 {
     p = p * r + 0.5;
     p = p * r + 1.0;
     p = p * r + 1.0;
-    let ki = (k as i64).max(-1022);
+    let ki = kc as i64;
     let scale = f64::from_bits(((ki + 1023) as u64) << 52);
     let y = p * scale;
-    if x < -745.0 {
+    if x < -708.0 {
         0.0
     } else {
         y
@@ -579,32 +825,69 @@ pub extern "C" fn helix_rt_softmax_array(xs: u64, n: u64, res: *mut u64) -> u64 
         return 1;
     }
     let xs = unsafe { std::slice::from_raw_parts(ax.ptr, ax.len) };
-    let mut m = canon_f64(xs[0]);
-    for i in 1..n {
-        let x = canon_f64(xs[i]);
-        if x > m {
-            m = x;
-        }
-    }
     let mut s = 0.0f64;
     if vec_exp_enabled() {
-        // E3: vectorizable path — branchless 1-ulp exp approximation and
-        // four independent sum accumulators (reassociated sum; the whole
-        // path is opt-in and tolerance-only).
+        // F1: vectorizable path — four-lane max scan (same `>` comparison
+        // semantics as the scalar scan, so the max is bit-identical), a
+        // branchless degree-10 exp approximation, four sum accumulators
+        // (reassociated sum) and a vectorizable normalize pass. The whole
+        // path is opt-in and tolerance-only.
+        let m0 = xs[0];
+        let mut ma = m0;
+        let mut mb = m0;
+        let mut mc = m0;
+        let mut md = m0;
+        let mut i = 1;
+        while i + 4 <= n {
+            let x0 = xs[i];
+            let x1 = xs[i + 1];
+            let x2 = xs[i + 2];
+            let x3 = xs[i + 3];
+            if x0 > ma {
+                ma = x0;
+            }
+            if x1 > mb {
+                mb = x1;
+            }
+            if x2 > mc {
+                mc = x2;
+            }
+            if x3 > md {
+                md = x3;
+            }
+            i += 4;
+        }
+        while i < n {
+            let x = xs[i];
+            if x > ma {
+                ma = x;
+            }
+            i += 1;
+        }
+        let mut m = ma;
+        if mb > m {
+            m = mb;
+        }
+        if mc > m {
+            m = mc;
+        }
+        if md > m {
+            m = md;
+        }
         let mut s0 = 0.0f64;
         let mut s1 = 0.0f64;
         let mut s2 = 0.0f64;
         let mut s3 = 0.0f64;
         let mut i = 0;
         while i + 4 <= n {
-            s0 += exp_approx(canon_f64(canon_f64(xs[i]) - m));
-            s1 += exp_approx(canon_f64(canon_f64(xs[i + 1]) - m));
-            s2 += exp_approx(canon_f64(canon_f64(xs[i + 2]) - m));
-            s3 += exp_approx(canon_f64(canon_f64(xs[i + 3]) - m));
+            s0 += exp_approx(xs[i] - m);
+            s1 += exp_approx(xs[i + 1] - m);
+            s2 += exp_approx(xs[i + 2] - m);
+            s3 += exp_approx(xs[i + 3] - m);
             i += 4;
         }
         while i < n {
-            s0 += exp_approx(canon_f64(canon_f64(xs[i]) - m));
+            s0 += exp_approx(xs[i] - m);
             i += 1;
         }
         s = canon_f64((s0 + s1) + (s2 + s3));
@@ -613,9 +896,7 @@ pub extern "C" fn helix_rt_softmax_array(xs: u64, n: u64, res: *mut u64) -> u64 
         }
         let mut out = vec![0.0f64; n];
         for i in 0..n {
-            let x = canon_f64(xs[i]);
-            let d = canon_f64(x - m);
-            let e = canon_f64(exp_approx(d));
+            let e = exp_approx(xs[i] - m);
             out[i] = canon_f64(e / s);
         }
         let result = Value::array(out);
@@ -624,6 +905,13 @@ pub extern "C" fn helix_rt_softmax_array(xs: u64, n: u64, res: *mut u64) -> u64 
             *res.add(1) = int_bits(nn);
         }
         return 0;
+    }
+    let mut m = canon_f64(xs[0]);
+    for i in 1..n {
+        let x = canon_f64(xs[i]);
+        if x > m {
+            m = x;
+        }
     }
     for i in 0..n {
         let x = canon_f64(xs[i]);

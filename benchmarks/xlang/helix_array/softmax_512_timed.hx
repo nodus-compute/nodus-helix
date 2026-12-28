@@ -24,7 +24,7 @@ while i < n:
     xs[i] = ((i * 13) % 29) * 0.1 - 1.4
     i = i + 1
 k = 0
-while k < 4001:
+while k < 10001:
     p = softmax(xs, n)
     k = k + 1
 print(p[0])
