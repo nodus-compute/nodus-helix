@@ -15,7 +15,12 @@ CPython, NumPy, Numba, Codon, Julia (naive loops and broadcast), and Rust.
 * `helix_array/` — the same programs over dense `zeros(n)` arrays (D1/D3);
   the driver's `helix_array` column runs them with the default scalar
   native path and `helix_array_vec` with `HELIX_SIMD_REASSOC=1` (the
-  vectorized dot loop, opt-in and tolerance-only).
+  vectorized dot loop, opt-in and tolerance-only). The fast vectorized
+  cells use `*_timed_vec.hx` (5× the calls, 25–70 ms of kernel work per
+  timed run) so the timed-vs-warm difference stays above startup noise;
+  `helix_nc/softmax_1024_timed_vm.hx` uses 1000 calls so the VM column
+  stays under the 50M-step budget (the F4 timed file hit the budget and
+  timed the error path).
 * `xlang_bench.py` — the driver: builds/uses the binaries, runs the
   matrix, prints µs per kernel call. Tool paths can be overridden with
   `HELIX_BIN`, `PYTHON`, `VENV_PYTHON`, `JULIA`, `CODON_BIN`, `RUST_BIN`.

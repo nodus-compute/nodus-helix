@@ -26,11 +26,17 @@ def calls_for(tool, kernel, n):
         return {("dot", 256): 40000, ("dot", 512): 20000, ("dot", 1024): 10000,
                 ("matmul", 16): 600, ("matmul", 32): 75, ("matmul", 64): 10,
                 ("softmax", 256): 2500, ("softmax", 512): 4000, ("softmax", 1024): 2500}[(kernel, n)]
-    if tool in ("helix_array", "helix_array_vec", "helix_array_mt"):
+    if tool == "helix_array_vec":
+        # H: the vectorized cells are fast (0.03-4 us), so use 5x the calls
+        # (25-70 ms of kernel work per timed run) to stay above startup noise.
+        return {("dot", 256): 1000000, ("dot", 512): 500000, ("dot", 1024): 250000,
+                ("matmul", 16): 40000, ("matmul", 32): 8000, ("matmul", 64): 2000,
+                ("softmax", 256): 40000, ("softmax", 512): 20000, ("softmax", 1024): 10000}[(kernel, n)]
+    if tool in ("helix_array", "helix_array_mt"):
         # F4: larger call counts so the timed-vs-warm CPU-time difference is
         # well above process-startup noise (25-120 ms of kernel work).
         return {("dot", 256): 200000, ("dot", 512): 100000, ("dot", 1024): 50000,
-                ("matmul", 16): 20000, ("matmul", 32): 8000, ("matmul", 64): 2000,
+                ("matmul", 16): 40000, ("matmul", 32): 8000, ("matmul", 64): 2000,
                 ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
     if tool == "cpython":
         return {("dot", 256): 20000, ("dot", 512): 10000, ("dot", 1024): 5000,
@@ -74,9 +80,15 @@ def helix_cell(tool, kernel, n, pairs=3):
         env = {"HELIX_SIMD_REASSOC": "1", "HELIX_VEC_EXP": "1"}
     elif tool == "helix_array_mt":
         env = {"HELIX_MATMUL_THREADS": "4"}
-    hdir = f"{H}_array" if tool in ("helix_array", "helix_array_vec", "helix_array_mt") else f"{H}_nc"
+    hdir = f"{ROOT}/helix_array" if tool in ("helix_array", "helix_array_vec", "helix_array_mt") else f"{ROOT}/helix_nc"
     warm_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_warm.hx"]
-    timed_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_timed.hx"]
+    suffix = "_timed_vec" if tool == "helix_array_vec" and kernel in ("dot", "softmax") else "_timed"
+    if tool == "helix_vm" and kernel == "softmax" and n == 1024:
+        # 2500 calls exceed the 50M-step budget on the VM; 1000 calls stay
+        # under it (the F4 cell timed the error path).
+        calls = 1000
+        suffix = "_timed_vm"
+    timed_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}{suffix}.hx"]
     warm_t, timed_t = [], []
     out = None
     wall = tool == "helix_array_mt"

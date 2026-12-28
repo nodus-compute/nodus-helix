@@ -585,11 +585,12 @@ variants on the D5 raw-buffer helpers:
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
-macOS 27.2). Versions: Helix this repo at D5 (release build, rustc
+macOS 27.2). Versions: Helix this repo at H (Wave H, release build, rustc
 1.103.0-nightly), CPython 3.9.6, NumPy 2.0.2, Numba 0.60.0, Codon 0.20.9,
 Julia 1.13.5, Rust 1.103.0-nightly (`rustc -O`). Every kernel is
 single-threaded except NumPy's `A @ B`, which calls Accelerate's BLAS and
-may use multiple threads.
+may use multiple threads. All columns were re-measured in one session with
+the H binary.
 
 **Methodology.** CPU time, not wall time. Non-Helix tools time the kernel
 loop in-process with a monotonic clock after a warmup call (so JIT
@@ -600,7 +601,8 @@ run, minimum of 3 interleaved pairs, divided by calls. All Helix columns
 are the kernel bodies without contract evaluation (the same algorithm the
 other columns run); the cost of the contracts is in the contract-overhead
 table above. `Helix native` is `helix run --vm` with the Cranelift native
-path over lists; `Helix VM` is `HELIX_NO_NATIVE=1`; `Helix array` is the
+path over lists (H: the driver loop and eligible calls run native-to-native,
+no VM re-entry); `Helix VM` is `HELIX_NO_NATIVE=1`; `Helix array` is the
 same kernel over dense `zeros(n)` arrays with the D5 raw-buffer helpers
 (relu/matmul/softmax; serial, 8×4 NEON micro-kernel for matmul);
 `Helix array+vec` is the array kernel with `HELIX_SIMD_REASSOC=1
@@ -613,28 +615,31 @@ differences are noise).
 
 | kernel | n | Helix native | Helix VM | Helix array | Helix array+vec | Helix array mt | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| dot | 256 | 1.92 µs | 7.23 µs | 2.08 µs | 0.33 µs | 2.08 µs | 11.94 µs | 0.34 µs | 0.09 µs | 0.10 µs | 0.21 µs | 0.11 µs | 0.44 µs |
-| dot | 512 | 3.81 µs | 14.48 µs | 3.87 µs | 0.41 µs | 3.88 µs | 24.61 µs | 0.55 µs | 0.22 µs | 0.24 µs | 0.33 µs | 0.26 µs | 0.44 µs |
-| dot | 1024 | 7.34 µs | 28.41 µs | 7.45 µs | 0.60 µs | 7.52 µs | 52.14 µs | 0.90 µs | 0.57 µs | 0.60 µs | 0.53 µs | 0.62 µs | 0.75 µs |
-| matmul | 16 | 63.3 µs | 176.7 µs | 1.31 µs | 1.32 µs | 1.36 µs | 270.0 µs | 1.93 µs | 3.37 µs | 2.68 µs | 0.85 µs | 3.12 µs | 2.11 µs |
-| matmul | 32 | 455.3 µs | 1330.3 µs | 4.82 µs | 4.80 µs | 4.95 µs | 1913.3 µs | 11.85 µs | 21.75 µs | 14.47 µs | 3.68 µs | 22.36 µs | 2.28 µs |
-| matmul | 64 | 3891.9 µs | 10460.1 µs | 28.84 µs | 28.68 µs | 28.59 µs | 15805.1 µs | 89.07 µs | 165.95 µs | 120.46 µs | 41.56 µs | 171.49 µs | 3.71 µs |
-| softmax | 256 | 11.04 µs | 44.66 µs | 2.85 µs | 1.42 µs | 2.80 µs | 45.64 µs | 3.46 µs | 3.48 µs | 2.46 µs | 1.78 µs | 1.49 µs | 2.90 µs |
-| softmax | 512 | 21.83 µs | 84.56 µs | 5.33 µs | 2.59 µs | 5.33 µs | 98.74 µs | 7.00 µs | 6.90 µs | 4.55 µs | 3.28 µs | 2.87 µs | 3.48 µs |
-| softmax | 1024 | 40.20 µs | 134.60 µs | 10.38 µs | 4.78 µs | 10.30 µs | 199.15 µs | 13.62 µs | 13.35 µs | 9.40 µs | 5.61 µs | 5.79 µs | 5.42 µs |
+| dot | 256 | 1.45 µs | 6.86 µs | 1.50 µs | 0.076 µs | 1.51 µs | 10.08 µs | 0.30 µs | 0.079 µs | 0.093 µs | 0.158 µs | 0.080 µs | 0.34 µs |
+| dot | 512 | 2.87 µs | 12.95 µs | 2.86 µs | 0.138 µs | 2.86 µs | 19.93 µs | 0.40 µs | 0.181 µs | 0.226 µs | 0.243 µs | 0.182 µs | 0.35 µs |
+| dot | 1024 | 5.39 µs | 25.32 µs | 5.66 µs | 0.255 µs | 5.67 µs | 40.73 µs | 0.67 µs | 0.427 µs | 0.510 µs | 0.389 µs | 0.438 µs | 0.60 µs |
+| matmul | 16 | 49.96 µs | 152.54 µs | 0.879 µs | 0.875 µs | 0.890 µs | 207.32 µs | 1.59 µs | 2.53 µs | 2.30 µs | 0.696 µs | 2.30 µs | 1.63 µs |
+| matmul | 32 | 369.84 µs | 1152.69 µs | 3.62 µs | 3.69 µs | 3.55 µs | 1557.98 µs | 9.30 µs | 16.93 µs | 12.32 µs | 2.75 µs | 16.44 µs | 1.79 µs |
+| matmul | 64 | 2846.0 µs | 8961.3 µs | 22.56 µs | 22.33 µs | 22.17 µs | 12372.6 µs | 69.94 µs | 129.73 µs | 106.15 µs | 28.96 µs | 126.21 µs | 3.18 µs |
+| softmax | 256 | 8.13 µs | 35.35 µs | 2.07 µs | 0.934 µs | 2.11 µs | 35.58 µs | 2.79 µs | 2.71 µs | 2.17 µs | 1.21 µs | 1.02 µs | 2.07 µs |
+| softmax | 512 | 15.86 µs | 68.99 µs | 4.08 µs | 1.83 µs | 4.00 µs | 75.70 µs | 5.38 µs | 5.31 µs | 3.94 µs | 2.27 µs | 2.18 µs | 2.88 µs |
+| softmax | 1024 | 32.96 µs | 138.49 µs | 8.19 µs | 3.63 µs | 8.23 µs | 160.25 µs | 10.61 µs | 10.50 µs | 7.65 µs | 4.16 µs | 4.17 µs | 3.99 µs |
 
-Columns: `Helix native` = `helix run --vm` over lists; `Helix VM` =
-`HELIX_NO_NATIVE=1`; `Helix array` = dense arrays with the D5 raw-buffer
-helpers (serial, 8×4 NEON micro-kernel for matmul); `Helix array+vec` =
+Columns: `Helix native` = `helix run --vm` over lists (H: driver loop and
+eligible calls native-to-native); `Helix VM` = `HELIX_NO_NATIVE=1`;
+`Helix array` = dense arrays with the D5 raw-buffer helpers (serial, 8×4
+NEON micro-kernel for matmul); `Helix array+vec` =
 `HELIX_SIMD_REASSOC=1 HELIX_VEC_EXP=1` (the opt-in tolerance-gated
 vectorized dot loop and softmax vector exp); `Helix array mt` =
 `HELIX_MATMUL_THREADS=4` (row-blocked threaded matmul, wall-time cell like
 the non-Helix columns; identical to `Helix array` below n=128, where the
 thread threshold sits, so the n=16–64 differences are noise). The Helix
-array cells now use larger call counts (25–120 ms of kernel work per timed
+array cells use larger call counts (25–120 ms of kernel work per timed
 run) so the timed-vs-warm CPU-time difference is well above process
-startup noise; the earlier D5 matrix's small-n matmul cells were noisy for
-that reason.
+startup noise; the `Helix array+vec` cells use 5× the calls of the other
+array cells (25–70 ms of work) because the vectorized cells are fast, and
+the `Helix VM` softmax n=1024 cell uses 1000 calls to stay under the
+50M-step budget (the F4 cell had timed the error path).
 
 **F1 — softmax vector exp (tolerance-gated).** The opt-in `HELIX_VEC_EXP=1`
 path now uses a shorter degree-10 polynomial (max relative error 3.0e-13
@@ -644,9 +649,9 @@ comparison semantics (bit-identical max), four sum accumulators
 (reassociated sum) and a vectorizable normalize pass. Paired A/B (wall
 time, long runs, 5 interleaved pairs, per call): softmax n=256 2.45 → 1.24
 µs (1.97×), n=512 4.82 → 2.38 µs (2.03×), n=1024 9.69 → 4.51 µs (2.15×)
-over the scalar libm path. Against Rust in the matrix: 1.42 vs 1.49 µs
-(1.04×), 2.59 vs 2.87 µs (1.11×), 4.78 vs 5.79 µs (1.21×) — Helix wins
-the softmax cells at all three sizes (and beats Codon, Julia, Numba,
+over the scalar libm path. Against Rust in the matrix: 0.934 vs 1.022 µs
+(1.09×), 1.826 vs 2.179 µs (1.19×), 3.632 vs 4.170 µs (1.15×) — Helix
+wins the softmax cells at all three sizes (and beats Codon, Julia, Numba,
 NumPy, CPython there). The default path keeps the scalar libm exp and
 stays bit-identical; the vec-exp path is covered by a tolerance test
 (max rel error < 1e-12) and the 3e-13 accuracy test.
@@ -666,31 +671,74 @@ threads (7 interleaved pairs, long runs): n=64 30.9 µs serial vs 35.3 µs
 at 4 threads (0.88× — dispatch overhead ~15–20 µs ≈ the work, so the
 threshold is n ≥ 128); n=128 227 → 115 µs (1.98× at 4t); n=256 1916 →
 645 µs (2.97× at 4t), 379 µs (5.06× at 8t). Against NumPy's BLAS in the
-matrix: matmul n=16 1.31 vs 2.11 µs (Helix wins), n=32 4.82 vs 2.28 µs
-(2.1× behind), n=64 28.84 vs 3.71 µs (7.8× behind — single-digit).
+matrix: matmul n=16 0.879 vs 1.632 µs (Helix wins), n=32 3.62 vs 1.79 µs
+(2.0× behind), n=64 22.56 vs 3.18 µs (7.1× behind — single-digit).
 
-**F3 — small-n dot overhead, diagnosed.** A null kernel (no loop) costs
-0.260 µs/call through the VM call boundary; removing the per-call
-String/Vec/arg_bits allocations (Rc name clone, stack args for ≤ 8 args,
-stack arg bits, direct-match builtin lookup) cut it to 0.182 µs/call
-(30%). The dot loop itself at n=256 is ~0.10 µs — at parity with Rust's
-0.105 µs — so the measured 3× deficit at n=256 (0.33 vs 0.11 µs) is the
-per-call VM boundary overhead, intrinsic to per-call invocation in a
-bytecode VM with dynamic name resolution; at n=1024 the loop dominates
-and Helix array+vec is 0.60 µs vs Rust 0.62 µs (parity/win). The
-parity-at-size claim stands; the small-n cell is labeled as call-bound.
+**F3 — small-n dot overhead, diagnosed (resolved by H3).** A null kernel
+(no loop) cost 0.260 µs/call through the VM call boundary; removing the
+per-call String/Vec/arg_bits allocations (Rc name clone, stack args for
+≤ 8 args, stack arg bits, direct-match builtin lookup) cut it to
+0.182 µs/call (30%). At D5 the dot loop itself at n=256 was ~0.10 µs, so
+the 3× deficit at n=256 (0.33 vs 0.11 µs) was the per-call VM boundary
+overhead. Wave H (H1/H2/H3) removed that boundary: the null call is now
+0.009 µs (H3) and the vectorized array dot is 0.076/0.138/0.255 µs at
+n=256/512/1024 vs Rust 0.080/0.182/0.438 µs. The remaining dot deficit is
+the default scalar list/array loop (1.45/2.87/5.39 µs and 1.50/2.86/5.66
+µs), not the call boundary.
+
+**H1/H2 — native-to-native calls and a native driver loop.** Eligible
+functions compile to a fast `extern "C"` ABI (context pointer + up to 8
+raw 64-bit argument words in registers, raw result word) and the module
+chunk (the driver loop) compiles to a native entry that calls them
+directly — no VM re-entry, no chunk lookup. Arguments are borrowed raw
+`Value` words (lists/arrays are handles passed without Rc clone or
+re-boxing; the callee's parameter slots alias the caller's handles and are
+never written or dropped), and the result word is returned raw with
+ownership transferred. A callee that is not eligible (contracts kept,
+> 8 params, writes a parameter, defined later, rebound by a module-level
+assignment, or a runtime error) bails out via the `FALLBACK` sentinel; the
+native main bails at the start of the statement that bailed (every
+statement starts with an empty stack, side effects before the bail are in
+the globals array, `MakeFunc`/`StoreName` bindings are replayed up to the
+resume ip) and the VM continues with the exact error/contract semantics.
+The differential corpus stays byte-identical with native on and off;
+`HELIX_NO_NATIVE=1` disables the path; THREAT_MODEL hole 17 documents the
+ABI and the fallback protocol.
+
+**H3 — null-call cost and dot, measured.** Paired A/B (old binary at
+751f235 vs the H binary, 7 interleaved pairs, child CPU time minus a
+one-call warm run, min of pairs, per call): null kernel (no loop,
+contract-free) 0.183 → 0.009 µs (21.6×); null kernel with a kept contract
+0.188 → 0.008 µs (24.3×) — both well under the 0.05 µs target (earlier
+5-pair runs gave 0.011/0.013 µs). The list dot cells: n=256 1.593 → 1.393
+µs (1.14×), n=512 3.000 → 2.770 µs (1.08×), n=1024 5.719 → 5.498 µs
+(1.04×) — the call overhead was a small fraction of the scalar list loop.
+The full matrix above was re-measured in one session with the H binary;
+the Helix columns moved as follows (paired A/B, old vs new): dot array+vec
+0.267 → 0.074 µs at n=256 (3.6×), 0.353 → 0.146 (2.4×) at n=512, 0.454 →
+0.259 (1.75×) at n=1024; matmul array n=16 1.036 → 0.837 µs (1.24×);
+softmax array+vec n=256 1.116 → 0.936 µs (1.19×); the VM column is
+unchanged (0.97–1.00×, noise). Where n=256 lands vs Rust: the vectorized
+array dot is 0.076 µs vs Rust 0.080 µs in the matrix (a tie within noise;
+the D5 session's Rust cell was 0.11 µs), while the default scalar list dot
+is 1.45 µs vs Rust 0.080 µs (18× behind — the scalar loop, not the call
+boundary).
 
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
 wins every softmax cell at n=256/512/1024 (vs Rust, Codon, Julia, Numba,
 NumPy, CPython), wins every matmul cell at n=16/32/64 against the scalar
-implementations (Rust, Codon, Julia, Numba, CPython) and at n=16 against
-NumPy, and ties or wins dot at n=1024 against Rust/Numba/NumPy. Honest
-losses that remain: dot at n=256/512 is 1.5–3.6× behind Rust/Codon/Julia
-(per-call VM boundary overhead, F3); matmul at n=32/64 is 2.1–7.8× behind
-NumPy's multithreaded BLAS (and far behind cuBLAS on the GPU, E2); and no
-language beats hand-tuned BLAS/cuBLAS on its home turf — that is never
-claimed.
+implementations (Rust, Codon, Julia loops, Numba, CPython) and at n=16
+against NumPy, and wins the dot cells at n=256/512/1024 with the opt-in
+vectorized array path (`Helix array+vec`, tolerance-gated: 0.076/0.138/
+0.255 µs vs Rust 0.080/0.182/0.438 µs — a tie at n=256 and 1.3–1.5× ahead
+at n=512/1024). Honest losses that remain: the default scalar dot paths
+(lists and arrays: 1.45/2.87/5.39 µs and 1.50/2.86/5.66 µs) are 12–18×
+behind Rust/Codon/Julia at all three sizes — the scalar loop, not the call
+boundary (now 0.009 µs, H3); matmul at n=32/64 is 2.0×/7.1× behind
+NumPy's multithreaded BLAS and 1.3× behind Julia's broadcast at n=16/32
+(Helix wins vs Julia broadcast at n=64); and no language beats hand-tuned
+BLAS/cuBLAS on its home turf — that is never claimed.
 
 **Verification story, one line each.** Helix: contracts checked at
 runtime, Z3 discharge with VERIFIED/CHECKED/UNSUPPORTED labels and
