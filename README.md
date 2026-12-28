@@ -478,11 +478,44 @@ in a body is modeled as length `n` with `0.0` elements, and `helix verify`
 The full spec (surface, semantics, error messages, representation,
 contract interaction, scope) is in [docs/arrays.md](docs/arrays.md).
 
+**D2 — vectorized kernels over arrays.** The C2 vectorized axpy helper now
+has an array fast path: it reads the raw f64 buffers directly with four
+independent accumulators (LLVM emits NEON `fmul.2d`/`fadd.2d`), gated by
+`HELIX_SIMD_REASSOC=1` and tolerance-only like the list path. Paired A/B
+(release, child CPU time minus a one-call baseline, min of 3 interleaved
+pairs, per kernel call):
+
+| kernel | n | list native | array native | array + vectorized | array→vec |
+|---|---|---|---|---|---|
+| dot | 256 | 1.48 µs | 1.51 µs | 0.30 µs | 5.1× |
+| dot | 512 | 2.73 µs | 2.83 µs | 0.36 µs | 7.8× |
+| dot | 1024 | 5.29 µs | 5.42 µs | 0.52 µs | 10.5× |
+| matmul | 16 | 49.6 µs | 47.1 µs | 46.8 µs | 1.0× |
+| matmul | 64 | 2426 µs | 2398 µs | 2390 µs | 1.0× |
+| softmax | 256 | 8.30 µs | 8.29 µs | 8.32 µs | 1.0× |
+| softmax | 1024 | 33.3 µs | 32.6 µs | 32.8 µs | 1.0× |
+
+The dense-array representation alone does not speed up the scalar native
+path (the fused `AxpyStep`/`MatmulStep` still box and unbox each element
+through the index fast path); the vectorized dot loop is where the gain
+is. Elementwise loops and matmul over arrays run the scalar native path
+(no vectorization or register blocking yet) — stated honestly rather than
+claimed.
+
+**D4 — verification over arrays.** Array index sites go through the same
+V2 bounds discharge: `dot` over arrays discharges 2 of 2 sites under
+`len(a) == n and len(b) == n`, `softmax` 5 of 5, `matmul` 4 of 4, and the
+`@requires` clauses are VERIFIED and elided; `helix verify` prints the
+array bounds report and the verification manifest lists the array bounds
+sites with their discharge keys. The differential corpus covers 26 array
+programs (evaluator/VM/native byte-identical) and the list corpus is
+unchanged.
+
 ## How Helix compares
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
-macOS 27.2). Versions: Helix this repo at 4cc769b (release build, rustc
+macOS 27.2). Versions: Helix this repo at 4bbe57f (release build, rustc
 1.103.0-nightly), CPython 3.9.6, NumPy 2.0.2, Numba 0.60.0, Codon 0.20.9,
 Julia 1.13.5, Rust 1.103.0-nightly (`rustc -O`). Every kernel is
 single-threaded except NumPy's `A @ B`, which calls Accelerate's BLAS and
@@ -493,59 +526,65 @@ loop in-process with a monotonic clock after a warmup call (so JIT
 compilation is excluded), minimum of 3 runs, reported per kernel call.
 Helix has no in-language clock, so its cell is the child process CPU time
 (user+sys) of a timed run (1 + calls kernel calls) minus a one-call warm
-run, minimum of 3 interleaved pairs, divided by calls. The Helix programs
+run, minimum of 3 interleaved pairs, divided by calls. All Helix columns
 are the kernel bodies without contract evaluation (the same algorithm the
 other columns run); the cost of the contracts is in the contract-overhead
-table above (e.g. matmul n=16: 544 µs contract-free vs 3244 µs with the
-three runtime-checked clauses for 5 calls). Helix native is `helix run
---vm` with the Cranelift native path; Helix VM is `HELIX_NO_NATIVE=1`.
+table above. `Helix native` is `helix run --vm` with the Cranelift native
+path over lists; `Helix VM` is `HELIX_NO_NATIVE=1`; `Helix array` is the
+same kernel over dense `zeros(n)` arrays (D1); `Helix array+vec` is the
+array kernel with `HELIX_SIMD_REASSOC=1` (the C2/D2 vectorized dot loop —
+opt-in and tolerance-only, so its dot result differs in the last bits).
 
-| kernel | n | Helix native | Helix VM | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
-|---|---|---|---|---|---|---|---|---|---|---|
-| dot | 256 | 1.64 µs | 6.28 µs | 10.86 µs | 0.33 µs | 0.09 µs | 0.09 µs | 0.23 µs | 0.09 µs | 0.37 µs |
-| dot | 512 | 3.12 µs | 13.22 µs | 24.66 µs | 0.50 µs | 0.21 µs | 0.23 µs | 0.39 µs | 0.23 µs | 0.41 µs |
-| dot | 1024 | 6.27 µs | 26.33 µs | 49.89 µs | 0.80 µs | 0.54 µs | 0.53 µs | 0.62 µs | 0.54 µs | 0.68 µs |
-| matmul | 16 | 51.6 µs | 170.6 µs | 255.4 µs | 1.98 µs | 3.11 µs | 2.43 µs | 0.93 µs | 2.85 µs | 1.73 µs |
-| matmul | 32 | 380.1 µs | 1267.4 µs | 1982.5 µs | 11.16 µs | 20.73 µs | 13.83 µs | 3.87 µs | 19.90 µs | 2.12 µs |
-| matmul | 64 | 2839.3 µs | 10171.8 µs | 15529.8 µs | 79.98 µs | 163.87 µs | 115.08 µs | 37.46 µs | 152.62 µs | 3.38 µs |
-| softmax | 256 | 10.54 µs | 37.31 µs | 44.73 µs | 3.11 µs | 3.37 µs | 2.42 µs | 1.47 µs | 1.15 µs | 2.44 µs |
-| softmax | 512 | 18.49 µs | 75.16 µs | 92.93 µs | 6.01 µs | 6.28 µs | 4.11 µs | 2.69 µs | 2.38 µs | 3.29 µs |
-| softmax | 1024 | 36.52 µs | 117.12 µs | 172.38 µs | 11.78 µs | 11.59 µs | 7.58 µs | 4.25 µs | 4.90 µs | 4.59 µs |
+| kernel | n | Helix native | Helix VM | Helix array | Helix array+vec | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| dot | 256 | 1.63 µs | 5.87 µs | 1.69 µs | 0.30 µs | 9.72 µs | 0.30 µs | 0.08 µs | 0.09 µs | 0.16 µs | 0.09 µs | 0.36 µs |
+| dot | 512 | 3.33 µs | 12.31 µs | 3.30 µs | 0.39 µs | 21.43 µs | 0.44 µs | 0.19 µs | 0.23 µs | 0.27 µs | 0.22 µs | 0.39 µs |
+| dot | 1024 | 6.38 µs | 24.22 µs | 6.57 µs | 0.55 µs | 42.70 µs | 0.72 µs | 0.45 µs | 0.52 µs | 0.43 µs | 0.52 µs | 0.66 µs |
+| matmul | 16 | 56.9 µs | 151.8 µs | 53.9 µs | 54.3 µs | 226.1 µs | 1.65 µs | 2.64 µs | 2.35 µs | 0.70 µs | 2.61 µs | 1.73 µs |
+| matmul | 32 | 399.5 µs | 1143.8 µs | 400.1 µs | 395.4 µs | 1702.8 µs | 9.47 µs | 17.35 µs | 12.72 µs | 3.02 µs | 18.75 µs | 1.99 µs |
+| matmul | 64 | 3200.6 µs | 8898.6 µs | 3058.2 µs | 3079.8 µs | 13631.3 µs | 70.68 µs | 135.97 µs | 107.26 µs | 35.86 µs | 151.97 µs | 3.31 µs |
+| softmax | 256 | 9.89 µs | 36.83 µs | 9.29 µs | 9.38 µs | 40.29 µs | 2.93 µs | 2.90 µs | 2.18 µs | 1.26 µs | 1.23 µs | 2.41 µs |
+| softmax | 512 | 17.50 µs | 69.89 µs | 17.33 µs | 17.31 µs | 81.63 µs | 6.09 µs | 5.83 µs | 3.83 µs | 2.58 µs | 2.39 µs | 3.26 µs |
+| softmax | 1024 | 36.13 µs | 119.03 µs | 35.29 µs | 38.24 µs | 192.14 µs | 12.56 µs | 12.08 µs | 7.87 µs | 4.91 µs | 5.09 µs | 4.70 µs |
 
 **Where Helix wins.** Against CPython, the floor, Helix native is 4–6×
-faster on all three kernels (dot 6.6× at n=256, matmul 5.5× at n=64,
-softmax 4.7× at n=1024) while keeping Python-shaped syntax and
+faster on all three kernels (dot 6.0× at n=256, matmul 4.3× at n=64,
+softmax 5.3× at n=1024) while keeping Python-shaped syntax and
 `@requires`/`@ensures` contracts that are checked, statically discharged
-where Z3 can, and machine-checked in Lean for the modeled fragment. No
-other column has contracts at all: CPython, NumPy, Numba, Codon, Julia,
-and Rust have no verification story beyond their type systems (Rust's
-borrow checker, Codon's static types) or optional asserts; the
-contract-verified languages in this space (Dafny, F*, Why3) are research
-verification tools, not performance benchmarks.
+where Z3 can, and machine-checked in Lean for the modeled fragment. The
+dense-array dot with the opt-in vectorized loop closes the gap to the
+compiled tier: 0.30/0.39/0.55 µs at n=256/512/1024 — matching Numba
+(0.30/0.44/0.72), within 1.05–1.7× of Rust/Codon/Julia at n=1024, and
+beating NumPy at n=1024 (0.55 vs 0.66 µs). No other column has contracts
+at all: CPython, NumPy, Numba, Codon, Julia, and Rust have no verification
+story beyond their type systems (Rust's borrow checker, Codon's static
+types) or optional asserts; the contract-verified languages in this space
+(Dafny, F*, Why3) are research verification tools, not performance
+benchmarks.
 
-**Where Helix loses.** On raw loop speed Helix native is 5–20× slower
-than Rust, Codon, Julia, and Numba: dot n=256 is 1.64 µs vs 0.09 µs
-(18×), matmul n=64 is 2839 µs vs 153 µs (19×), softmax n=256 is 10.5 µs
-vs 1.15 µs (9×). Helix's native codegen is a scalar Cranelift JIT over
-NaN-boxed values with per-access bounds checks (elided only where the
-discharge proves them), not a vectorizing optimizing compiler; Rust and
-Codon are AOT LLVM compilers, Julia and Numba are LLVM JITs. Against
-NumPy, Helix loses everywhere and badly on matmul: 4.4× slower on dot
-n=256, 4.3× on softmax n=256, 30× on matmul n=16 and 840× on matmul
-n=64, where NumPy calls Accelerate's BLAS (multithreaded, hand-tuned
-kernels). The C2 vectorized dot loop (`HELIX_SIMD_REASSOC=1`) closes
-part of the dot gap (2.8–4.5× on the loop) but is opt-in and
-tolerance-only, so it is not in this table.
+**Where Helix loses.** On raw loop speed over lists, Helix native is
+5–20× slower than Rust, Codon, Julia, and Numba (dot n=256 1.63 vs
+0.09 µs, matmul n=64 3201 vs 152 µs, softmax n=256 9.9 vs 1.2 µs): the
+native codegen is a scalar Cranelift JIT over NaN-boxed values with
+per-access bounds checks (elided only where the discharge proves them),
+not a vectorizing optimizing compiler. The dense-array representation
+alone does not close that gap (matmul 3058 vs 152 µs, softmax 35 vs
+5.1 µs) — only the vectorized dot loop does, and it is opt-in and
+tolerance-only. Matmul over arrays has no blocked/vectorized path yet, so
+it stays 20–40× behind the compiled tier and 900× behind NumPy's BLAS
+(3.3 µs at n=64); softmax over arrays stays 4–8× behind Rust/Julia. The
+vectorized dot is still 3.4–3.9× behind Rust/Codon/Julia at n=256 (the
+per-call overhead dominates at that size).
 
 **Verification story, one line each.** Helix: contracts checked at
 runtime, Z3 discharge with VERIFIED/CHECKED/UNSUPPORTED labels and
 unsat-backed elision, Lean refinement (bounded loops) and bounds-elision
-soundness for the modeled fragment, verification manifest per build.
-CPython / NumPy / Numba / Codon / Julia: none (optional asserts, type
-annotations, or JIT type checks only). Rust: type system and borrow
-checker, no contracts (`debug_assert!` is optional and unchecked by the
-compiler's proof story). Dafny / F*: machine-checked contracts, but not
-benchmarked here.
+soundness for the modeled fragment, verification manifest per build,
+bounds discharge over array index sites. CPython / NumPy / Numba / Codon
+/ Julia: none (optional asserts, type annotations, or JIT type checks
+only). Rust: type system and borrow checker, no contracts
+(`debug_assert!` is optional and unchecked by the compiler's proof
+story). Dafny / F*: machine-checked contracts, but not benchmarked here.
 
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 
