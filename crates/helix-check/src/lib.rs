@@ -1235,6 +1235,20 @@ impl<'c> Session<'c> {
                 }
                 _ => Err(Unsup("abs arity".into())),
             },
+            "zeros" => match args {
+                [arg] => match self.translate(arg)? {
+                    Term::Int(i) => Ok(Term::NumList {
+                        len: i,
+                        elems: z3::ast::Array::const_array(
+                            self.ctx,
+                            &z3::Sort::int(self.ctx),
+                            &real_from_f64(self.ctx, 0.0),
+                        ),
+                    }),
+                    _ => Err(Unsup("zeros() length must be an int".into())),
+                },
+                _ => Err(Unsup("zeros arity".into())),
+            },
             "exp" | "log" | "sqrt" => Err(Unsup(format!(
                 "'{name}()' is transcendental and outside the SMT fragment; runtime-checked"
             ))),
@@ -3350,6 +3364,7 @@ fn runtime_ty(
                 .map(|a| runtime_ty(a, sorts, float_params))
                 .unwrap_or(RTy::Unknown),
             "exp" | "log" | "sqrt" => RTy::Float,
+            "zeros" => RTy::List,
             _ => RTy::Unknown,
         },
         Expr::Index { obj, .. } => match obj.as_ref() {
@@ -3655,6 +3670,7 @@ fn total_expr<'c>(
                         _ => Err("abs() of a non-number".into()),
                     }
                 }
+                "zeros" => Err("zeros() can raise on a negative length; not total".into()),
                 "exp" | "log" | "sqrt" => Err(format!(
                     "'{name}()' can raise (domain/range error); not total"
                 )),

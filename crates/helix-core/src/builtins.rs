@@ -23,6 +23,7 @@ pub enum BuiltinId {
     Exp,
     Log,
     Sqrt,
+    Zeros,
 }
 
 pub const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
@@ -34,6 +35,7 @@ pub const BUILTIN_NAMES: &[(&str, BuiltinId)] = &[
     ("exp", BuiltinId::Exp),
     ("log", BuiltinId::Log),
     ("sqrt", BuiltinId::Sqrt),
+    ("zeros", BuiltinId::Zeros),
 ];
 
 pub fn lookup(name: &str) -> Option<BuiltinId> {
@@ -61,7 +63,8 @@ pub fn from_u8(id: u8) -> BuiltinId {
         4 => BuiltinId::Abs,
         5 => BuiltinId::Exp,
         6 => BuiltinId::Log,
-        _ => BuiltinId::Sqrt,
+        7 => BuiltinId::Sqrt,
+        _ => BuiltinId::Zeros,
     }
 }
 
@@ -73,6 +76,7 @@ pub fn arity_of(id: BuiltinId) -> (usize, usize) {
         BuiltinId::Min | BuiltinId::Max => (2, 2),
         BuiltinId::Abs => (1, 1),
         BuiltinId::Exp | BuiltinId::Log | BuiltinId::Sqrt => (1, 1),
+        BuiltinId::Zeros => (1, 1),
     }
 }
 
@@ -103,15 +107,37 @@ pub fn call(
         BuiltinId::Len => {
             if let Some(n) = args[0].with_list(|items| items.len() as i64) {
                 Ok(Value::Int(n))
+            } else if let Some(n) = args[0].with_array(|items| items.len() as i64) {
+                Ok(Value::Int(n))
             } else if let Some(n) = args[0].with_str(|s| s.chars().count() as i64) {
                 Ok(Value::Int(n))
             } else {
                 err(
                     ErrorKind::Type,
                     span,
-                    format!("len() expects a list or str, got {}", args[0].type_name()),
+                    format!("len() expects a list, array, or str, got {}", args[0].type_name()),
                 )
             }
+        }
+        BuiltinId::Zeros => {
+            let n = match args[0].as_i64() {
+                Some(n) => n,
+                None => {
+                    return err(
+                        ErrorKind::Type,
+                        span,
+                        format!("zeros() expects an int length, got {}", args[0].type_name()),
+                    )
+                }
+            };
+            if n < 0 {
+                return err(
+                    ErrorKind::Type,
+                    span,
+                    format!("zeros() length must be non-negative, got {n}"),
+                );
+            }
+            Ok(Value::array(vec![0.0; n as usize]))
         }
         BuiltinId::Print => {
             let line = args

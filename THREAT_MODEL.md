@@ -139,6 +139,15 @@ without a label is treated as L0.
     non-terminating programs, and the mutation harness excludes
     infinite-loop mutants for this reason.
 
+16. **Dense arrays are modeled like lists in the contract fragment.** The
+    Z3 discharge treats an array as a list of `Real` (array theory); the
+    Lean refinement (R1/R2) does not model arrays. Array bounds elision is
+    guarded by the same honesty gates (`assert_bounds_backed`, the
+    differential corpus with and without the plan) and by the native
+    path's bail-to-VM on anything outside the fast path (non-array,
+    non-double element, out-of-bounds, borrowed buffer). Arrays are `f64`
+    only; there is no integer or generic array type.
+
 ## What a checked build guarantees — and does not
 
 **Guarantees** (each with its rung):

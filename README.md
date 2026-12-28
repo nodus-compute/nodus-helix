@@ -463,6 +463,21 @@ softmax (exp reduction) have no vectorized path and are unchanged — the
 0.99–1.04× cells are noise. The realistic-size tables above were measured
 with the default scalar path (the flag is off), so they are unchanged.
 
+## Dense typed arrays (D1)
+
+`zeros(n)` returns a dense array: a contiguous, unboxed `f64` buffer with
+the same indexing surface as lists (`a[i]`, `a[i] = v`, `len(a)`, `print(a)`
+formats like a list of floats). Elements are raw 8-byte doubles, not
+NaN-boxed `Value` words; the native path reads and writes the buffer
+directly, with the bounds guard elided exactly where the V2 discharge
+proves the index in bounds and checked otherwise (same honesty gates).
+Arrays are modeled like lists of `Real` in the contract fragment, so
+`len(a) == n`, `a[i]`, and `forall(i, 0, n, a[i] >= 0.0)` work, `zeros(n)`
+in a body is modeled as length `n` with `0.0` elements, and `helix verify`
+/ the verification manifest cover array programs and array bounds sites.
+The full spec (surface, semantics, error messages, representation,
+contract interaction, scope) is in [docs/arrays.md](docs/arrays.md).
+
 ## How Helix compares
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the

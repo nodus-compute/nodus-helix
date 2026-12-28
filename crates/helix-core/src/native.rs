@@ -1723,8 +1723,13 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
         self.guard(not_h);
         let cell_ptr = self.b.ins().band_imm(obj, INT_PAYLOAD as i64);
         let tag = self.b.ins().load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
-        let not_list = self.b.ins().icmp_imm(IntCC::NotEqual, tag, 1);
-        self.guard(not_list);
+        // D1: lists (tag 1) and dense arrays (tag 3) share the same cell
+        // layout (borrow at 8, ptr at 16, len at 24); anything else bails.
+        let is_list = self.b.ins().icmp_imm(IntCC::Equal, tag, 1);
+        let is_array = self.b.ins().icmp_imm(IntCC::Equal, tag, 3);
+        let known = self.b.ins().bor(is_list, is_array);
+        let not_known = self.b.ins().icmp_imm(IntCC::Equal, known, 0);
+        self.guard(not_known);
         let borrow = self.b.ins().load(types::I64, MemFlagsData::trusted(), cell_ptr, 8);
         let borrowed_mut = self.b.ins().icmp_imm(IntCC::SignedLessThan, borrow, 0);
         self.guard(borrowed_mut);
@@ -1752,11 +1757,25 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
         }
         let off = self.b.ins().ishl_imm(i, 3);
         let addr = self.b.ins().iadd(ptr, off);
+        let arr_blk = self.b.create_block();
+        let list_blk = self.b.create_block();
+        let merge = self.b.create_block();
+        self.b.ins().brif(is_array, arr_blk, &[], list_blk, &[]);
+        // Array: load the raw f64 and box it as a double value (canonicalize
+        // a negative NaN so it cannot collide with the tag band).
+        self.b.switch_to_block(arr_blk);
+        self.b.seal_block(arr_blk);
+        let f = self.b.ins().load(types::F64, MemFlagsData::trusted(), addr, 0);
+        let fb = self.b.ins().bitcast(types::I64, bitcast_flags(), f);
+        let cb = self.canon_double(fb);
+        self.b.ins().jump(merge, &[cb.into()]);
+        // List: load the Value word, cloning a handle element.
+        self.b.switch_to_block(list_blk);
+        self.b.seal_block(list_blk);
         let elem = self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
         let is_eh = self.is_handle(elem);
         let call_blk = self.b.create_block();
         let plain_blk = self.b.create_block();
-        let merge = self.b.create_block();
         self.b.ins().brif(is_eh, call_blk, &[], plain_blk, &[]);
         self.b.switch_to_block(call_blk);
         self.b.seal_block(call_blk);

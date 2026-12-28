@@ -103,6 +103,32 @@ const CORPUS: &[&str] = &[
     "print([x for x in [1.0] for y in [2.0]])\n",
     "print([x if x > 0.0])\n",
     "xs = [1.0, 2.0]\nprint([xs[i] for i in [0, 5]])\n",
+    // D1: dense typed arrays — construction, indexing, assignment, len, print.
+    "a = zeros(4)\na[0] = 1.5\na[1] = 2\na[2] = a[0] + a[1]\nprint(len(a))\nprint(a)\nprint(a[2])\n",
+    "a = zeros(0)\nprint(len(a))\nprint(a)\n",
+    "a = zeros(3)\nb = a\nb[1] = 7.5\nprint(a)\nprint(a == b)\nprint(a == zeros(3))\n",
+    "a = zeros(2)\na[0] = 1\na[1] = 2.5\nprint(a[0] + a[1])\nprint(a[0] * 2)\n",
+    // Array errors: bounds, index type, element type, zeros arguments.
+    "a = zeros(3)\nprint(a[3])\n",
+    "a = zeros(3)\nprint(a[-1])\n",
+    "a = zeros(3)\nprint(a[1.5])\n",
+    "a = zeros(3)\na[3] = 1.0\n",
+    "a = zeros(3)\na[0] = \"x\"\n",
+    "a = zeros(3)\na[0] = None\n",
+    "print(zeros(-1))\n",
+    "print(zeros(1.5))\n",
+    "print(zeros(\"a\"))\n",
+    "a = zeros(2)\nprint(a + a)\n",
+    "a = zeros(2)\nprint(a * 2)\n",
+    "a = zeros(2)\nprint(len(a[0]))\n",
+    // Arrays in contracts: requires, ensures, forall, bounds discharge.
+    "@requires(len(a) == n and len(b) == n and n >= 0)\n@ensures(result == sum(i, 0, n, a[i] * b[i]))\ndef dot(a, b, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = zeros(4)\nys = zeros(4)\ni = 0\nwhile i < 4:\n    xs[i] = i * 1.0\n    ys[i] = 2.0\n    i = i + 1\nprint(dot(xs, ys, 4))\n",
+    "@requires(len(a) == n and n >= 0)\n@ensures(forall(i, 0, n, result[i] == a[i] * 2.0))\ndef scale(a, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nxs = zeros(3)\nxs[0] = 1.0\nxs[1] = -2.0\nxs[2] = 0.5\nprint(scale(xs, 3))\n",
+    "@requires(len(a) == n and n >= 0)\n@ensures(result == sum(i, 0, n, a[i]))\ndef total(a, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + a[i]\n        i = i + 1\n    return acc\n\nxs = zeros(3)\nprint(total(xs, 3))\n",
+    // Array contract violation: requires fails at the call boundary.
+    "@requires(len(a) == n)\ndef f(a, n):\n    return n\n\nprint(f(zeros(2), 3))\n",
+    // Array in a function with a bounds error inside (runtime check kept).
+    "def get(a, i):\n    return a[i]\n\nprint(get(zeros(2), 1))\nprint(get(zeros(2), 2))\n",
 ];
 
 #[test]

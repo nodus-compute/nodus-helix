@@ -55,6 +55,9 @@ pub enum HeapCell {
     List(ListCell),
     /// Int outside the ±(2^46 − 1) immediate range.
     Int(i64),
+    /// Dense f64 array (D1): a contiguous raw f64 buffer, no per-element
+    /// boxing. Tag 3 in the `#[repr(C)]` layout.
+    Array(ArrayCell),
 }
 
 /// List storage with a layout the native codegen can address directly.
@@ -192,6 +195,113 @@ impl std::ops::DerefMut for ListRefMut<'_> {
     }
 }
 
+/// Dense f64 array storage with a layout the native codegen can address
+/// directly. `#[repr(C)]` fixes the field offsets: `borrow` at 0, `ptr` at
+/// 8, `len` at 16, `cap` at 24 (the same shape as `ListCell`, with a raw
+/// `f64` buffer instead of `Value` words).
+#[repr(C)]
+pub struct ArrayCell {
+    pub borrow: Cell<isize>,
+    pub ptr: *mut f64,
+    pub len: usize,
+    pub cap: usize,
+}
+
+impl ArrayCell {
+    fn new(items: Vec<f64>) -> ArrayCell {
+        let mut items = ManuallyDrop::new(items);
+        ArrayCell {
+            borrow: Cell::new(0),
+            ptr: items.as_mut_ptr(),
+            len: items.len(),
+            cap: items.capacity(),
+        }
+    }
+
+    #[inline]
+    fn slice(&self) -> &[f64] {
+        if self.len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    fn slice_mut(&mut self) -> &mut [f64] {
+        if self.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+
+    #[inline]
+    pub fn borrow(&self) -> ArrayRef<'_> {
+        let b = self.borrow.get();
+        assert!(b >= 0, "array already mutably borrowed");
+        self.borrow.set(b + 1);
+        ArrayRef(self)
+    }
+
+    #[inline]
+    fn borrow_mut(&self) -> ArrayRefMut<'_> {
+        let b = self.borrow.get();
+        assert!(b == 0, "array already borrowed");
+        self.borrow.set(-1);
+        ArrayRefMut(self)
+    }
+}
+
+impl Drop for ArrayCell {
+    fn drop(&mut self) {
+        unsafe {
+            let v = Vec::from_raw_parts(self.ptr, self.len, self.cap);
+            drop(v);
+        }
+    }
+}
+
+pub struct ArrayRef<'a>(&'a ArrayCell);
+
+impl Drop for ArrayRef<'_> {
+    fn drop(&mut self) {
+        self.0.borrow.set(self.0.borrow.get() - 1);
+    }
+}
+
+impl std::ops::Deref for ArrayRef<'_> {
+    type Target = [f64];
+    fn deref(&self) -> &[f64] {
+        self.0.slice()
+    }
+}
+
+pub struct ArrayRefMut<'a>(&'a ArrayCell);
+
+impl Drop for ArrayRefMut<'_> {
+    fn drop(&mut self) {
+        self.0.borrow.set(0);
+    }
+}
+
+impl std::ops::Deref for ArrayRefMut<'_> {
+    type Target = [f64];
+    fn deref(&self) -> &[f64] {
+        self.0.slice()
+    }
+}
+
+impl std::ops::DerefMut for ArrayRefMut<'_> {
+    fn deref_mut(&mut self) -> &mut [f64] {
+        if self.0.len == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(self.0.ptr, self.0.len) }
+        }
+    }
+}
+
 /// Verify the `#[repr(C)]` layout the native codegen relies on.
 pub fn heap_layout_ok() -> bool {
     let cell = HeapCell::List(ListCell::new(vec![Value::Int(7), Value::Int(9)]));
@@ -212,6 +322,24 @@ pub fn heap_layout_ok() -> bool {
             return false;
         }
         if (*ptr.add(1)).to_bits() != Value::Int(9).to_bits() {
+            return false;
+        }
+    }
+    let acell = HeapCell::Array(ArrayCell::new(vec![1.5, -2.25]));
+    let abase = &acell as *const HeapCell as *const u8;
+    unsafe {
+        let tag = *(abase as *const u32);
+        if tag != 3 {
+            return false;
+        }
+        let arr = abase.add(8) as *const ArrayCell;
+        let borrow = *(arr as *const isize);
+        let ptr = *((arr as *const u8).add(8) as *const *const f64);
+        let len = *((arr as *const u8).add(16) as *const usize);
+        if borrow != 0 || len != 2 {
+            return false;
+        }
+        if *ptr != 1.5 || *ptr.add(1) != -2.25 {
             return false;
         }
     }
@@ -262,6 +390,11 @@ impl Value {
 
     pub const None: Value = Value(BAND | NONINT | NONE_SENTINEL);
 
+    /// Dense f64 array value (D1): a contiguous raw f64 buffer.
+    pub fn array(items: Vec<f64>) -> Value {
+        Value::heap(HeapCell::Array(ArrayCell::new(items)))
+    }
+
     pub fn list(items: Vec<Value>) -> Value {
         Value::heap(HeapCell::List(ListCell::new(items)))
     }
@@ -306,6 +439,11 @@ impl Value {
     #[inline]
     pub fn is_list_cell(&self) -> bool {
         self.is_handle() && self.with_cell(|c| matches!(c, HeapCell::List(_)))
+    }
+
+    #[inline]
+    pub fn is_array_cell(&self) -> bool {
+        self.is_handle() && self.with_cell(|c| matches!(c, HeapCell::Array(_)))
     }
 
     #[inline]
@@ -367,6 +505,30 @@ impl Value {
         }))
     }
 
+    /// Run `f` over the array buffer behind a handle; `None` if not an array.
+    #[inline]
+    pub fn with_array<R>(&self, f: impl FnOnce(&[f64]) -> R) -> Option<R> {
+        if !self.is_array_cell() {
+            return None;
+        }
+        Some(self.with_cell(|cell| match cell {
+            HeapCell::Array(items) => f(&items.borrow()),
+            _ => unreachable!("is_array_cell checked"),
+        }))
+    }
+
+    /// Run `f` mutably over the array buffer behind a handle.
+    #[inline]
+    pub fn with_array_mut<R>(&self, f: impl FnOnce(&mut [f64]) -> R) -> Option<R> {
+        if !self.is_array_cell() {
+            return None;
+        }
+        Some(self.with_cell(|cell| match cell {
+            HeapCell::Array(items) => f(&mut items.borrow_mut()),
+            _ => unreachable!("is_array_cell checked"),
+        }))
+    }
+
     /// Run `f` over the string behind a handle; `None` if not a string.
     #[inline]
     pub fn with_str<R>(&self, f: impl FnOnce(&str) -> R) -> Option<R> {
@@ -391,6 +553,7 @@ impl Value {
                 HeapCell::Str(_) => "str",
                 HeapCell::List(_) => "list",
                 HeapCell::Int(_) => "int",
+                HeapCell::Array(_) => "array",
             })
         } else {
             "None"
@@ -465,6 +628,36 @@ impl Value {
         Ok(i as usize)
     }
 
+    /// Bounds check for an array index: same rules as `check_index`, with
+    /// array wording in the error messages.
+    pub fn check_array_index(&self, len: usize, span: Span) -> Result<usize, crate::error::HelixError> {
+        let i = match self.as_i64() {
+            Some(i) => i,
+            None => {
+                return err(
+                    ErrorKind::Type,
+                    span,
+                    format!("array index must be an int, got {}", self.type_name()),
+                )
+            }
+        };
+        if i < 0 {
+            return err(
+                ErrorKind::IndexBounds,
+                span,
+                format!("array index {i} is negative; indices run from 0 to {}", len.saturating_sub(1)),
+            );
+        }
+        if i as usize >= len {
+            return err(
+                ErrorKind::IndexBounds,
+                span,
+                format!("array index {i} is out of bounds for length {len}"),
+            );
+        }
+        Ok(i as usize)
+    }
+
     /// Deep copy: lists are recursively duplicated so `old(x)` snapshots are
     /// immune to later mutation. Scalars are copied.
     pub fn deep_clone(&self) -> Value {
@@ -472,6 +665,8 @@ impl Value {
             self.with_list(|items| items.iter().map(|v| v.deep_clone()).collect::<Vec<Value>>())
         {
             Value::list(vals)
+        } else if let Some(vals) = self.with_array(|items| items.to_vec()) {
+            Value::array(vals)
         } else {
             self.clone()
         }
@@ -911,6 +1106,9 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
         if let (Some(x), Some(y)) = (a.as_i64(), b.as_i64()) {
             return x == y;
         }
+        if let (Some(x), Some(y)) = (a.with_array(|l| l.to_vec()), b.with_array(|l| l.to_vec())) {
+            return x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| p == q);
+        }
         let (la, lb) = (a.with_list(|l| l.len()), b.with_list(|l| l.len()));
         if let (Some(la), Some(lb)) = (la, lb) {
             if la != lb {
@@ -952,6 +1150,14 @@ pub fn index_value(
             })
             .expect("is_list_cell checked");
     }
+    if obj.is_array_cell() {
+        return obj
+            .with_array(|items| {
+                let i = idx.check_array_index(items.len(), span)?;
+                Ok(Value::Float(items[i]))
+            })
+            .expect("is_array_cell checked");
+    }
     if obj.is_handle() {
         if let Some(r) = obj.with_str(|s| {
             let len = s.chars().count();
@@ -975,6 +1181,25 @@ pub fn index_assign(
     value: Value,
     span: Span,
 ) -> Result<(), crate::error::HelixError> {
+    if obj.is_array_cell() {
+        let v = match value.as_f64() {
+            Some(x) => x,
+            None => {
+                return err(
+                    ErrorKind::Type,
+                    span,
+                    format!("array element must be a number, got {}", value.type_name()),
+                )
+            }
+        };
+        return obj
+            .with_array_mut(|items| {
+                let i = idx.check_array_index(items.len(), span)?;
+                items[i] = v;
+                Ok(())
+            })
+            .expect("is_array_cell checked");
+    }
     if let Some(r) = obj.with_list_mut(|items| {
         let len = items.len();
         idx.check_index(len, span).map(|i| items[i] = value)
@@ -1017,6 +1242,11 @@ fn format_inner(v: &Value, repr: bool) -> String {
         if let Some(items) =
             v.with_list(|l| l.iter().map(|x| format_inner(x, true)).collect::<Vec<String>>())
         {
+            return format!("[{}]", items.join(", "));
+        }
+        if let Some(items) = v.with_array(|l| {
+            l.iter().map(|x| python_repr_float(*x)).collect::<Vec<String>>()
+        }) {
             return format!("[{}]", items.join(", "));
         }
         if let Some(i) = v.as_i64() {
