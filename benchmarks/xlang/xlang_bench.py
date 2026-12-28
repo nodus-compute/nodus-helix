@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Cross-language benchmark matrix for the Helix kernels (dot, matmul,
+softmax). Non-Helix tools time the kernel loop in-process with a monotonic
+clock (after a warmup call) and print `result elapsed_us`; the cell is the
+minimum over 3 runs of elapsed_us / calls. Helix has no in-language clock,
+so its cell is the child process CPU time (user+sys) of a timed run
+(1 + calls kernel calls) minus a one-call warm run, minimum over 3
+interleaved pairs, divided by calls."""
+import os, resource, subprocess, sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+K = f"{ROOT}/kernels"
+H = f"{ROOT}/helix_nc"
+REPO = os.path.dirname(os.path.dirname(ROOT))
+HELIX = os.environ.get("HELIX_BIN", f"{REPO}/target/release/helix")
+PY = os.environ.get("PYTHON", "/usr/bin/python3")
+VENV = os.environ.get("VENV_PYTHON", f"{ROOT}/venv/bin/python")
+JULIA = os.environ.get("JULIA", os.path.expanduser("~/.juliaup/bin/julia"))
+CODON = os.environ.get("CODON_BIN", f"{K}/codon_kernels")
+RUST = os.environ.get("RUST_BIN", f"{K}/rust_kernels")
+
+SIZES = {"dot": [256, 512, 1024], "matmul": [16, 32, 64], "softmax": [256, 512, 1024]}
+
+def calls_for(tool, kernel, n):
+    if tool in ("helix_native", "helix_vm"):
+        return {("dot", 256): 40000, ("dot", 512): 20000, ("dot", 1024): 10000,
+                ("matmul", 16): 600, ("matmul", 32): 75, ("matmul", 64): 10,
+                ("softmax", 256): 2500, ("softmax", 512): 4000, ("softmax", 1024): 2500}[(kernel, n)]
+    if tool == "cpython":
+        return {("dot", 256): 20000, ("dot", 512): 10000, ("dot", 1024): 5000,
+                ("matmul", 16): 500, ("matmul", 32): 100, ("matmul", 64): 15,
+                ("softmax", 256): 4000, ("softmax", 512): 2000, ("softmax", 1024): 1000}[(kernel, n)]
+    if tool == "numpy":
+        return {("dot", 256): 100000, ("dot", 512): 50000, ("dot", 1024): 25000,
+                ("matmul", 16): 20000, ("matmul", 32): 5000, ("matmul", 64): 500,
+                ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
+    # numba, codon, julia, julia_bc, rust
+    return {("dot", 256): 200000, ("dot", 512): 100000, ("dot", 1024): 50000,
+            ("matmul", 16): 20000, ("matmul", 32): 5000, ("matmul", 64): 500,
+            ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
+
+def run(cmd, env_extra=None):
+    env = dict(os.environ)
+    env.pop("HELIX_NO_NATIVE", None)
+    env.pop("HELIX_SIMD_REASSOC", None)
+    if env_extra:
+        env.update(env_extra)
+    t0 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    p = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    t1 = resource.getrusage(resource.RUSAGE_CHILDREN)
+    cpu = (t1.ru_utime - t0.ru_utime) + (t1.ru_stime - t0.ru_stime)
+    return cpu * 1e6, p.stdout.decode().strip()
+
+def helix_cell(tool, kernel, n, pairs=3):
+    calls = calls_for(tool, kernel, n)
+    env = {"HELIX_NO_NATIVE": "1"} if tool == "helix_vm" else None
+    warm_cmd = [HELIX, "run", "--vm", f"{H}/{kernel}_{n}_warm.hx"]
+    timed_cmd = [HELIX, "run", "--vm", f"{H}/{kernel}_{n}_timed.hx"]
+    warm_t, timed_t = [], []
+    out = None
+    for i in range(pairs):
+        if i % 2 == 0:
+            a, _ = run(warm_cmd, env); b, out = run(timed_cmd, env)
+        else:
+            b, out = run(timed_cmd, env); a, _ = run(warm_cmd, env)
+        warm_t.append(a); timed_t.append(b)
+    kt = max(min(timed_t) - min(warm_t), 0.0)
+    return kt / calls, out.split()[0] if out else ""
+
+def inproc_cell(tool, kernel, n, runs=3):
+    calls = calls_for(tool, kernel, n)
+    if tool == "cpython":
+        cmd = [PY, f"{K}/py_kernels.py", kernel, str(n), str(calls), "1"]
+    elif tool == "numba":
+        cmd = [VENV, f"{K}/numba_kernels.py", kernel, str(n), str(calls), "1"]
+    elif tool == "codon":
+        cmd = [CODON, kernel, str(n), str(calls), "1"]
+    elif tool == "julia":
+        cmd = [JULIA, "--startup-file=no", f"{K}/julia_kernels.jl", kernel, str(n), str(calls), "1"]
+    elif tool == "julia_bc":
+        cmd = [JULIA, "--startup-file=no", f"{K}/julia_bc_kernels.jl", kernel, str(n), str(calls), "1"]
+    elif tool == "rust":
+        cmd = [RUST, kernel, str(n), str(calls), "1"]
+    elif tool == "numpy":
+        cmd = [VENV, f"{K}/numpy_kernels.py", kernel, str(n), str(calls), "1"]
+    else:
+        raise ValueError(tool)
+    best = None
+    out = ""
+    for _ in range(runs):
+        _, o = run(cmd)
+        parts = o.split()
+        if len(parts) < 2:
+            continue
+        res, el = parts[0], float(parts[1])
+        out = res
+        best = el if best is None else min(best, el)
+    return (best / calls if best is not None else float("nan")), out
+
+TOOLS = ["helix_native", "helix_vm", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
+results = {}
+for kernel in ["dot", "matmul", "softmax"]:
+    for n in SIZES[kernel]:
+        for tool in TOOLS:
+            if tool in ("helix_native", "helix_vm"):
+                us, out = helix_cell(tool, kernel, n)
+            else:
+                us, out = inproc_cell(tool, kernel, n)
+            results[(kernel, n, tool)] = (us, out)
+            print(f"{kernel:8s} n={n:<5d} {tool:12s} {us:12.3f} us/call  out={out}", flush=True)
+
+print("\n=== matrix (us per kernel call) ===")
+print(f"{'kernel':8s} {'n':>5s} " + " ".join(f"{t:>12s}" for t in TOOLS))
+for kernel in ["dot", "matmul", "softmax"]:
+    for n in SIZES[kernel]:
+        row = f"{kernel:8s} {n:5d} "
+        for tool in TOOLS:
+            row += f" {results[(kernel, n, tool)][0]:12.3f}"
+        print(row)

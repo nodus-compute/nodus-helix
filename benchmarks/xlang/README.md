@@ -1,0 +1,29 @@
+# Cross-language benchmark matrix
+
+The programs behind the "How Helix compares" section of the README: the
+same dot, matmul, and softmax kernels in Helix (contract-free bodies),
+CPython, NumPy, Numba, Codon, Julia (naive loops and broadcast), and Rust.
+
+* `kernels/` — the kernel programs (`py_kernels.py`, `numpy_kernels.py`,
+  `numba_kernels.py`, `codon_kernels.py`, `julia_kernels.jl`,
+  `julia_bc_kernels.jl`, `rust_kernels.rs`). Each takes
+  `kernel n calls warm` and prints `result elapsed_us` (in-process
+  monotonic clock around the `calls` loop, after a warmup call).
+* `helix_nc/` — the Helix programs (`<kernel>_<n>_warm.hx` with 1 call,
+  `<kernel>_<n>_timed.hx` with 1 + calls calls), contract-free bodies.
+* `xlang_bench.py` — the driver: builds/uses the binaries, runs the
+  matrix, prints µs per kernel call. Tool paths can be overridden with
+  `HELIX_BIN`, `PYTHON`, `VENV_PYTHON`, `JULIA`, `CODON_BIN`, `RUST_BIN`.
+
+Build the non-Helix binaries first:
+
+```console
+$ rustc -O kernels/rust_kernels.rs -o kernels/rust_kernels
+$ codon build -release -o kernels/codon_kernels kernels/codon_kernels.py
+$ python3 -m venv venv && ./venv/bin/pip install numpy numba
+$ python3 xlang_bench.py
+```
+
+Methodology: CPU time; non-Helix tools time the kernel loop in-process
+(min of 3 runs, per call); Helix is the child process CPU time of a timed
+run minus a one-call warm run (min of 3 interleaved pairs, per call).
