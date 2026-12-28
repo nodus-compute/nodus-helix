@@ -123,7 +123,11 @@ without a label is treated as L0.
     the default path is scalar and byte-identical, and the flag is
     labeled tolerance-only (max relative error < 1e-12, like the GPU
     reduction path). Only the counted dot loop is vectorized; matmul and
-    softmax are unchanged.
+    softmax are unchanged. The D5 raw-buffer helpers (relu, blocked
+    matmul, softmax over arrays) preserve the scalar loop's operation
+    order and are bit-identical (no tolerance gate); they bail to the VM
+    on anything outside the fast path, and `HELIX_NO_ARRAY_HELPERS=1`
+    disables them for paired A/B measurement.
 14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

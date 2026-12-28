@@ -82,3 +82,164 @@ fn array_forall_ensures_checks() {
 fn heap_layout_includes_arrays() {
     assert!(helix_core::value::heap_layout_ok());
 }
+
+#[test]
+fn d5_helpers_match_scalar_loops_bit_for_bit() {
+    use helix_core::value::Value;
+    let mut res = [0u64; 2];
+
+    // relu: exact max(x, 0.0) over the raw buffer; negative zero and
+    // negative inputs become 0.0, positive values pass through.
+    let xs = Value::array(vec![-1.0, 0.0, 2.5, -0.0, 3.0]);
+    let out = Value::array(vec![9.0; 5]);
+    let rc = helix_core::native::helix_rt_relu_array(
+        xs.to_bits(),
+        out.to_bits(),
+        Value::Int(0).to_bits(),
+        Value::Int(5).to_bits(),
+        res.as_mut_ptr(),
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(
+        out.with_array(|a| a.to_vec()).unwrap(),
+        vec![0.0, 0.0, 2.5, 0.0, 3.0]
+    );
+    assert_eq!(res[0], Value::Int(5).to_bits());
+    // Bail on a list (not an array), on a negative bound, and on a short
+    // output buffer.
+    let list = Value::list(vec![Value::Float(1.0)]);
+    assert_eq!(
+        helix_core::native::helix_rt_relu_array(
+            list.to_bits(),
+            out.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(1).to_bits(),
+            res.as_mut_ptr()
+        ),
+        1
+    );
+    assert_eq!(
+        helix_core::native::helix_rt_relu_array(
+            xs.to_bits(),
+            out.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(-1).to_bits(),
+            res.as_mut_ptr()
+        ),
+        1
+    );
+    let short = Value::array(vec![0.0; 2]);
+    assert_eq!(
+        helix_core::native::helix_rt_relu_array(
+            xs.to_bits(),
+            short.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(5).to_bits(),
+            res.as_mut_ptr()
+        ),
+        1
+    );
+
+    // matmul: blocked 4x4 i-k-j over row arrays; compare with the scalar
+    // triple loop's k-order accumulation, bit for bit.
+    let n = 5usize;
+    let a_rows: Vec<Vec<f64>> = (0..n)
+        .map(|r| (0..n).map(|c| ((r * n + c) % 7) as f64 * 0.5).collect())
+        .collect();
+    let b_rows: Vec<Vec<f64>> = (0..n)
+        .map(|r| (0..n).map(|c| ((r + c) % 5) as f64 * 0.25).collect())
+        .collect();
+    let a = Value::list(a_rows.iter().map(|r| Value::array(r.clone())).collect());
+    let b = Value::list(b_rows.iter().map(|r| Value::array(r.clone())).collect());
+    let rc = helix_core::native::helix_rt_matmul_array(
+        a.to_bits(),
+        b.to_bits(),
+        Value::Int(n as i64).to_bits(),
+        res.as_mut_ptr(),
+    );
+    assert_eq!(rc, 0);
+    let result = unsafe { Value::from_bits(res[0]) };
+    assert_eq!(res[1], Value::Int(n as i64).to_bits());
+    let mut expected = vec![vec![0.0f64; n]; n];
+    for r in 0..n {
+        for c in 0..n {
+            let mut cell = 0.0f64;
+            for k in 0..n {
+                cell = cell + a_rows[r][k] * b_rows[k][c];
+            }
+            expected[r][c] = cell;
+        }
+    }
+    let got: Vec<Vec<f64>> = result
+        .with_list(|rows| {
+            rows.iter()
+                .map(|row| row.with_array(|r| r.to_vec()).unwrap())
+                .collect()
+        })
+        .unwrap();
+    for r in 0..n {
+        for c in 0..n {
+            assert_eq!(
+                got[r][c].to_bits(),
+                expected[r][c].to_bits(),
+                "matmul cell ({r},{c}) differs"
+            );
+        }
+    }
+    // Bail when the rows are lists rather than arrays.
+    let list_rows = Value::list(vec![Value::list(vec![Value::Float(1.0)])]);
+    assert_eq!(
+        helix_core::native::helix_rt_matmul_array(
+            list_rows.to_bits(),
+            list_rows.to_bits(),
+            Value::Int(1).to_bits(),
+            res.as_mut_ptr()
+        ),
+        1
+    );
+
+    // softmax: max scan + exp sum + normalize in the scalar loop's order.
+    let xs = Value::array(vec![-1.4, -0.3, 0.8, 1.9, -0.7, 0.2, 1.3, -1.1]);
+    let rc = helix_core::native::helix_rt_softmax_array(
+        xs.to_bits(),
+        Value::Int(8).to_bits(),
+        res.as_mut_ptr(),
+    );
+    assert_eq!(rc, 0);
+    let out = unsafe { Value::from_bits(res[0]) };
+    assert_eq!(res[1], Value::Int(8).to_bits());
+    let got = out.with_array(|a| a.to_vec()).unwrap();
+    let raw = xs.with_array(|a| a.to_vec()).unwrap();
+    let mut m = raw[0];
+    for &x in &raw[1..] {
+        if x > m {
+            m = x;
+        }
+    }
+    let mut s = 0.0f64;
+    for &x in &raw {
+        s = s + (x - m).exp();
+    }
+    for i in 0..8 {
+        let want = (raw[i] - m).exp() / s;
+        assert_eq!(got[i].to_bits(), want.to_bits(), "softmax[{i}] differs");
+    }
+    // Bail on n < 1 (the scalar loop's xs[0] would error) and on a list.
+    assert_eq!(
+        helix_core::native::helix_rt_softmax_array(
+            xs.to_bits(),
+            Value::Int(0).to_bits(),
+            res.as_mut_ptr()
+        ),
+        1
+    );
+    let list = Value::list(vec![Value::Float(1.0)]);
+    assert_eq!(
+        helix_core::native::helix_rt_softmax_array(
+            list.to_bits(),
+            Value::Int(1).to_bits(),
+            res.as_mut_ptr()
+        ),
+        1
+    );
+}

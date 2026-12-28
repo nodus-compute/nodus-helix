@@ -129,6 +129,14 @@ const CORPUS: &[&str] = &[
     "@requires(len(a) == n)\ndef f(a, n):\n    return n\n\nprint(f(zeros(2), 3))\n",
     // Array in a function with a bounds error inside (runtime check kept).
     "def get(a, i):\n    return a[i]\n\nprint(get(zeros(2), 1))\nprint(get(zeros(2), 2))\n",
+    // D5: elementwise relu over arrays (native raw-buffer helper, exact).
+    "@requires(len(xs) == n and n >= 0)\n@ensures(len(result) == n)\ndef relu(xs, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        if xs[i] > 0.0:\n            out[i] = xs[i]\n        else:\n            out[i] = 0.0\n        i = i + 1\n    return out\n\nxs = zeros(8)\ni = 0\nwhile i < 8:\n    xs[i] = ((i * 7) % 13) * 0.5 - 3.0\n    i = i + 1\nprint(relu(xs, 8))\nprint(relu(xs, 0))\n",
+    // D5: softmax over arrays (raw-buffer max scan + exp + normalize).
+    "@requires(len(xs) == n and n >= 1)\ndef softmax(xs, n):\n    m = xs[0]\n    i = 1\n    while i < n:\n        if xs[i] > m:\n            m = xs[i]\n        i = i + 1\n    s = 0.0\n    i = 0\n    while i < n:\n        s = s + exp(xs[i] - m)\n        i = i + 1\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = exp(xs[i] - m) / s\n        i = i + 1\n    return out\n\nxs = zeros(8)\ni = 0\nwhile i < 8:\n    xs[i] = ((i * 13) % 29) * 0.1 - 1.4\n    i = i + 1\nprint(softmax(xs, 8))\n",
+    // D5: blocked matmul over arrays (raw-buffer 4x4 i-k-j helper).
+    "@requires(n >= 0)\n@requires(len(A) == n and len(B) == n)\n@requires(forall(r, 0, n, len(A[r]) == n and len(B[r]) == n))\ndef matmul(A, B, n):\n    result = []\n    r = 0\n    while r < n:\n        row = zeros(n)\n        c = 0\n        while c < n:\n            cell = 0.0\n            k = 0\n            while k < n:\n                cell = cell + A[r][k] * B[k][c]\n                k = k + 1\n            row[c] = cell\n            c = c + 1\n        result = result + [row]\n        r = r + 1\n    return result\n\nn = 5\nA = []\nr = 0\nwhile r < n:\n    row = zeros(n)\n    c = 0\n    while c < n:\n        row[c] = ((r * n + c) % 7) * 0.5\n        c = c + 1\n    A = A + [row]\n    r = r + 1\nB = []\nr = 0\nwhile r < n:\n    row = zeros(n)\n    c = 0\n    while c < n:\n        row[c] = ((r + c) % 5) * 0.25\n        c = c + 1\n    B = B + [row]\n    r = r + 1\nprint(matmul(A, B, n))\n",
+    // D5: the same kernels on lists stay on the scalar path (no helper).
+    "def relu(xs, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        if xs[i] > 0.0:\n            out[i] = xs[i]\n        else:\n            out[i] = 0.0\n        i = i + 1\n    return out\n\nprint(relu([1.0, -2.0, 3.0], 3))\n",
 ];
 
 #[test]

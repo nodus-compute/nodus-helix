@@ -95,6 +95,35 @@ Arrays are modeled like lists of `Real` in the contract fragment:
   list sites.
 * `helix verify` covers array programs (clauses, bounds, elision counts).
 
+## Native raw-buffer kernel paths (D5)
+
+The native compiler recognizes three counted-loop shapes over dense arrays
+and runs them in `extern "C"` helpers that read and write the raw `f64`
+buffers directly (no NaN-boxing per element). The helpers are speculative:
+anything outside the fast path (a list instead of an array, a borrowed
+array, a short buffer, a negative bound, an exp overflow, a division by
+zero) returns 1 and the VM runs the original loop, so results, error text,
+and spans stay the VM's.
+
+* **Elementwise relu** (`out[i] = if xs[i] > 0.0 { xs[i] } else { 0.0 }`):
+  exact, no reassociation, no tolerance gate. Only this if/else shape is
+  matched; mask/select shapes stay on the scalar native path.
+* **Blocked matmul** over row arrays: register-blocked 4x4 i-k-j over the
+  raw buffers, sequential, no BLAS, no threads. Each cell accumulates over
+  k in increasing order — the same order as the scalar triple loop — so
+  the result is bit-identical to the loop (no tolerance gate). The helper
+  builds the result list of row arrays; the native code stores it into the
+  `result` slot.
+* **Softmax** over an array: max scan, sum of `exp(x - m)`, and normalize
+  run over the raw buffer in the scalar loop's order; `exp` stays the
+  scalar libm call per element (no vector exp), so the result is
+  bit-identical to the loop (no tolerance gate).
+
+`HELIX_NO_ARRAY_HELPERS=1` disables the helpers (scalar native loops) for
+paired A/B measurement; outputs are identical either way. The differential
+corpus covers the three kernel shapes over arrays plus the list relu
+(scalar path), byte-identical across evaluator, VM, and native.
+
 ## Scope (declared)
 
 * Element type is `f64` only; there is no integer or generic array type.

@@ -320,6 +320,229 @@ pub extern "C" fn helix_rt_axpy_loop(
     0
 }
 
+/// D5: canonicalize a double the way `Value::Float` does (a negative NaN
+/// collides with the tag band and becomes +NaN).
+#[inline]
+fn canon_f64(x: f64) -> f64 {
+    if x.to_bits() >= NEG_NAN_MIN {
+        f64::from_bits(POS_NAN)
+    } else {
+        x
+    }
+}
+
+#[inline]
+fn int_bits(i: i64) -> u64 {
+    ((i as u64) & INT_PAYLOAD) | BAND
+}
+
+/// D5: raw-buffer relu loop. Runs
+/// `while i < n: out[i] = if xs[i] > 0.0 { xs[i] } else { 0.0 }; i += 1`
+/// over two dense f64 arrays from `i0`. Exact: each element is the same
+/// comparison and store as the scalar loop (no reassociation, no tolerance
+/// gate). Writes the final loop index bits to `res[0]`. Returns 0 on
+/// success; 1 when the inputs are outside the fast path (not arrays,
+/// borrowed, out of bounds, i0 < 0, n < i0), in which case the caller bails
+/// to the VM.
+#[no_mangle]
+pub extern "C" fn helix_rt_relu_array(
+    xs: u64,
+    out: u64,
+    i0: u64,
+    n: u64,
+    res: *mut u64,
+) -> u64 {
+    let Some(i0) = value::bits_as_i64(i0) else { return 1 };
+    let Some(nn) = value::bits_as_i64(n) else { return 1 };
+    if i0 < 0 || nn < i0 {
+        return 1;
+    }
+    if !value::bits_is_handle(xs) || !value::bits_is_handle(out) {
+        return 1;
+    }
+    let cell_xs = unsafe { &*((xs & INT_PAYLOAD) as *const value::HeapCell) };
+    let cell_out = unsafe { &*((out & INT_PAYLOAD) as *const value::HeapCell) };
+    let (value::HeapCell::Array(ax), value::HeapCell::Array(ao)) = (cell_xs, cell_out) else {
+        return 1;
+    };
+    if ax.borrow.get() < 0 || ao.borrow.get() < 0 {
+        return 1;
+    }
+    let (start, end) = (i0 as usize, nn as usize);
+    if end > ax.len || end > ao.len {
+        return 1;
+    }
+    let xs = unsafe { std::slice::from_raw_parts(ax.ptr, ax.len) };
+    let out = unsafe { std::slice::from_raw_parts_mut(ao.ptr, ao.len) };
+    for i in start..end {
+        let x = canon_f64(xs[i]);
+        out[i] = if x > 0.0 { x } else { 0.0 };
+    }
+    unsafe { *res = int_bits(nn) };
+    0
+}
+
+/// D5: blocked matmul over dense arrays. `a` and `b` are lists of row
+/// arrays (each row an array of length >= n); the result is a fresh list of
+/// n row arrays. Register-blocked 4x4 i-k-j: each cell accumulates over k
+/// in increasing order, the same order as the scalar triple loop, so the
+/// result is bit-identical to the loop (no reassociation, no tolerance
+/// gate). Sequential, no BLAS, no threads. Writes the result list bits to
+/// `res[0]` and the final loop index bits to `res[1]`. Returns 0 on
+/// success; 1 when the inputs are outside the fast path (not lists of
+/// arrays, borrowed, rows shorter than n, n < 0), in which case the caller
+/// bails to the VM.
+#[no_mangle]
+pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -> u64 {
+    let Some(nn) = value::bits_as_i64(n) else { return 1 };
+    if nn < 0 {
+        return 1;
+    }
+    if !value::bits_is_handle(a) || !value::bits_is_handle(b) {
+        return 1;
+    }
+    let cell_a = unsafe { &*((a & INT_PAYLOAD) as *const value::HeapCell) };
+    let cell_b = unsafe { &*((b & INT_PAYLOAD) as *const value::HeapCell) };
+    let (value::HeapCell::List(la), value::HeapCell::List(lb)) = (cell_a, cell_b) else {
+        return 1;
+    };
+    if la.borrow.get() < 0 || lb.borrow.get() < 0 {
+        return 1;
+    }
+    let n = nn as usize;
+    if la.len < n || lb.len < n {
+        return 1;
+    }
+    let rows_a = unsafe { std::slice::from_raw_parts(la.ptr, la.len) };
+    let rows_b = unsafe { std::slice::from_raw_parts(lb.ptr, lb.len) };
+    let mut pa: Vec<*const f64> = Vec::with_capacity(n);
+    let mut pb: Vec<*const f64> = Vec::with_capacity(n);
+    for r in 0..n {
+        let va = rows_a[r].to_bits();
+        let vb = rows_b[r].to_bits();
+        if !value::bits_is_handle(va) || !value::bits_is_handle(vb) {
+            return 1;
+        }
+        let ca = unsafe { &*((va & INT_PAYLOAD) as *const value::HeapCell) };
+        let cb = unsafe { &*((vb & INT_PAYLOAD) as *const value::HeapCell) };
+        let (value::HeapCell::Array(aa), value::HeapCell::Array(ab)) = (ca, cb) else {
+            return 1;
+        };
+        if aa.borrow.get() < 0 || ab.borrow.get() < 0 || aa.len < n || ab.len < n {
+            return 1;
+        }
+        pa.push(aa.ptr);
+        pb.push(ab.ptr);
+    }
+    let mut c = vec![0.0f64; n * n];
+    let mut r0 = 0;
+    while r0 < n {
+        let r1 = (r0 + 4).min(n);
+        let mut c0 = 0;
+        while c0 < n {
+            let c1 = (c0 + 4).min(n);
+            for k in 0..n {
+                let bk = pb[k];
+                for r in r0..r1 {
+                    let a_rk = unsafe { *pa[r].add(k) };
+                    let crow = &mut c[r * n + c0..r * n + c1];
+                    for (j, cc) in crow.iter_mut().enumerate() {
+                        let bkc = unsafe { *bk.add(c0 + j) };
+                        let p = canon_f64(a_rk * bkc);
+                        *cc = canon_f64(*cc + p);
+                    }
+                }
+            }
+            c0 += 4;
+        }
+        r0 += 4;
+    }
+    let mut rows: Vec<Value> = Vec::with_capacity(n);
+    for r in 0..n {
+        rows.push(Value::array(c[r * n..(r + 1) * n].to_vec()));
+    }
+    let result = Value::list(rows);
+    unsafe {
+        *res = result.into_bits();
+        *res.add(1) = int_bits(nn);
+    }
+    0
+}
+
+/// D5: softmax over a dense array. `xs` is an array of length >= n; the
+/// result is a fresh array of length n. The max scan, the sum of `exp(x -
+/// m)` and the normalize pass run over the raw f64 buffer in the same
+/// order as the scalar loops; `exp` stays the scalar libm call per element
+/// (no vector exp). Bit-identical to the loops (no reassociation, no
+/// tolerance gate). Writes the result array bits to `res[0]` and the final
+/// loop index bits to `res[1]`. Returns 0 on success; 1 when the inputs are
+/// outside the fast path (not an array, borrowed, len < n, n < 1) or when
+/// the scalar loop would raise (exp overflow, division by zero), in which
+/// case the caller bails to the VM.
+#[no_mangle]
+pub extern "C" fn helix_rt_softmax_array(xs: u64, n: u64, res: *mut u64) -> u64 {
+    let Some(nn) = value::bits_as_i64(n) else { return 1 };
+    if nn < 1 {
+        return 1;
+    }
+    if !value::bits_is_handle(xs) {
+        return 1;
+    }
+    let cell_xs = unsafe { &*((xs & INT_PAYLOAD) as *const value::HeapCell) };
+    let value::HeapCell::Array(ax) = cell_xs else {
+        return 1;
+    };
+    if ax.borrow.get() < 0 {
+        return 1;
+    }
+    let n = nn as usize;
+    if ax.len < n {
+        return 1;
+    }
+    let xs = unsafe { std::slice::from_raw_parts(ax.ptr, ax.len) };
+    let mut m = canon_f64(xs[0]);
+    for i in 1..n {
+        let x = canon_f64(xs[i]);
+        if x > m {
+            m = x;
+        }
+    }
+    let mut s = 0.0f64;
+    for i in 0..n {
+        let x = canon_f64(xs[i]);
+        let d = canon_f64(x - m);
+        let e = d.exp();
+        if e.is_infinite() {
+            return 1;
+        }
+        s = canon_f64(s + canon_f64(e));
+    }
+    if s == 0.0 {
+        return 1;
+    }
+    let mut out = vec![0.0f64; n];
+    for i in 0..n {
+        let x = canon_f64(xs[i]);
+        let d = canon_f64(x - m);
+        let e = canon_f64(d.exp());
+        out[i] = canon_f64(e / s);
+    }
+    let result = Value::array(out);
+    unsafe {
+        *res = result.into_bits();
+        *res.add(1) = int_bits(nn);
+    }
+    0
+}
+
+/// D5 A/B switch: `HELIX_NO_ARRAY_HELPERS=1` disables the raw-buffer
+/// relu/matmul/softmax helpers so the scalar native loops run instead
+/// (used for paired before/after measurement; results are identical).
+fn array_helpers_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_NO_ARRAY_HELPERS").is_none())
+}
+
 /// C2 gate: reassociated (vectorized) reductions are opt-in via
 /// `HELIX_SIMD_REASSOC=1`; by default the native path stays scalar and
 /// bit-identical to the VM.
@@ -720,6 +943,9 @@ struct Helpers {
     make_list: FuncId,
     builtin: FuncId,
     axpy_loop: FuncId,
+    relu_array: FuncId,
+    matmul_array: FuncId,
+    softmax_array: FuncId,
 }
 
 #[derive(Clone, Copy)]
@@ -801,6 +1027,9 @@ fn compile_into(
     jit_builder.symbol("helix_rt_make_list", helix_rt_make_list as *const u8);
     jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
     jit_builder.symbol("helix_rt_axpy_loop", helix_rt_axpy_loop as *const u8);
+    jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
+    jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
+    jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
         if let Some(nf) = nf {
             jit_builder.symbol(&format!("helix_callee_{callee_idx}"), *nf as *const u8);
@@ -835,6 +1064,9 @@ fn compile_into(
         make_list: declare("helix_rt_make_list", 2, true)?,
         builtin: declare("helix_rt_builtin", 4, true)?,
         axpy_loop: declare("helix_rt_axpy_loop", 7, true)?,
+        relu_array: declare("helix_rt_relu_array", 5, true)?,
+        matmul_array: declare("helix_rt_matmul_array", 4, true)?,
+        softmax_array: declare("helix_rt_softmax_array", 3, true)?,
     };
 
     let func_id = module.declare_function("helix_native", Linkage::Export, &sig).ok()?;
@@ -1345,6 +1577,23 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.b.ins().brif(is_t, self.blocks[t as usize], &[], nxt, &[]);
             }
             Instr::CmpLocalJump { op, a, b, target, .. } => {
+                if op == 0 && array_helpers_enabled() {
+                    if let Some((xs, out, idx, n, exit)) = self.relu_array_pattern(i) {
+                        if self.emit_relu_array(i, xs, out, idx, n, exit) {
+                            return;
+                        }
+                    }
+                    if let Some((aslot, bslot, n, r, result, exit)) = self.matmul_array_pattern(i) {
+                        if self.emit_matmul_array(i, aslot, bslot, n, r, result, exit) {
+                            return;
+                        }
+                    }
+                    if let Some((xs, n, out, idx, exit)) = self.softmax_array_pattern(i) {
+                        if self.emit_softmax_array(i, xs, n, out, idx, exit) {
+                            return;
+                        }
+                    }
+                }
                 let binop = match op {
                     0 => 8u8,
                     1 => 10,
@@ -1717,6 +1966,547 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
             .fused_spans
             .get(sp)
             .is_some_and(|s| self.bounds_elided.contains(s))
+    }
+
+    /// D5: match the relu loop at instruction `i` (the loop header):
+    /// `CmpLocalJump Lt i, n -> exit` followed by the if/else
+    /// `out[i] = if xs[i] > 0.0 { xs[i] } else { 0.0 }` body, `IncLocal i`,
+    /// `Jump header`. Returns `(xs, out, i, n, exit)`.
+    fn relu_array_pattern(&self, i: usize) -> Option<(u16, u16, u16, u16, usize)> {
+        let code = &self.chunk.code;
+        let Instr::CmpLocalJump { op: 0, a: idx, b: n, target, .. } = *code.get(i)? else {
+            return None;
+        };
+        let exit = target as usize;
+        if exit != i + 13 {
+            return None;
+        }
+        let Instr::GetIndexLL { obj: xs, idx: i1, .. } = *code.get(i + 1)? else {
+            return None;
+        };
+        if i1 != idx {
+            return None;
+        }
+        let Instr::Const(c0) = *code.get(i + 2)? else {
+            return None;
+        };
+        if !matches!(self.chunk.consts.get(c0 as usize), Some(Const::Float(f)) if *f == 0.0) {
+            return None;
+        }
+        if !matches!(code.get(i + 3)?, Instr::Gt) {
+            return None;
+        }
+        if !matches!(code.get(i + 4)?, Instr::BoolCheck(_)) {
+            return None;
+        }
+        let Instr::JumpIfFalsePop(else_pc) = *code.get(i + 5)? else {
+            return None;
+        };
+        if else_pc as usize != i + 9 {
+            return None;
+        }
+        let Instr::GetIndexLL { obj: xs2, idx: i2, .. } = *code.get(i + 6)? else {
+            return None;
+        };
+        if xs2 != xs || i2 != idx {
+            return None;
+        }
+        let Instr::SetIndexLL { obj: out, idx: i3, .. } = *code.get(i + 7)? else {
+            return None;
+        };
+        if i3 != idx {
+            return None;
+        }
+        let Instr::Jump(end_pc) = *code.get(i + 8)? else {
+            return None;
+        };
+        if end_pc as usize != i + 11 {
+            return None;
+        }
+        let Instr::Const(c1) = *code.get(i + 9)? else {
+            return None;
+        };
+        if c1 != c0 {
+            return None;
+        }
+        let Instr::SetIndexLL { obj: out2, idx: i4, .. } = *code.get(i + 10)? else {
+            return None;
+        };
+        if out2 != out || i4 != idx {
+            return None;
+        }
+        let Instr::IncLocal { slot: inc_slot, .. } = *code.get(i + 11)? else {
+            return None;
+        };
+        if inc_slot != idx {
+            return None;
+        }
+        let Instr::Jump(back) = *code.get(i + 12)? else {
+            return None;
+        };
+        if back as usize != i {
+            return None;
+        }
+        Some((xs, out, idx, n, exit))
+    }
+
+    /// D5: match the blocked-matmul loop nest at instruction `i` (the r
+    /// loop header): `CmpLocalJump Lt r, n -> exit` with the body building
+    /// `row = zeros(n)`, the c loop, the k loop with `MatmulStep`, `row[c] =
+    /// cell`, `result = result + [row]`, `IncLocalJump r -> header`. Returns
+    /// `(A, B, n, r, result, exit)`.
+    fn matmul_array_pattern(&self, i: usize) -> Option<(u16, u16, u16, u16, u16, usize)> {
+        let code = &self.chunk.code;
+        let consts = &self.chunk.consts;
+        let Instr::CmpLocalJump { op: 0, a: r, b: n, target, .. } = *code.get(i)? else {
+            return None;
+        };
+        let exit = target as usize;
+        if exit != i + 21 {
+            return None;
+        }
+        let Instr::LoadLocal(n2) = *code.get(i + 1)? else {
+            return None;
+        };
+        if n2 != n {
+            return None;
+        }
+        let Instr::CallBuiltin(id, 1) = *code.get(i + 2)? else {
+            return None;
+        };
+        if id != BuiltinId::Zeros as u8 {
+            return None;
+        }
+        let Instr::StoreLocal(row) = *code.get(i + 3)? else {
+            return None;
+        };
+        let Instr::Const(c0) = *code.get(i + 4)? else {
+            return None;
+        };
+        if !matches!(consts.get(c0 as usize), Some(Const::Int(0))) {
+            return None;
+        }
+        let Instr::StoreLocal(c) = *code.get(i + 5)? else {
+            return None;
+        };
+        let Instr::CmpLocalJump { op: 0, a: c2, b: n2b, target: cexit, .. } = *code.get(i + 6)?
+        else {
+            return None;
+        };
+        if c2 != c || n2b != n || cexit as usize != i + 17 {
+            return None;
+        }
+        let Instr::Const(c1) = *code.get(i + 7)? else {
+            return None;
+        };
+        if !matches!(consts.get(c1 as usize), Some(Const::Float(f)) if *f == 0.0) {
+            return None;
+        }
+        let Instr::StoreLocal(cell) = *code.get(i + 8)? else {
+            return None;
+        };
+        let Instr::Const(c2) = *code.get(i + 9)? else {
+            return None;
+        };
+        if c2 != c0 {
+            return None;
+        }
+        let Instr::StoreLocal(k) = *code.get(i + 10)? else {
+            return None;
+        };
+        let Instr::CmpLocalJump { op: 0, a: k2, b: n3, target: kexit, .. } = *code.get(i + 11)?
+        else {
+            return None;
+        };
+        if k2 != k || n3 != n || kexit as usize != i + 14 {
+            return None;
+        }
+        let Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, .. } = *code.get(i + 12)? else {
+            return None;
+        };
+        if acc != cell || ia != r || ib != k || ib2 != k || ic != c {
+            return None;
+        }
+        let Instr::IncLocalJump { slot: k3, target: kback, .. } = *code.get(i + 13)? else {
+            return None;
+        };
+        if k3 != k || kback as usize != i + 11 {
+            return None;
+        }
+        let Instr::LoadLocal(cell2) = *code.get(i + 14)? else {
+            return None;
+        };
+        if cell2 != cell {
+            return None;
+        }
+        let Instr::SetIndexLL { obj: row2, idx: c3, .. } = *code.get(i + 15)? else {
+            return None;
+        };
+        if row2 != row || c3 != c {
+            return None;
+        }
+        let Instr::IncLocalJump { slot: c4, target: cback, .. } = *code.get(i + 16)? else {
+            return None;
+        };
+        if c4 != c || cback as usize != i + 6 {
+            return None;
+        }
+        let Instr::LoadLocal(row3) = *code.get(i + 17)? else {
+            return None;
+        };
+        if row3 != row {
+            return None;
+        }
+        let Instr::MakeList(1) = *code.get(i + 18)? else {
+            return None;
+        };
+        let Instr::OpLocal { op: 0, slot: result, .. } = *code.get(i + 19)? else {
+            return None;
+        };
+        let Instr::IncLocalJump { slot: r2, target: rback, .. } = *code.get(i + 20)? else {
+            return None;
+        };
+        if r2 != r || rback as usize != i {
+            return None;
+        }
+        Some((a, b, n, r, result, exit))
+    }
+
+    /// D5: match the softmax function body at instruction `i` (the max-scan
+    /// loop header): max scan, sum-exp loop, normalize loop, `LoadLocal
+    /// out; Ret`. Returns `(xs, n, out, exit)`.
+    fn softmax_array_pattern(&self, i: usize) -> Option<(u16, u16, u16, u16, usize)> {
+        let code = &self.chunk.code;
+        let consts = &self.chunk.consts;
+        let Instr::CmpLocalJump { op: 0, a: idx, b: n, target, .. } = *code.get(i)? else {
+            return None;
+        };
+        if target as usize != i + 11 {
+            return None;
+        }
+        let Instr::GetIndexLL { obj: xs, idx: i1, .. } = *code.get(i + 1)? else {
+            return None;
+        };
+        if i1 != idx {
+            return None;
+        }
+        let Instr::LoadLocal(m) = *code.get(i + 2)? else {
+            return None;
+        };
+        if !matches!(code.get(i + 3)?, Instr::Gt) {
+            return None;
+        }
+        if !matches!(code.get(i + 4)?, Instr::BoolCheck(_)) {
+            return None;
+        }
+        let Instr::JumpIfFalsePop(else_pc) = *code.get(i + 5)? else {
+            return None;
+        };
+        if else_pc as usize != i + 9 {
+            return None;
+        }
+        let Instr::GetIndexLL { obj: xs2, idx: i2, .. } = *code.get(i + 6)? else {
+            return None;
+        };
+        if xs2 != xs || i2 != idx {
+            return None;
+        }
+        let Instr::StoreLocal(m2) = *code.get(i + 7)? else {
+            return None;
+        };
+        if m2 != m {
+            return None;
+        }
+        let Instr::Jump(end_pc) = *code.get(i + 8)? else {
+            return None;
+        };
+        if end_pc as usize != i + 9 {
+            return None;
+        }
+        let Instr::IncLocal { slot: i3, .. } = *code.get(i + 9)? else {
+            return None;
+        };
+        if i3 != idx {
+            return None;
+        }
+        let Instr::Jump(back) = *code.get(i + 10)? else {
+            return None;
+        };
+        if back as usize != i {
+            return None;
+        }
+        let Instr::Const(c0) = *code.get(i + 11)? else {
+            return None;
+        };
+        if !matches!(consts.get(c0 as usize), Some(Const::Float(f)) if *f == 0.0) {
+            return None;
+        }
+        let Instr::StoreLocal(s) = *code.get(i + 12)? else {
+            return None;
+        };
+        let Instr::Const(c1) = *code.get(i + 13)? else {
+            return None;
+        };
+        if !matches!(consts.get(c1 as usize), Some(Const::Int(0))) {
+            return None;
+        }
+        let Instr::StoreLocal(i4) = *code.get(i + 14)? else {
+            return None;
+        };
+        if i4 != idx {
+            return None;
+        }
+        let Instr::CmpLocalJump { op: 0, a: i5, b: n2, target: exit2, .. } = *code.get(i + 15)?
+        else {
+            return None;
+        };
+        if i5 != idx || n2 != n || exit2 as usize != i + 22 {
+            return None;
+        }
+        let Instr::GetIndexLL { obj: xs3, idx: i6, .. } = *code.get(i + 16)? else {
+            return None;
+        };
+        if xs3 != xs || i6 != idx {
+            return None;
+        }
+        let Instr::LoadLocal(m3) = *code.get(i + 17)? else {
+            return None;
+        };
+        if m3 != m {
+            return None;
+        }
+        if !matches!(code.get(i + 18)?, Instr::Sub) {
+            return None;
+        }
+        let Instr::CallBuiltin(id, 1) = *code.get(i + 19)? else {
+            return None;
+        };
+        if id != BuiltinId::Exp as u8 {
+            return None;
+        }
+        let Instr::OpLocal { op: 0, slot: s2, .. } = *code.get(i + 20)? else {
+            return None;
+        };
+        if s2 != s {
+            return None;
+        }
+        let Instr::IncLocalJump { slot: i7, target: back2, .. } = *code.get(i + 21)? else {
+            return None;
+        };
+        if i7 != idx || back2 as usize != i + 15 {
+            return None;
+        }
+        let Instr::LoadLocal(n3) = *code.get(i + 22)? else {
+            return None;
+        };
+        if n3 != n {
+            return None;
+        }
+        let Instr::CallBuiltin(id2, 1) = *code.get(i + 23)? else {
+            return None;
+        };
+        if id2 != BuiltinId::Zeros as u8 {
+            return None;
+        }
+        let Instr::StoreLocal(out) = *code.get(i + 24)? else {
+            return None;
+        };
+        let Instr::Const(c2) = *code.get(i + 25)? else {
+            return None;
+        };
+        if c2 != c1 {
+            return None;
+        }
+        let Instr::StoreLocal(i8) = *code.get(i + 26)? else {
+            return None;
+        };
+        if i8 != idx {
+            return None;
+        }
+        let Instr::CmpLocalJump { op: 0, a: i9, b: n4, target: exit3, .. } = *code.get(i + 27)?
+        else {
+            return None;
+        };
+        if i9 != idx || n4 != n || exit3 as usize != i + 36 {
+            return None;
+        }
+        let Instr::GetIndexLL { obj: xs4, idx: i10, .. } = *code.get(i + 28)? else {
+            return None;
+        };
+        if xs4 != xs || i10 != idx {
+            return None;
+        }
+        let Instr::LoadLocal(m4) = *code.get(i + 29)? else {
+            return None;
+        };
+        if m4 != m {
+            return None;
+        }
+        if !matches!(code.get(i + 30)?, Instr::Sub) {
+            return None;
+        }
+        let Instr::CallBuiltin(id3, 1) = *code.get(i + 31)? else {
+            return None;
+        };
+        if id3 != BuiltinId::Exp as u8 {
+            return None;
+        }
+        let Instr::LoadLocal(s3) = *code.get(i + 32)? else {
+            return None;
+        };
+        if s3 != s {
+            return None;
+        }
+        if !matches!(code.get(i + 33)?, Instr::Div) {
+            return None;
+        }
+        let Instr::SetIndexLL { obj: out2, idx: i11, .. } = *code.get(i + 34)? else {
+            return None;
+        };
+        if out2 != out || i11 != idx {
+            return None;
+        }
+        let Instr::IncLocalJump { slot: i12, target: back3, .. } = *code.get(i + 35)? else {
+            return None;
+        };
+        if i12 != idx || back3 as usize != i + 27 {
+            return None;
+        }
+        let Instr::LoadLocal(out3) = *code.get(i + 36)? else {
+            return None;
+        };
+        if out3 != out {
+            return None;
+        }
+        if !matches!(code.get(i + 37)?, Instr::Ret) {
+            return None;
+        }
+        Some((xs, n, out, idx, i + 36))
+    }
+
+    /// D5: call the relu helper at the loop header; on success set the loop
+    /// index slot to the final index and jump to the exit block.
+    fn emit_relu_array(
+        &mut self,
+        i: usize,
+        xs: u16,
+        out: u16,
+        idx: u16,
+        n: u16,
+        exit: usize,
+    ) -> bool {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: relu array loop at {}", i);
+        }
+        let xsv = self.slot(xs as usize);
+        let outv = self.slot(out as usize);
+        let iv = self.slot(idx as usize);
+        let nv = self.slot(n as usize);
+        let r = self.call(self.helpers.relu_array, &[xsv, outv, iv, nv, self.vec_out]);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, r, 0);
+        let ok_blk = self.b.create_block();
+        let fb_blk = self.b.create_block();
+        self.b.ins().brif(ok, ok_blk, &[], fb_blk, &[]);
+        self.b.switch_to_block(fb_blk);
+        self.b.seal_block(fb_blk);
+        self.b.ins().jump(self.fallback, &[]);
+        self.b.switch_to_block(ok_blk);
+        self.b.seal_block(ok_blk);
+        let new_i = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.vec_out, 0);
+        self.set_slot(idx as usize, new_i);
+        self.jump_next(Some(self.blocks[exit]));
+        true
+    }
+
+    /// D5: call the blocked-matmul helper at the r loop header; on success
+    /// store the result list into the result slot, set the loop index slot
+    /// to the final index and jump to the exit block.
+    fn emit_matmul_array(
+        &mut self,
+        i: usize,
+        aslot: u16,
+        bslot: u16,
+        n: u16,
+        r: u16,
+        result: u16,
+        exit: usize,
+    ) -> bool {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: blocked matmul array loop at {}", i);
+        }
+        let av = self.slot(aslot as usize);
+        let bv = self.slot(bslot as usize);
+        let nv = self.slot(n as usize);
+        let rv = self.call(self.helpers.matmul_array, &[av, bv, nv, self.vec_out]);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, rv, 0);
+        let ok_blk = self.b.create_block();
+        let fb_blk = self.b.create_block();
+        self.b.ins().brif(ok, ok_blk, &[], fb_blk, &[]);
+        self.b.switch_to_block(fb_blk);
+        self.b.seal_block(fb_blk);
+        self.b.ins().jump(self.fallback, &[]);
+        self.b.switch_to_block(ok_blk);
+        self.b.seal_block(ok_blk);
+        let res = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.vec_out, 0);
+        let new_r = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.vec_out, 8);
+        let old = self.slot(result as usize);
+        self.drop_if_handle(old);
+        self.set_slot(result as usize, res);
+        self.set_slot(r as usize, new_r);
+        self.jump_next(Some(self.blocks[exit]));
+        true
+    }
+
+    /// D5: call the softmax helper at the max-scan loop header; on success
+    /// store the result array into the out slot, set the loop index slot to
+    /// the final index and jump to the exit block.
+    fn emit_softmax_array(
+        &mut self,
+        i: usize,
+        xs: u16,
+        n: u16,
+        out: u16,
+        idx: u16,
+        exit: usize,
+    ) -> bool {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: softmax array loop at {}", i);
+        }
+        let xsv = self.slot(xs as usize);
+        let nv = self.slot(n as usize);
+        let rv = self.call(self.helpers.softmax_array, &[xsv, nv, self.vec_out]);
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, rv, 0);
+        let ok_blk = self.b.create_block();
+        let fb_blk = self.b.create_block();
+        self.b.ins().brif(ok, ok_blk, &[], fb_blk, &[]);
+        self.b.switch_to_block(fb_blk);
+        self.b.seal_block(fb_blk);
+        self.b.ins().jump(self.fallback, &[]);
+        self.b.switch_to_block(ok_blk);
+        self.b.seal_block(ok_blk);
+        let res = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.vec_out, 0);
+        let new_i = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.vec_out, 8);
+        let old = self.slot(out as usize);
+        self.drop_if_handle(old);
+        self.set_slot(out as usize, res);
+        self.set_slot(idx as usize, new_i);
+        self.jump_next(Some(self.blocks[exit]));
+        true
     }
 
     /// C2: match the counted axpy loop at instruction `i`:
