@@ -403,6 +403,10 @@ Helix verification report — examples/dot.hx
 
 Coverage is stated as two honest fractions: **clauses proven** (VERIFIED / total clauses) and **elided at runtime** (checks compiled out / total clauses). A file with no contracts reports `coverage: no contracts (unchecked)` and every function is labeled `unchecked (no contracts)`.
 
+### Verification speed (T3): the discharge cache
+
+The compile-time discharge is cached on disk (`$HELIX_CACHE_DIR`, else `$XDG_CACHE_HOME/helix`, else `~/.cache/helix`). The cache key is the **exact source text plus the checker version and the Z3 crate version** — the source determines the contract IR, the body walk, and the module's call sites and facts, so any byte change to the file (or a checker/Z3 upgrade) invalidates the entry; there is no partial-function invalidation. A hit returns the same verdicts a fresh compile would produce (same checker, same Z3, same source); `HELIX_NO_CACHE=1` bypasses the cache. Compiling the full seven-example set with discharge on: **0.58 s cold, 0.06 s warm** (release build, this machine).
+
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 
 `helix check <file.hx>` runs a Z3-backed discharge pass over every contract in the module and labels each obligation:

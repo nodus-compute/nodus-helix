@@ -357,12 +357,11 @@ pub fn run_bench(
     let mut statuses: Vec<String> = Vec::with_capacity(selected.len());
     for (name, src) in &selected {
         let program = parse_src(src);
-        let report = helix_check::check_program(&program, src);
+        let (report, bounds_report) = helix_check::cached_check(&program, src);
         let plan = helix_check::verified_clauses(&report);
         if let Err(msg) = helix_check::assert_elision_backed(&report, &plan) {
             panic!("honesty gate failed for {name}: {msg}");
         }
-        let bounds_report = helix_check::discharge_bounds(&program, src);
         let bounds = helix_check::bounds_elision(&bounds_report);
         if let Err(msg) = helix_check::assert_bounds_backed(&bounds_report, &bounds) {
             panic!("bounds honesty gate failed for {name}: {msg}");

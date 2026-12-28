@@ -344,12 +344,11 @@ fn compile_checked(
             }))
         }
     };
-    let report = helix_check::check_program(&program, src);
+    let (report, bounds) = helix_check::cached_check(&program, src);
     let plan = helix_check::verified_clauses(&report);
     if let Err(msg) = helix_check::assert_elision_backed(&report, &plan) {
         return Err(CliError::Emit(format!("honesty gate: {msg}")));
     }
-    let bounds = helix_check::discharge_bounds(&program, src);
     let bounds_plan = helix_check::bounds_elision(&bounds);
     if let Err(msg) = helix_check::assert_bounds_backed(&bounds, &bounds_plan) {
         return Err(CliError::Emit(format!("honesty gate: {msg}")));

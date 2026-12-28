@@ -25,6 +25,7 @@ without a label is treated as L0.
 | Tree-walking evaluator (`interp.rs`) | L0 by role | it is the executable specification; nothing above it exists to check it against. It is *tested* (differential corpus), not verified. |
 | Bytecode compiler + VM (`compile.rs`, `vm.rs`) | L1 | evaluator/VM agreement is **differential-tested** on a 46-program corpus (byte-identical stdout and error renderings), not proven in general |
 | Runtime contract enforcement | L1 | every clause runs on every execution unless it was elided; violations name the clause |
+| Discharge cache (T3) | L2 | keyed on the exact source text plus the checker and Z3 crate versions; a hit returns the same verdicts a fresh compile would produce; any byte change to the file invalidates the whole entry; `HELIX_NO_CACHE=1` bypasses |
 | Bounds-check discharge + native guard elision (V2) | L2 | `@requires` facts and the path condition at each index site are assumed; a site's `0 <= idx < len(obj)` obligation is discharged only by a Z3 unsat; the native compiler skips the bounds guard at exactly the discharged sites; the honesty gate asserts every elision is backed by a discharged obligation in the same compile; the corpus is byte-identical with and without the plan |
 | Compile-time discharge + elision (`helix run`/`bench`/`build`, V1) | L2 | the discharge pass runs on every compile and prints the per-clause rung report; a clause's runtime check is compiled out iff its verdict is VERIFIED **and** its runtime evaluation is total; the honesty gate asserts every elision is backed by an unsat verdict in the same compile; CHECKED, UNSUPPORTED, and VERIFIED-but-not-total clauses keep their runtime checks |
 | Mutation harness | L1 | a fixed corpus of seeded bugs; the shipped catch rate is the measured number, printed with per-class counts |
@@ -99,7 +100,12 @@ without a label is treated as L0.
     are checked at runtime, or elided only when VERIFIED and total) and the
     path condition at the site; the differential corpus (with and without
     the plan) is the guard, and the honesty gate refuses unbacked elisions.
-13. **Step-budget span divergence on non-terminating loops.** The evaluator
+13. **The discharge cache key is the source text, not a semantic IR
+    hash.** Any edit to a file invalidates its whole cache entry (no
+    partial-function invalidation), and a 64-bit FNV-1a collision would
+    return stale verdicts; the cache is bypassable with
+    `HELIX_NO_CACHE=1`, and the honesty gates still run on cached reports.
+14. **Step-budget span divergence on non-terminating loops.** The evaluator
     charges the step budget per statement/expression and the VM per
     instruction, so an infinite loop can exhaust the budget at a different
     span on the two backends (found while expanding the mutation corpus in

@@ -4248,6 +4248,318 @@ fn check_bounds_site(session: &mut Session, obj: &Expr, index: &Expr) -> (bool, 
 }
 
 // ---------------------------------------------------------------------------
+// Discharge cache (T3): incremental recompiles
+// ---------------------------------------------------------------------------
+
+/// Version tag mixed into the cache key: any change to the checker's
+/// analysis (or the Z3 crate it links) must invalidate cached verdicts.
+const CACHE_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+z3-0.12");
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in bytes {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Cache key: the exact source text plus the checker and Z3 versions. The
+/// source determines the contract IR, the body walk, and the module's call
+/// sites/facts, so any byte change invalidates the whole file's entry.
+fn cache_key(src: &str) -> u64 {
+    let mut buf = Vec::with_capacity(src.len() + 64);
+    buf.extend_from_slice(b"helix-discharge\0");
+    buf.extend_from_slice(CACHE_VERSION.as_bytes());
+    buf.extend_from_slice(b"\0");
+    buf.extend_from_slice(src.as_bytes());
+    fnv1a64(&buf)
+}
+
+fn cache_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("HELIX_CACHE_DIR") {
+        return std::path::PathBuf::from(d);
+    }
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+        return std::path::PathBuf::from(d).join("helix");
+    }
+    if let Some(h) = std::env::var_os("HOME") {
+        return std::path::PathBuf::from(h).join(".cache").join("helix");
+    }
+    std::path::PathBuf::from(".helix-cache")
+}
+
+fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(ch) = it.next() {
+        if ch == '\\' {
+            match it.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(c) => {
+                    out.push('\\');
+                    out.push(c);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn status_code(s: &DischargeStatus) -> (&'static str, String) {
+    match s {
+        DischargeStatus::Verified => ("V", String::new()),
+        DischargeStatus::Checked { reason } => ("C", reason.clone()),
+        DischargeStatus::Unsupported { reason } => ("U", reason.clone()),
+    }
+}
+
+fn status_from(code: &str, reason: &str) -> DischargeStatus {
+    match code {
+        "V" => DischargeStatus::Verified,
+        "C" => DischargeStatus::Checked {
+            reason: reason.to_string(),
+        },
+        _ => DischargeStatus::Unsupported {
+            reason: reason.to_string(),
+        },
+    }
+}
+
+fn serialize_discharge(report: &CheckReport, bounds: &BoundsReport) -> String {
+    let mut out = String::new();
+    out.push_str("HELIX-DISCHARGE-1\n");
+    let _ = writeln!(
+        out,
+        "summary\t{}\t{}\t{}",
+        report.summary.verified, report.summary.checked, report.summary.unsupported
+    );
+    for f in &report.functions {
+        let sat = match f.requires_satisfiable {
+            Some(true) => "1",
+            Some(false) => "0",
+            None => "-",
+        };
+        let _ = writeln!(out, "fn\t{}\t{}\t{}", esc(&f.name), sat, f.clauses.len());
+        for c in &f.clauses {
+            let (code, reason) = status_code(&c.status);
+            let kind = if c.clause == ClauseKind::Requires { "r" } else { "e" };
+            let (tot, treason) = match &c.totality {
+                Totality::Total => ("1", String::new()),
+                Totality::NotTotal { reason } => ("0", reason.clone()),
+            };
+            let _ = writeln!(
+                out,
+                "cl\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                kind,
+                c.ordinal,
+                code,
+                if c.elidable { 1 } else { 0 },
+                tot,
+                esc(&reason),
+                esc(&treason),
+                esc(&c.expr_text)
+            );
+        }
+    }
+    for cs in &report.call_sites {
+        let _ = writeln!(
+            out,
+            "cs\t{}\t{}\t{}\t{}",
+            esc(&cs.callee),
+            cs.line,
+            cs.requires.len(),
+            cs.ensures.len()
+        );
+        for (k, st) in &cs.requires {
+            let (code, reason) = status_code(st);
+            let _ = writeln!(out, "rq\t{}\t{}\t{}", k, code, esc(&reason));
+        }
+        for (k, st) in &cs.ensures {
+            let (code, reason) = status_code(st);
+            let _ = writeln!(out, "en\t{}\t{}\t{}", k, code, esc(&reason));
+        }
+    }
+    for b in &bounds.sites {
+        let _ = writeln!(
+            out,
+            "b\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            esc(&b.function),
+            b.span_start,
+            b.span_end,
+            if b.discharged { 1 } else { 0 },
+            esc(b.reason.as_deref().unwrap_or("")),
+            esc(&b.obj_text),
+            esc(&b.index_text)
+        );
+    }
+    out
+}
+
+fn deserialize_discharge(text: &str) -> Option<(CheckReport, BoundsReport)> {
+    let mut lines = text.lines();
+    if lines.next()? != "HELIX-DISCHARGE-1" {
+        return None;
+    }
+    let mut report = CheckReport {
+        functions: Vec::new(),
+        call_sites: Vec::new(),
+        summary: Summary::default(),
+    };
+    let mut bounds = BoundsReport::default();
+    let mut cur_fn: Option<FnReport> = None;
+    let mut cur_cs: Option<CallSiteReport> = None;
+    for line in lines {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.first().copied()? {
+            "summary" => {
+                report.summary.verified = f.get(1)?.parse().ok()?;
+                report.summary.checked = f.get(2)?.parse().ok()?;
+                report.summary.unsupported = f.get(3)?.parse().ok()?;
+            }
+            "fn" => {
+                if let Some(fr) = cur_fn.take() {
+                    report.functions.push(fr);
+                }
+                cur_fn = Some(FnReport {
+                    name: unesc(f.get(1)?),
+                    clauses: Vec::new(),
+                    requires_satisfiable: match *f.get(2)? {
+                        "1" => Some(true),
+                        "0" => Some(false),
+                        _ => None,
+                    },
+                });
+            }
+            "cl" => {
+                let kind = match *f.get(1)? {
+                    "r" => ClauseKind::Requires,
+                    _ => ClauseKind::Ensures,
+                };
+                let ordinal: usize = f.get(2)?.parse().ok()?;
+                let status = status_from(f.get(3)?, &unesc(f.get(6)?));
+                let elidable = *f.get(4)? == "1";
+                let totality = if *f.get(5)? == "1" {
+                    Totality::Total
+                } else {
+                    Totality::NotTotal {
+                        reason: unesc(f.get(7)?),
+                    }
+                };
+                cur_fn.as_mut()?.clauses.push(ClauseReport {
+                    clause: kind,
+                    ordinal,
+                    expr_text: unesc(f.get(8)?),
+                    status,
+                    totality,
+                    elidable,
+                });
+            }
+            "cs" => {
+                if let Some(cs) = cur_cs.take() {
+                    report.call_sites.push(cs);
+                }
+                cur_cs = Some(CallSiteReport {
+                    callee: unesc(f.get(1)?),
+                    line: f.get(2)?.parse().ok()?,
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                });
+            }
+            "rq" => {
+                let k: usize = f.get(1)?.parse().ok()?;
+                let st = status_from(f.get(2)?, &unesc(f.get(3)?));
+                cur_cs.as_mut()?.requires.push((k, st));
+            }
+            "en" => {
+                let k: usize = f.get(1)?.parse().ok()?;
+                let st = status_from(f.get(2)?, &unesc(f.get(3)?));
+                cur_cs.as_mut()?.ensures.push((k, st));
+            }
+            "b" => {
+                bounds.sites.push(BoundsSite {
+                    function: unesc(f.get(1)?),
+                    span_start: f.get(2)?.parse().ok()?,
+                    span_end: f.get(3)?.parse().ok()?,
+                    discharged: *f.get(4)? == "1",
+                    reason: {
+                        let r = unesc(f.get(5)?);
+                        if r.is_empty() {
+                            None
+                        } else {
+                            Some(r)
+                        }
+                    },
+                    obj_text: unesc(f.get(6)?),
+                    index_text: unesc(f.get(7)?),
+                });
+            }
+            _ => return None,
+        }
+    }
+    if let Some(fr) = cur_fn.take() {
+        report.functions.push(fr);
+    }
+    if let Some(cs) = cur_cs.take() {
+        report.call_sites.push(cs);
+    }
+    Some((report, bounds))
+}
+
+/// Discharge a program with the persistent cache: the key is the exact
+/// source text plus the checker and Z3 versions, so any byte change to the
+/// file (or a checker/Z3 upgrade) invalidates the entry; a hit returns the
+/// same verdicts a fresh compile would produce. `HELIX_NO_CACHE=1` bypasses
+/// the cache; `HELIX_CACHE_DIR` overrides the directory.
+pub fn cached_check(program: &Program, src: &str) -> (CheckReport, BoundsReport) {
+    if std::env::var_os("HELIX_NO_CACHE").is_some() {
+        return (check_program(program, src), discharge_bounds(program, src));
+    }
+    cached_check_in(&cache_dir(), program, src)
+}
+
+/// Cached discharge in an explicit cache directory (used by tests and by
+/// `cached_check` with the default directory).
+pub fn cached_check_in(
+    dir: &std::path::Path,
+    program: &Program,
+    src: &str,
+) -> (CheckReport, BoundsReport) {
+    let key = cache_key(src);
+    let path = dir.join(format!("discharge-{key:016x}.txt"));
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        if let Some(hit) = deserialize_discharge(&text) {
+            return hit;
+        }
+    }
+    let report = check_program(program, src);
+    let bounds = discharge_bounds(program, src);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(&path, serialize_discharge(&report, &bounds));
+    (report, bounds)
+}
+
+// ---------------------------------------------------------------------------
 // JSON output (BR1: machine-readable obligation report)
 // ---------------------------------------------------------------------------
 
