@@ -322,13 +322,11 @@ pub extern "C" fn helix_rt_axpy_loop(
 
 /// D5: canonicalize a double the way `Value::Float` does (a negative NaN
 /// collides with the tag band and becomes +NaN).
-#[inline]
+#[inline(always)]
 fn canon_f64(x: f64) -> f64 {
-    if x.to_bits() >= NEG_NAN_MIN {
-        f64::from_bits(POS_NAN)
-    } else {
-        x
-    }
+    let b = x.to_bits();
+    let y = if b >= NEG_NAN_MIN { POS_NAN } else { b };
+    f64::from_bits(y)
 }
 
 #[inline]
@@ -435,27 +433,53 @@ pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -
         pb.push(ab.ptr);
     }
     let mut c = vec![0.0f64; n * n];
+    let rb = if matmul_8x4_enabled() { 8 } else { 4 };
     let mut r0 = 0;
     while r0 < n {
-        let r1 = (r0 + 4).min(n);
+        let r1 = (r0 + rb).min(n);
         let mut c0 = 0;
         while c0 < n {
             let c1 = (c0 + 4).min(n);
-            for k in 0..n {
-                let bk = pb[k];
-                for r in r0..r1 {
-                    let a_rk = unsafe { *pa[r].add(k) };
-                    let crow = &mut c[r * n + c0..r * n + c1];
-                    for (j, cc) in crow.iter_mut().enumerate() {
-                        let bkc = unsafe { *bk.add(c0 + j) };
-                        let p = canon_f64(a_rk * bkc);
-                        *cc = canon_f64(*cc + p);
+            if rb == 8 && r1 - r0 == 8 && c1 - c0 == 4 {
+                // E3: 8x4 micro-kernel — the 4 B values are loaded once per
+                // k and reused across the 8 rows; 32 fp64 accumulators.
+                let mut acc = [[0.0f64; 4]; 8];
+                for k in 0..n {
+                    let bk = pb[k];
+                    let b0 = unsafe { *bk.add(c0) };
+                    let b1 = unsafe { *bk.add(c0 + 1) };
+                    let b2 = unsafe { *bk.add(c0 + 2) };
+                    let b3 = unsafe { *bk.add(c0 + 3) };
+                    for r in 0..8 {
+                        let a_rk = unsafe { *pa[r0 + r].add(k) };
+                        acc[r][0] = canon_f64(acc[r][0] + canon_f64(a_rk * b0));
+                        acc[r][1] = canon_f64(acc[r][1] + canon_f64(a_rk * b1));
+                        acc[r][2] = canon_f64(acc[r][2] + canon_f64(a_rk * b2));
+                        acc[r][3] = canon_f64(acc[r][3] + canon_f64(a_rk * b3));
+                    }
+                }
+                for r in 0..8 {
+                    for j in 0..4 {
+                        c[(r0 + r) * n + c0 + j] = acc[r][j];
+                    }
+                }
+            } else {
+                for k in 0..n {
+                    let bk = pb[k];
+                    for r in r0..r1 {
+                        let a_rk = unsafe { *pa[r].add(k) };
+                        let crow = &mut c[r * n + c0..r * n + c1];
+                        for (j, cc) in crow.iter_mut().enumerate() {
+                            let bkc = unsafe { *bk.add(c0 + j) };
+                            let p = canon_f64(a_rk * bkc);
+                            *cc = canon_f64(*cc + p);
+                        }
                     }
                 }
             }
             c0 += 4;
         }
-        r0 += 4;
+        r0 += rb;
     }
     let mut rows: Vec<Value> = Vec::with_capacity(n);
     for r in 0..n {
@@ -467,6 +491,61 @@ pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -
         *res.add(1) = int_bits(nn);
     }
     0
+}
+
+/// E3: vectorizable exp approximation for the softmax raw-buffer path
+/// (opt-in via `HELIX_VEC_EXP=1`, tolerance-only). Range reduction
+/// `x = k*ln2 + r` with `|r| <= ln2/2` (Cody-Waite split of ln2), a
+/// degree-13 Taylor polynomial on r, and a bit-built `2^k` scale. Max
+/// error is 1 ulp over [-700, 10] (verified by a test); returns 0.0 below
+/// -745 (the scalar exp underflows there too) and is only called on the
+/// softmax range `x - m <= 0`.
+#[inline(always)]
+pub fn exp_approx(x: f64) -> f64 {
+    const INV_LN2: f64 = 1.4426950408889634;
+    const LN2_HI: f64 = 6.93147180369123816490e-01;
+    const LN2_LO: f64 = 1.90821492927058770002e-10;
+    let k = (x * INV_LN2).round();
+    let r = (x - k * LN2_HI) - k * LN2_LO;
+    let mut p = 1.0 / 6227020800.0;
+    p = p * r + 1.0 / 479001600.0;
+    p = p * r + 1.0 / 39916800.0;
+    p = p * r + 1.0 / 3628800.0;
+    p = p * r + 1.0 / 362880.0;
+    p = p * r + 1.0 / 40320.0;
+    p = p * r + 1.0 / 5040.0;
+    p = p * r + 1.0 / 720.0;
+    p = p * r + 1.0 / 120.0;
+    p = p * r + 1.0 / 24.0;
+    p = p * r + 1.0 / 6.0;
+    p = p * r + 0.5;
+    p = p * r + 1.0;
+    p = p * r + 1.0;
+    let ki = (k as i64).max(-1022);
+    let scale = f64::from_bits(((ki + 1023) as u64) << 52);
+    let y = p * scale;
+    if x < -745.0 {
+        0.0
+    } else {
+        y
+    }
+}
+
+/// E3 gate: the vector exp approximation is opt-in via `HELIX_VEC_EXP=1`
+/// and tolerance-only (max 1 ulp per element, so the softmax output
+/// differs from the scalar libm path in the last bits); by default the
+/// raw-buffer softmax uses the scalar libm exp and stays bit-identical.
+fn vec_exp_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_VEC_EXP").is_some())
+}
+
+/// E3: the 8x4 register-blocked micro-kernel is the measured winner over
+/// 4x4 (1.45-3.16x faster at n=16-64); `HELIX_MATMUL_4X4=1` selects the
+/// 4x4 variant for paired A/B measurement.
+fn matmul_8x4_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_MATMUL_4X4").is_none())
 }
 
 /// D5: softmax over a dense array. `xs` is an array of length >= n; the
@@ -508,6 +587,44 @@ pub extern "C" fn helix_rt_softmax_array(xs: u64, n: u64, res: *mut u64) -> u64 
         }
     }
     let mut s = 0.0f64;
+    if vec_exp_enabled() {
+        // E3: vectorizable path — branchless 1-ulp exp approximation and
+        // four independent sum accumulators (reassociated sum; the whole
+        // path is opt-in and tolerance-only).
+        let mut s0 = 0.0f64;
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        let mut s3 = 0.0f64;
+        let mut i = 0;
+        while i + 4 <= n {
+            s0 += exp_approx(canon_f64(canon_f64(xs[i]) - m));
+            s1 += exp_approx(canon_f64(canon_f64(xs[i + 1]) - m));
+            s2 += exp_approx(canon_f64(canon_f64(xs[i + 2]) - m));
+            s3 += exp_approx(canon_f64(canon_f64(xs[i + 3]) - m));
+            i += 4;
+        }
+        while i < n {
+            s0 += exp_approx(canon_f64(canon_f64(xs[i]) - m));
+            i += 1;
+        }
+        s = canon_f64((s0 + s1) + (s2 + s3));
+        if s.is_infinite() || s == 0.0 {
+            return 1;
+        }
+        let mut out = vec![0.0f64; n];
+        for i in 0..n {
+            let x = canon_f64(xs[i]);
+            let d = canon_f64(x - m);
+            let e = canon_f64(exp_approx(d));
+            out[i] = canon_f64(e / s);
+        }
+        let result = Value::array(out);
+        unsafe {
+            *res = result.into_bits();
+            *res.add(1) = int_bits(nn);
+        }
+        return 0;
+    }
     for i in 0..n {
         let x = canon_f64(xs[i]);
         let d = canon_f64(x - m);

@@ -179,3 +179,78 @@ fn build_verify_and_run_array_kernels() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const ARR_SOFTMAX: &str = "\
+@requires(len(xs) == n and n >= 1)
+def softmax(xs, n):
+    m = xs[0]
+    i = 1
+    while i < n:
+        if xs[i] > m:
+            m = xs[i]
+        i = i + 1
+    s = 0.0
+    i = 0
+    while i < n:
+        s = s + exp(xs[i] - m)
+        i = i + 1
+    out = zeros(n)
+    i = 0
+    while i < n:
+        out[i] = exp(xs[i] - m) / s
+        i = i + 1
+    return out
+
+n = 64
+xs = zeros(n)
+i = 0
+while i < n:
+    xs[i] = ((i * 13) % 29) * 0.1 - 1.4
+    i = i + 1
+p = softmax(xs, n)
+i = 0
+while i < n:
+    print(p[i])
+    i = i + 1
+";
+
+#[test]
+fn vec_exp_softmax_is_tolerance_gated() {
+    // E3: the vector exp path is opt-in (HELIX_VEC_EXP=1) and tolerance-
+    // only; the default path stays byte-identical to the VM reference.
+    let dir = std::env::temp_dir().join(format!("helix-e3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("softmax_vec.hx");
+    std::fs::write(&file, ARR_SOFTMAX).expect("write");
+
+    let base = helix().arg("run").arg("--vm").arg(&file).output().expect("base");
+    assert!(base.status.success());
+    let vec = helix()
+        .env("HELIX_VEC_EXP", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("vec");
+    assert!(vec.status.success());
+    let eval = helix().arg("run").arg(&file).output().expect("eval");
+    assert_eq!(base.stdout, eval.stdout, "default path must stay byte-identical");
+
+    let parse = |bytes: &[u8]| -> Vec<f64> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(|l| l.trim().parse::<f64>().expect("float"))
+            .collect()
+    };
+    let a = parse(&base.stdout);
+    let b = parse(&vec.stdout);
+    assert_eq!(a.len(), b.len());
+    let mut worst = 0.0f64;
+    for (x, y) in a.iter().zip(&b) {
+        let denom = x.abs().max(y.abs()).max(1e-300);
+        worst = worst.max((x - y).abs() / denom);
+    }
+    assert!(worst < 1e-12, "vec exp softmax max rel error {worst:.3e}");
+    assert!(a != b, "vec exp path should differ in the last bits (tolerance-only)");
+    let _ = std::fs::remove_dir_all(&dir);
+}

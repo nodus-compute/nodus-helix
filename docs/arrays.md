@@ -124,6 +124,20 @@ paired A/B measurement; outputs are identical either way. The differential
 corpus covers the three kernel shapes over arrays plus the list relu
 (scalar path), byte-identical across evaluator, VM, and native.
 
+E3 variants on the raw-buffer helpers:
+
+* **Vector exp for softmax** (`HELIX_VEC_EXP=1`, opt-in and
+  tolerance-only): a branchless range-reduced polynomial exp (degree-13
+  Taylor on `|r| <= ln2/2`, bit-built `2^k` scale, max error 1 ulp over
+  [-700, 10]) and four sum accumulators (reassociated sum). The default
+  path keeps the scalar libm exp and stays bit-identical; the vec-exp
+  path is covered by a tolerance test (max rel error < 1e-12) and a 1-ulp
+  accuracy test.
+* **8x4 matmul micro-kernel** (default; `HELIX_MATMUL_4X4=1` selects the
+  4x4 variant for A/B): 8 rows x 4 columns, the 4 B values loaded once per
+  k and reused across the 8 rows, 32 fp64 accumulators; per-cell k order
+  is unchanged, so it stays bit-identical to the scalar loop.
+
 ## Scope (declared)
 
 * Element type is `f64` only; there is no integer or generic array type.

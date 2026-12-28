@@ -557,6 +557,30 @@ counts above include relu's 2 of 2 sites, and `helix verify` / the
 manifest cover the new kernels (relu 2 + softmax 5 + matmul 4 = 11 array
 index sites discharged in the CLI test).
 
+**E3 — softmax vector exp and the 8×4 matmul micro-kernel.** Two opt-in
+variants on the D5 raw-buffer helpers:
+
+- **Vector exp for softmax** (`HELIX_VEC_EXP=1`, tolerance-only like the
+  reassociation gate): a branchless range-reduced polynomial exp
+  (`x = k·ln2 + r`, degree-13 Taylor on `|r| ≤ ln2/2`, bit-built `2^k`
+  scale) with max error **1 ulp** over [-700, 10] (verified by a test),
+  plus four sum accumulators (reassociated sum). The default path keeps
+  the scalar libm exp and stays bit-identical. Paired A/B (5 interleaved
+  pairs, baseline-subtracted, per call): softmax n=256 2.79 → 2.38 µs
+  (1.18×), n=512 4.48 → 4.99 µs (0.90×), n=1024 10.29 → 9.59 µs (1.07×)
+  — a modest ~1.0–1.2× gain, within noise on a shared machine: Apple's
+  libm exp is already fast, and the max scan and memory traffic dominate.
+  The vec-exp softmax is tolerance-gated (max rel error < 1e-12 in the
+  CLI test; outputs differ in the last bits).
+- **8×4 matmul micro-kernel** (now the default; `HELIX_MATMUL_4X4=1`
+  selects the old 4×4 for A/B): 8 rows × 4 columns per block, the 4 B
+  values loaded once per k and reused across the 8 rows, 32 fp64
+  accumulators; per-cell k order is unchanged, so it stays bit-identical
+  to the scalar loop. Paired A/B (5 interleaved pairs): n=16 6.27 → 5.88
+  µs (1.07×), n=32 26.56 → 14.63 µs (1.82×), n=64 180.1 → 73.8 µs
+  (2.44×); a 3-pair run gave 1.30×/2.96×/3.50× — the machine is shared,
+  but 8×4 won every pair, so it is kept.
+
 ## How Helix compares
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the

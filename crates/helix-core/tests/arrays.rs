@@ -243,3 +243,32 @@ fn d5_helpers_match_scalar_loops_bit_for_bit() {
         1
     );
 }
+
+#[test]
+fn d5_exp_approx_is_one_ulp_class() {
+    // E3: the vector exp approximation is <= 1 ulp from libm exp over the
+    // softmax range (x - m <= 0) and a wider sanity range.
+    fn ulp_diff(a: f64, b: f64) -> u64 {
+        let ia = a.to_bits() as i64;
+        let ib = b.to_bits() as i64;
+        (ia - ib).unsigned_abs()
+    }
+    let mut worst = 0u64;
+    let mut worst_x = 0.0;
+    let mut x = -700.0f64;
+    while x <= 10.0 {
+        let a = helix_core::native::exp_approx(x);
+        let b = x.exp();
+        let u = ulp_diff(a, b);
+        if u > worst {
+            worst = u;
+            worst_x = x;
+        }
+        x += 0.00037;
+    }
+    assert!(worst <= 1, "exp_approx max error {worst} ulp at x={worst_x}");
+    // Below the underflow threshold the approximation returns 0.0, like
+    // the scalar exp.
+    assert_eq!(helix_core::native::exp_approx(-746.0), 0.0);
+    assert_eq!(helix_core::native::exp_approx(-1000.0), 0.0);
+}
