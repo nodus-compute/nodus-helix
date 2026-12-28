@@ -887,6 +887,17 @@ Line continuations inside `(...)` and `[...]` work as in Python; comments (`#`) 
 * **Errors never end the session.** Syntax, name, type, bounds, zero-division, and contract errors are rendered and the loop continues. `:help`, `:clear` (forget definitions and globals), and `:quit`/`:exit` are the session commands.
 * **Tests.** `crates/helix-cli/src/repl.rs` unit tests (8: values, multiline, live contracts and status, verified status, error survival, redefinition/clear, quit, multiline detection) and `crates/helix-cli/tests/repl.rs` (5 subprocess tests over piped stdin).
 
+### `helix lsp` (G4)
+
+`helix lsp` is a Language Server Protocol server over stdio (JSON-RPC 2.0 with `Content-Length` framing). It advertises full-document sync, hover, go-to-definition, and document symbols:
+
+* **Live diagnostics.** On `didOpen`/`didChange` the document is lexed and parsed; a lex/parse error is published as an Error diagnostic with the error's span and message. A well-formed document is run through the static discharge pass and every contract clause is published as a Hint carrying its rung (`requires #1: VERIFIED`, `ensures #1: UNSUPPORTED — …`), so the verification ladder is visible in the editor as you type.
+* **Hover.** Over a function name (definition or call site) the hover shows the signature, the contract clauses verbatim, and the verification status of each clause (`ensures #1 VERIFIED`, `requires #1 CHECKED (…)`); over a builtin it names the builtin.
+* **Go-to-definition.** Over a call site (or any mention of a defined function) it returns the location of the `def` name.
+* **Document symbols.** Every `def` is a Function symbol (kind 12) with its full range and the name as the selection range.
+* **Protocol loop.** `initialize`/`initialized`, `textDocument/didOpen`/`didChange`/`didClose`, `textDocument/hover`, `textDocument/definition`, `textDocument/documentSymbol`, `shutdown`/`exit`; unknown requests get JSON-RPC `-32601`.
+* **Tests.** In-process unit tests in `crates/helix-cli/src/lsp.rs` (8: capabilities, rung hints, parse-error diagnostics, hover, definition, symbols, didChange, shutdown/exit) and a scripted JSON-RPC client over the real binary's stdio in `crates/helix-cli/tests/lsp.rs` (initialize → didOpen → diagnostics → hover → definition → documentSymbol → didChange → shutdown → exit).
+
 ## Semantics notes
 
 * **List comprehensions** (`[e for x in it if c]`, stage N4): one `for` clause and an optional `if` filter; the iterable must be a list (`error[type]: list comprehension expects a list, got <type>`), the filter must be a bool, the loop variable is scoped to the comprehension (it shadows an outer binding inside only and does not leak), and the result is a new list. The normative desugaring and the full spec live in `docs/list-comprehensions.md`; multiple `for` clauses and `if` without `for` are syntax errors. A comprehension-returning function compiles to native code when its body fits the native instruction set (G1: `AssertList`/`AssertInt` are native-eligible), and its length contract `@ensures(len(result) == len([x for x in xs if c]))` discharges against the comprehension's own counting loop.

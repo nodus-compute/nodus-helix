@@ -17,6 +17,7 @@
 //! 2 syntax error, 64 usage error.
 
 mod bench;
+mod lsp;
 mod repl;
 
 use helix_core::emit::EmitError;
@@ -93,6 +94,10 @@ const USAGE: &str = "usage:
                                 elided checks, coverage %) + per-clause detail
   helix check [--json] <file.hx>  explicit static discharge report (Z3):
                                 VERIFIED / CHECKED / UNSUPPORTED
+  helix lsp                     Language Server Protocol server over stdio:
+                                live diagnostics (parse + verification rungs),
+                                hover (signature, contracts, status),
+                                go-to-definition, document symbols
   helix repl                    interactive read-eval-print: the same evaluator
                                 with live contract checks, verification status
                                 per definition, multiline input, history
@@ -337,6 +342,12 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 print!("{}", report.render(&src));
             }
             Ok(())
+        }
+        "lsp" => {
+            if it.next().is_some() {
+                return Err(CliError::Usage("lsp: takes no arguments".into()));
+            }
+            lsp::run_lsp().map_err(CliError::Io)
         }
         "repl" => {
             if it.next().is_some() {
