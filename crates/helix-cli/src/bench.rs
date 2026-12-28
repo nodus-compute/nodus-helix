@@ -286,6 +286,136 @@ while k < 5:
 print(r)
 ";
 
+/// C3: realistic-size kernels. Same bodies as the scaled kernels above,
+/// parameterized by size so the n=512 and n=2048 rows are the same algorithm
+/// at a size where the per-call overhead stops dominating.
+fn dot_src(n: usize, calls: usize) -> String {
+    format!(
+        "\
+@requires(len(a) == n and len(b) == n and n >= 0)
+@ensures(result == sum(i, 0, n, a[i] * b[i]))
+def dot(a, b, n):
+    acc = 0.0
+    i = 0
+    while i < n:
+        acc = acc + a[i] * b[i]
+        i = i + 1
+    return acc
+
+n = {n}
+xs = [0.0] * n
+ys = [0.0] * n
+i = 0
+while i < n:
+    xs[i] = (i % 7) * 0.5
+    ys[i] = (i % 5) * 0.25
+    i = i + 1
+k = 0
+r = 0.0
+while k < {calls}:
+    r = dot(xs, ys, n)
+    k = k + 1
+print(r)
+"
+    )
+}
+
+fn matmul_src(n: usize, calls: usize) -> String {
+    format!(
+        "\
+@requires(n >= 0)
+@requires(len(A) == n and len(B) == n)
+@requires(forall(r, 0, n, len(A[r]) == n and len(B[r]) == n))
+@ensures(len(result) == n)
+@ensures(forall(r, 0, n, forall(c, 0, n, result[r][c] == sum(k, 0, n, A[r][k] * B[k][c]))))
+def matmul(A, B, n):
+    result = []
+    r = 0
+    while r < n:
+        row = [0.0] * n
+        c = 0
+        while c < n:
+            cell = 0.0
+            k = 0
+            while k < n:
+                cell = cell + A[r][k] * B[k][c]
+                k = k + 1
+            row[c] = cell
+            c = c + 1
+        result = result + [row]
+        r = r + 1
+    return result
+
+n = {n}
+A = []
+r = 0
+while r < n:
+    row = [0.0] * n
+    c = 0
+    while c < n:
+        row[c] = ((r * n + c) % 7) * 0.5
+        c = c + 1
+    A = A + [row]
+    r = r + 1
+B = []
+r = 0
+while r < n:
+    row = [0.0] * n
+    c = 0
+    while c < n:
+        row[c] = ((r + c) % 5) * 0.25
+        c = c + 1
+    B = B + [row]
+    r = r + 1
+k = 0
+while k < {calls}:
+    C = matmul(A, B, n)
+    k = k + 1
+print(C[0][0] + C[n - 1][n - 1])
+"
+    )
+}
+
+fn softmax_src(n: usize, calls: usize) -> String {
+    format!(
+        "\
+@requires(len(xs) == n and n >= 1)
+@ensures(forall(i, 0, n, result[i] > 0.0) and abs(sum(i, 0, n, result[i]) - 1.0) < 1e-9)
+@ensures(forall(i, 0, n, abs(result[i] * sum(j, 0, n, exp(xs[j] - maxof(k, 0, n, xs[k]))) - exp(xs[i] - maxof(k, 0, n, xs[k]))) < 1e-12))
+def softmax(xs, n):
+    m = xs[0]
+    i = 1
+    while i < n:
+        if xs[i] > m:
+            m = xs[i]
+        i = i + 1
+    s = 0.0
+    i = 0
+    while i < n:
+        s = s + exp(xs[i] - m)
+        i = i + 1
+    out = [0.0] * n
+    i = 0
+    while i < n:
+        out[i] = exp(xs[i] - m) / s
+        i = i + 1
+    return out
+
+n = {n}
+xs = [0.0] * n
+i = 0
+while i < n:
+    xs[i] = ((i * 13) % 29) * 0.1 - 1.4
+    i = i + 1
+k = 0
+while k < {calls}:
+    p = softmax(xs, n)
+    k = k + 1
+print(p[0])
+"
+    )
+}
+
 struct Row {
     name: String,
     /// Contract-free kernel body: the language-speed comparison.
@@ -341,6 +471,12 @@ pub fn run_bench(
         ("scaled-softmax (n=256, 5 calls)", SCALED_SOFTMAX.to_string()),
         ("scaled-sumsq (n=256, 50 calls)", SCALED_SUMSQ.to_string()),
         ("scaled-fib (fib(20), 5 calls)", SCALED_FIB.to_string()),
+        ("scaled-dot-512 (n=512, 50 calls)", dot_src(512, 50)),
+        ("scaled-dot-2048 (n=2048, 50 calls)", dot_src(2048, 50)),
+        ("scaled-matmul-32 (n=32, 5 calls)", matmul_src(32, 5)),
+        ("scaled-matmul-64 (n=64, 5 calls)", matmul_src(64, 5)),
+        ("scaled-softmax-512 (n=512, 5 calls)", softmax_src(512, 5)),
+        ("scaled-softmax-2048 (n=2048, 5 calls)", softmax_src(2048, 5)),
     ];
 
     let selected: Vec<(&str, &str)> = kernels
@@ -464,11 +600,21 @@ pub fn run_bench(
                 accs[i].contracted_runs = out_i.is_ok() && out_v.is_ok() && out_i == out_v;
             }
 
+            // Realistic-size kernels take longer per run, so they use fewer
+            // timed runs (the minimum of a handful is already stable for
+            // compute-bound cells).
+            let (kw, kr) = if name.contains("2048") || name.contains("matmul-64") {
+                (2, 5)
+            } else if name.contains("512") || name.contains("matmul-32") {
+                (3, 10)
+            } else {
+                (warmup, runs)
+            };
             // Contract-free cells feed the language-speed table.
-            let t_eval_nc = time_runs(warmup, runs, || {
+            let t_eval_nc = time_runs(kw, kr, || {
                 let _ = run_interp(&stripped, src, name, &VerifiedClauses::new());
             });
-            let t_vm_nc = time_runs(warmup, runs, || {
+            let t_vm_nc = time_runs(kw, kr, || {
                 let _ = run_vm(src, name, module_stripped.clone());
             });
             accs[i].eval.push(t_eval_nc.median_us);
@@ -482,10 +628,10 @@ pub fn run_bench(
             // cost as written exceeds the runtime's step budget is reported
             // as such rather than silently dropped or tuned around.
             if accs[i].contracted_runs && !no_contracts {
-                let t_eval = time_runs(warmup, runs, || {
+                let t_eval = time_runs(kw, kr, || {
                     let _ = run_interp(&program, src, name, plan);
                 });
-                let t_vm = time_runs(warmup, runs, || {
+                let t_vm = time_runs(kw, kr, || {
                     let _ = run_vm(src, name, module.clone());
                 });
                 accs[i].eval_c.push(t_eval.median_us);
@@ -496,6 +642,12 @@ pub fn run_bench(
                 None
             } else {
                 match *name {
+                    n if n.contains("scaled-dot-512") => run_py("scaled_dot_512.py"),
+                    n if n.contains("scaled-dot-2048") => run_py("scaled_dot_2048.py"),
+                    n if n.contains("scaled-matmul-32") => run_py("scaled_matmul_32.py"),
+                    n if n.contains("scaled-matmul-64") => run_py("scaled_matmul_64.py"),
+                    n if n.contains("scaled-softmax-512") => run_py("scaled_softmax_512.py"),
+                    n if n.contains("scaled-softmax-2048") => run_py("scaled_softmax_2048.py"),
                     n if n.contains("scaled-dot") => run_py("scaled_dot.py"),
                     n if n.contains("scaled-matmul") => run_py("scaled_matmul.py"),
                     n if n.contains("scaled-softmax") => run_py("scaled_softmax.py"),
@@ -534,22 +686,38 @@ pub fn run_bench(
 
     // NumPy reference timings (one run: vectorized kernels are far from the
     // Helix cells and only give context, not a ratio).
-    let numpy: Option<[f64; 3]> = if no_py { None } else { run_py_raw("numpy_bench.py") }.and_then(|s| {
+    let numpy: Option<[f64; 9]> = if no_py { None } else { run_py_raw("numpy_bench.py") }.and_then(|s| {
         let mut it = s.split_whitespace();
-        Some([
-            it.next()?.parse().ok()?,
-            it.next()?.parse().ok()?,
-            it.next()?.parse().ok()?,
-        ])
+        let mut v = [0.0f64; 9];
+        for slot in &mut v {
+            *slot = it.next()?.parse().ok()?;
+        }
+        Some(v)
     });
-    if let Some([d, m, s]) = numpy {
+    if let Some(v) = numpy {
         for row in &mut rows {
-            match row.name.as_str() {
-                n if n.contains("scaled-dot") => row.numpy_us = Some(d),
-                n if n.contains("scaled-matmul") => row.numpy_us = Some(m),
-                n if n.contains("scaled-softmax") => row.numpy_us = Some(s),
-                _ => {}
-            }
+            let n = row.name.as_str();
+            row.numpy_us = if n.contains("scaled-dot-512") {
+                Some(v[3])
+            } else if n.contains("scaled-dot-2048") {
+                Some(v[4])
+            } else if n.contains("scaled-matmul-32") {
+                Some(v[5])
+            } else if n.contains("scaled-matmul-64") {
+                Some(v[6])
+            } else if n.contains("scaled-softmax-512") {
+                Some(v[7])
+            } else if n.contains("scaled-softmax-2048") {
+                Some(v[8])
+            } else if n.contains("scaled-dot") {
+                Some(v[0])
+            } else if n.contains("scaled-matmul") {
+                Some(v[1])
+            } else if n.contains("scaled-softmax") {
+                Some(v[2])
+            } else {
+                None
+            };
         }
     }
 
@@ -572,7 +740,13 @@ pub fn run_bench(
     );
     report.push_str("| kernel | verification | Helix evaluator | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython |\n");
     report.push_str("|---|---|---|---|---|---|---|\n");
-    for (ri, r) in rows.iter().enumerate().filter(|(_, r)| r.name.contains("scaled")) {
+    for (ri, r) in rows.iter().enumerate().filter(|(_, r)| {
+        r.name.contains("scaled")
+            && !(r.name.contains("512")
+                || r.name.contains("2048")
+                || r.name.contains("matmul-32")
+                || r.name.contains("matmul-64"))
+    }) {
         let vstatus = &statuses[ri];
         let py = r.py_us.map(|v| format!("{:.1} µs", v)).unwrap_or_else(|| "—".into());
         let np = r
@@ -592,6 +766,66 @@ pub fn run_bench(
             r.vm_us, r.vm_iqr.0, r.vm_iqr.1,
             py, np, ratio
         ));
+    }
+
+    // C3: realistic sizes — where Helix closes on NumPy and where it does not.
+    let realistic: Vec<(usize, &Row)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.name.contains("512") || r.name.contains("2048") || r.name.contains("matmul-32") || r.name.contains("matmul-64")
+        })
+        .collect();
+    if !realistic.is_empty() {
+        report.push_str("\n### Realistic sizes — Helix VM vs CPython and NumPy\n\n");
+        report.push_str("_Same kernels as above at n=512 and n=2048 (matmul at n=32 and n=64: at n=512 one call is 134M multiply-adds, outside the runtime's 50M step budget). CPython runs the same loop; NumPy runs vectorized C with a different summation order (results cross-checked before timing)._\n\n");
+        report.push_str("| kernel | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython | VM vs NumPy |\n");
+        report.push_str("|---|---|---|---|---|---|\n");
+        let mut closes: Vec<String> = Vec::new();
+        let mut far: Vec<String> = Vec::new();
+        for (ri, r) in &realistic {
+            let py = r.py_us.map(|v| format!("{:.1} µs", v)).unwrap_or_else(|| "—".into());
+            let np = r.numpy_us.map(|v| format!("{:.1} µs", v)).unwrap_or_else(|| "—".into());
+            let vs_py = match r.py_us {
+                Some(p) if r.vm_us > p => format!("{:.1}× slower", r.vm_us / p),
+                Some(p) => format!("{:.1}× faster", p / r.vm_us),
+                None => "—".into(),
+            };
+            let vs_np = match r.numpy_us {
+                Some(n) if r.vm_us > n => format!("{:.1}× slower", r.vm_us / n),
+                Some(n) => format!("{:.1}× faster", n / r.vm_us),
+                None => "—".into(),
+            };
+            if let Some(n) = r.numpy_us {
+                let ratio = r.vm_us / n;
+                let label = format!("{} ({:.1}×)", r.name.split(' ').next().unwrap_or(&r.name), ratio);
+                if ratio <= 2.0 {
+                    closes.push(label);
+                } else {
+                    far.push(label);
+                }
+            }
+            report.push_str(&format!(
+                "| {} | {:.1} [{:.1}–{:.1}] µs | {} | {} | {} | {} |\n",
+                r.name,
+                r.vm_us, r.vm_iqr.0, r.vm_iqr.1,
+                py, np, vs_py, vs_np
+            ));
+            let _ = ri;
+        }
+        report.push_str("\n_Where Helix closes on NumPy (VM within 2× of the vectorized C kernel): ");
+        if closes.is_empty() {
+            report.push_str("none of these cells");
+        } else {
+            report.push_str(&closes.join(", "));
+        }
+        report.push_str(". Where it does not: ");
+        if far.is_empty() {
+            report.push_str("none of these cells");
+        } else {
+            report.push_str(&far.join(", "));
+        }
+        report.push_str(". Helix is a scalar bytecode VM with no vector unit; the gap on the elementwise and reduction kernels is the cost of the per-element interpreter loop, and it grows with n. The dot row is the closest because the inner loop is a single multiply-add per iteration; softmax and matmul carry more per-element work (exp, division, nested indexing) that NumPy does in vectorized C._\n");
     }
 
     // Toy drivers: the full example files as shipped.
