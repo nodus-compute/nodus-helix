@@ -885,6 +885,218 @@ impl<'c> Session<'c> {
         }
     }
 
+    /// G1: `len([e for x in it if c])` in a contract. Without a filter the
+    /// length is the iterable's length; with a filter it is the count
+    /// `sum(i, 0, len(it), ite(c[x := it[i]], 1, 0))`, which discharges when
+    /// the body has the matching conditional-count loop (the same
+    /// uninterpreted-sum encoding as `sum(...)`).
+    fn translate_len_comp(
+        &mut self,
+        var: &str,
+        iter: &Expr,
+        cond: Option<&Expr>,
+    ) -> TResult<Term<'c>> {
+        let it = self.translate(iter)?;
+        let (len, elems) = match it {
+            Term::NumList { len, elems } => (len, Some(elems)),
+            Term::MatList { len, .. } => (len, None),
+            _ => {
+                return Err(Unsup(
+                    "list comprehension over a non-list in the SMT fragment".into(),
+                ))
+            }
+        };
+        let Some(c) = cond else {
+            return Ok(Term::Int(len));
+        };
+        let one = int_const(self.ctx, 1);
+        let zero = int_const(self.ctx, 0);
+        if let Some(n) = const_int_term(&len) {
+            if n > 512 {
+                return Err(Unsup(format!(
+                    "comprehension length {n} exceeds the enumeration cap"
+                )));
+            }
+            let Some(elems) = elems else {
+                return Err(Unsup(
+                    "comprehension over a nested list with a filter is outside the SMT fragment"
+                        .into(),
+                ));
+            };
+            let mut acc: Option<ZInt<'c>> = None;
+            for k in 0..n {
+                let sel = elems.select(&int_const(self.ctx, k));
+                let elem = sel
+                    .as_real()
+                    .ok_or_else(|| Unsup("comprehension element is not a number".into()))?;
+                self.binders.push((var.to_string(), Term::Real(elem)));
+                let c_t = self.translate(c);
+                self.binders.pop();
+                let c_b = to_bool(&c_t?)?;
+                let term = c_b.ite(&one, &zero);
+                acc = Some(match acc {
+                    None => term,
+                    Some(a) => ZInt::add(self.ctx, &[&a, &term]),
+                });
+            }
+            return Ok(Term::Int(acc.unwrap_or(zero)));
+        }
+        let Some(elems) = elems else {
+            return Err(Unsup(
+                "comprehension over a nested list with a filter is outside the SMT fragment"
+                    .into(),
+            ));
+        };
+        let canon = ZInt::new_const(self.ctx, z3::Symbol::String(SUM_BINDER.to_string()));
+        let sel = elems.select(&canon);
+        let elem = sel
+            .as_real()
+            .ok_or_else(|| Unsup("comprehension element is not a number".into()))?;
+        self.binders.push((var.to_string(), Term::Real(elem)));
+        let c_t = self.translate(c);
+        self.binders.pop();
+        let c_b = to_bool(&c_t?)?;
+        let ite = c_b.ite(&one, &zero);
+        let key = format!("{ite}");
+        if let Some(entry) = self.sums.iter().find(|s| s.key == key) {
+            let applied = entry.decl.apply(&[&len as &dyn z3::ast::Ast]);
+            return Ok(Term::Int(applied.as_int().unwrap()));
+        }
+        Err(Unsup(
+            "'len([x for x in xs if ...])' over a symbolic range discharges only when its exact conditional-count loop is walked on some path of this body; here it is absent or nested, so it stays runtime-checked"
+                .into(),
+        ))
+    }
+
+    /// A list comprehension in a body position (return / assignment): the
+    /// result is a symbolic list whose length is the count of elements that
+    /// pass the filter. The filter's count is the comprehension's own
+    /// counting loop, so a symbolic range introduces the sum function for
+    /// this predicate and applies it to the iterable's length; a later
+    /// `len([x for x in xs if ...])` in a contract finds the same entry and
+    /// maps to the same term. Elements of a filtered comprehension stay
+    /// uninterpreted.
+    fn translate_list_comp_value(
+        &mut self,
+        expr: &Expr,
+        var: &str,
+        iter: &Expr,
+        cond: Option<&Expr>,
+    ) -> TResult<Term<'c>> {
+        let it = self.translate(iter)?;
+        let (len, elems) = match it {
+            Term::NumList { len, elems } => (len, Some(elems)),
+            Term::MatList { len, .. } => (len, None),
+            _ => {
+                return Err(Unsup(
+                    "list comprehension over a non-list in the SMT fragment".into(),
+                ))
+            }
+        };
+        let fresh_elems = || {
+            z3::ast::Array::const_array(
+                self.ctx,
+                &z3::Sort::int(self.ctx),
+                &real_from_f64(self.ctx, 0.0),
+            )
+        };
+        let Some(c) = cond else {
+            let same = matches!(expr, Expr::Name { name, .. } if name == var);
+            let elems = match elems {
+                Some(e) if same => e,
+                _ => fresh_elems(),
+            };
+            return Ok(Term::NumList { len, elems });
+        };
+        let one = int_const(self.ctx, 1);
+        let zero = int_const(self.ctx, 0);
+        let count = if let Some(n) = const_int_term(&len) {
+            if n > 512 {
+                return Err(Unsup(format!(
+                    "comprehension length {n} exceeds the enumeration cap"
+                )));
+            }
+            let Some(elems) = elems else {
+                return Err(Unsup(
+                    "comprehension over a nested list with a filter is outside the SMT fragment"
+                        .into(),
+                ));
+            };
+            let mut acc: Option<ZInt<'c>> = None;
+            for k in 0..n {
+                let sel = elems.select(&int_const(self.ctx, k));
+                let elem = sel
+                    .as_real()
+                    .ok_or_else(|| Unsup("comprehension element is not a number".into()))?;
+                self.binders.push((var.to_string(), Term::Real(elem)));
+                let c_t = self.translate(c);
+                self.binders.pop();
+                let c_b = to_bool(&c_t?)?;
+                let term = c_b.ite(&one, &zero);
+                acc = Some(match acc {
+                    None => term,
+                    Some(a) => ZInt::add(self.ctx, &[&a, &term]),
+                });
+            }
+            acc.unwrap_or(zero)
+        } else {
+            let Some(elems) = elems else {
+                return Err(Unsup(
+                    "comprehension over a nested list with a filter is outside the SMT fragment"
+                        .into(),
+                ));
+            };
+            let canon = ZInt::new_const(self.ctx, z3::Symbol::String(SUM_BINDER.to_string()));
+            let sel = elems.select(&canon);
+            let elem = sel
+                .as_real()
+                .ok_or_else(|| Unsup("comprehension element is not a number".into()))?;
+            self.binders.push((var.to_string(), Term::Real(elem)));
+            let c_t = self.translate(c);
+            self.binders.pop();
+            let c_b = to_bool(&c_t?)?;
+            let ite = c_b.ite(&one, &zero);
+            let key = format!("{ite}");
+            if let Some(entry) = self.sums.iter().find(|s| s.key == key) {
+                let applied = entry.decl.apply(&[&len as &dyn z3::ast::Ast]);
+                applied.as_int().unwrap()
+            } else {
+                let decl = Rc::new(z3::FuncDecl::new(
+                    self.ctx,
+                    self.fresh_name("comp_count"),
+                    &[&z3::Sort::int(self.ctx)],
+                    &z3::Sort::int(self.ctx),
+                ));
+                let base = decl.apply(&[&zero as &dyn z3::ast::Ast]);
+                self.facts.push(base.as_int().unwrap()._eq(&zero));
+                let applied = decl.apply(&[&len as &dyn z3::ast::Ast]);
+                let applied = applied.as_int().unwrap();
+                self.sums.push(SumEntry {
+                    key,
+                    decl,
+                    sort: Sort::Int,
+                    start: zero.clone(),
+                    bound: len.clone(),
+                    acc_ty: RTy::Int,
+                });
+                applied
+            }
+        };
+        Ok(Term::NumList {
+            len: count,
+            elems: fresh_elems(),
+        })
+    }
+
+    fn translate_value(&mut self, e: &Expr) -> TResult<Term<'c>> {
+        match e {
+            Expr::ListComp {
+                expr, var, iter, cond, ..
+            } => self.translate_list_comp_value(expr, var, iter, cond.as_deref()),
+            _ => self.translate(e),
+        }
+    }
+
     fn translate_list_literal(&mut self, items: &[Expr]) -> TResult<Term<'c>> {
         if items.is_empty() {
             let elems = z3::ast::Array::const_array(
@@ -1190,6 +1402,9 @@ impl<'c> Session<'c> {
     fn translate_call(&mut self, name: &str, args: &[Expr]) -> TResult<Term<'c>> {
         match name {
             "len" => match args {
+                [Expr::ListComp { var, iter, cond, .. }] => {
+                    self.translate_len_comp(var, iter, cond.as_deref())
+                }
                 [arg] => match self.translate(arg)? {
                     Term::NumList { len, .. } => Ok(Term::Int(len)),
                     Term::MatList { len, .. } => Ok(Term::Int(len)),
@@ -1301,7 +1516,7 @@ impl<'c> Session<'c> {
             }
             Stmt::Assign { target, value, .. } => {
                 let t = self
-                    .translate(value)
+                    .translate_value(value)
                     .map_err(|e| Unsup(format!("{}: {}", ctx_of(stmt), e.0)))?;
                 self.state.insert(target.clone(), t);
                 Ok(())
@@ -1338,7 +1553,7 @@ impl<'c> Session<'c> {
             Stmt::Def { .. } => Ok(()),
             Stmt::Return { value, .. } => {
                 let result = match value {
-                    Some(e) => Some(self.translate(e)?),
+                    Some(e) => Some(self.translate_value(e)?),
                     None => None,
                 };
                 self.exits.push(Exit {
@@ -1519,6 +1734,8 @@ impl<'c> Session<'c> {
 
             if let Some((acc, g)) = detect_accumulator(body, &v) {
                 self.encode_accumulator(&acc, g, &v, &trip, &start_t, &bound_t)?;
+            } else if let Some((acc, cond)) = detect_conditional_accumulator(body, &v) {
+                self.encode_conditional_accumulator(&acc, cond, &v, &trip, &start_t, &bound_t)?;
             } else {
                 for name in &mutated {
                     if *name == v {
@@ -1614,6 +1831,7 @@ impl<'c> Session<'c> {
             Sort::Real => RTy::Float,
             _ => RTy::Int,
         };
+        let is_one = key == "1";
         self.sums.push(SumEntry {
             key,
             decl: decl.clone(),
@@ -1625,6 +1843,18 @@ impl<'c> Session<'c> {
 
         // Post-loop state: acc = acc0 + Σ(trip); v = start + trip.
         let total = decl.apply(&[trip as &dyn z3::ast::Ast]);
+        // G1: the constant-1 summand has the closed form Σ(trip) = trip, so
+        // `len([x for x in xs])` (which is len(xs)) discharges against a
+        // counted loop `c = c + 1`.
+        if is_one {
+            match sort {
+                Sort::Real => {
+                    let trip_r = trip.to_real();
+                    self.facts.push(total.as_real().unwrap()._eq(&trip_r));
+                }
+                _ => self.facts.push(total.as_int().unwrap()._eq(trip)),
+            }
+        }
         match (acc0, sort) {
             (EitherReal(acc0), Sort::Real) => {
                 self.state.insert(
@@ -1640,6 +1870,61 @@ impl<'c> Session<'c> {
             }
             _ => unreachable!(),
         }
+        Ok(())
+    }
+
+    /// G1: encode the conditional count loop `while v < b: if c: acc = acc + 1`
+    /// as `acc = acc0 + Σ(trip)` with the summand `ite(c, 1, 0)`; the same
+    /// uninterpreted-sum encoding as `encode_accumulator`, so a matching
+    /// `len([x for x in xs if c])` clause maps to the same Σ.
+    fn encode_conditional_accumulator(
+        &mut self,
+        acc: &str,
+        cond: &Expr,
+        v: &str,
+        trip: &ZInt<'c>,
+        start: &ZInt<'c>,
+        bound: &ZInt<'c>,
+    ) -> TResult<()> {
+        let acc0 = match self.lookup(acc)? {
+            Term::Int(i) => i,
+            Term::Real(_) => {
+                return Err(Unsup(
+                    "conditional count accumulator must be an int".into(),
+                ))
+            }
+            _ => return Err(Unsup("accumulator must be numeric".into())),
+        };
+        let canon = ZInt::new_const(self.ctx, z3::Symbol::String(SUM_BINDER.to_string()));
+        self.binders.push((v.to_string(), Term::Int(canon)));
+        let c_t = self.translate(cond);
+        self.binders.pop();
+        let c_b = to_bool(&c_t?)?;
+        let one = int_const(self.ctx, 1);
+        let zero = int_const(self.ctx, 0);
+        let ite = c_b.ite(&one, &zero);
+        let key = format!("{ite}");
+        let decl = Rc::new(z3::FuncDecl::new(
+            self.ctx,
+            self.fresh_name("sum"),
+            &[&z3::Sort::int(self.ctx)],
+            &z3::Sort::int(self.ctx),
+        ));
+        let base = decl.apply(&[&zero as &dyn z3::ast::Ast]);
+        self.facts.push(base.as_int().unwrap()._eq(&zero));
+        self.sums.push(SumEntry {
+            key,
+            decl: decl.clone(),
+            sort: Sort::Int,
+            start: start.clone(),
+            bound: bound.clone(),
+            acc_ty: RTy::Int,
+        });
+        let total = decl.apply(&[trip as &dyn z3::ast::Ast]);
+        self.state.insert(
+            acc.to_string(),
+            Term::Int(ZInt::add(self.ctx, &[&acc0, &total.as_int().unwrap()])),
+        );
         Ok(())
     }
 
@@ -2119,6 +2404,40 @@ fn detect_accumulator<'a>(body: &'a [Stmt], v: &str) -> Option<(String, &'a Expr
         return None;
     }
     Some((acc.clone(), right))
+}
+
+/// G1: conditional count loop `while v < b: if c: acc = acc + 1; v = v + 1`
+/// (the desugaring of `len([x for x in xs if c])`). Returns the accumulator
+/// name and the filter condition.
+fn detect_conditional_accumulator<'a>(body: &'a [Stmt], v: &str) -> Option<(String, &'a Expr)> {
+    if body.len() != 2 {
+        return None;
+    }
+    let Stmt::If { arms, else_body: None, .. } = &body[0] else {
+        return None;
+    };
+    if arms.len() != 1 || arms[0].body.len() != 1 {
+        return None;
+    }
+    let Stmt::Assign { target: acc, value, .. } = &arms[0].body[0] else {
+        return None;
+    };
+    let Expr::Binary { op: BinOp::Add, left, right, .. } = value else {
+        return None;
+    };
+    let Expr::Name { name: acc2, .. } = left.as_ref() else {
+        return None;
+    };
+    if acc2 != acc || !matches!(right.as_ref(), Expr::Int { value: 1, .. }) {
+        return None;
+    }
+    let Stmt::Assign { target: v2, .. } = &body[1] else {
+        return None;
+    };
+    if v2 != v || acc == v {
+        return None;
+    }
+    Some((acc.clone(), &arms[0].cond))
 }
 
 // ---------------------------------------------------------------------------
@@ -3632,10 +3951,13 @@ fn total_expr<'c>(
                 total_expr(session, a, extra, sums, ensures, sorts, float_params)?;
             }
             match name.as_str() {
-                "len" => match args.first().map(|a| session.translate(a)) {
-                    Some(Ok(Term::NumList { .. })) | Some(Ok(Term::MatList { .. })) => Ok(()),
-                    Some(Ok(_)) => Err("len() of a non-list".into()),
-                    Some(Err(e)) => Err(e.0),
+                "len" => match args.first() {
+                    Some(Expr::ListComp { .. }) => Ok(()),
+                    Some(a) => match session.translate(a) {
+                        Ok(Term::NumList { .. }) | Ok(Term::MatList { .. }) => Ok(()),
+                        Ok(_) => Err("len() of a non-list".into()),
+                        Err(e) => Err(e.0),
+                    },
                     None => Err("len() arity".into()),
                 },
                 "min" | "max" => {
@@ -3801,7 +4123,32 @@ fn total_expr<'c>(
             session.binders.pop();
             r
         }
-        Expr::ListComp { .. } => Err("list comprehension in a clause is not modeled".into()),
+        Expr::ListComp { expr, var, iter, cond, .. } => {
+            total_expr(session, iter, extra, sums, ensures, sorts, float_params)?;
+            let it = session.translate(iter).map_err(|e| e.0)?;
+            let elems = match it {
+                Term::NumList { elems, .. } => elems,
+                Term::MatList { .. } => {
+                    return Err("comprehension over a nested list is outside the totality fragment"
+                        .into())
+                }
+                _ => return Err("list comprehension over a non-list".into()),
+            };
+            let sel = elems.select(&int_const(ctx, 0));
+            let elem = sel
+                .as_real()
+                .ok_or_else(|| "comprehension element is not a number".to_string())?;
+            session.binders.push((var.clone(), Term::Real(elem)));
+            let r1 = match cond {
+                Some(c) => total_expr(session, c, extra, sums, ensures, sorts, float_params),
+                None => Ok(()),
+            };
+            let r2 = total_expr(session, expr, extra, sums, ensures, sorts, float_params);
+            session.binders.pop();
+            r1?;
+            r2?;
+            Ok(())
+        }
     }
 }
 

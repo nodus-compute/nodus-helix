@@ -63,3 +63,24 @@ fn callee_with_contracts_or_defined_later_stays_on_vm() {
     assert_eq!(run_pair(contracted).0, run_pair(contracted).1);
     assert_eq!(run_pair(later).0, run_pair(later).1);
 }
+
+const COMPREHENSIONS: &str = "\
+@requires(len(xs) == n and n >= 0)\n@ensures(len(result) == len([x for x in xs if x > 0.0]))\n\
+def positives(xs, n):\n    return [x for x in xs if x > 0.0]\n\n\
+@requires(len(xs) == n and n >= 0)\n@ensures(len(result) == len(xs))\n\
+def copy_all(xs, n):\n    return [x for x in xs]\n\n\
+xs = [1.0, -2.0, 3.0, -4.0, 5.0, 0.0, 7.0, -8.0]\n\
+print(len(positives(xs, 8)))\nprint(positives(xs, 8))\n\
+print(len(copy_all(xs, 8)))\nprint(copy_all(xs, 8))\n";
+
+#[test]
+fn comprehension_functions_compile_and_match_evaluator() {
+    assert!(lookup_named(COMPREHENSIONS, "positives"));
+    assert!(lookup_named(COMPREHENSIONS, "copy_all"));
+    let (interp, vm) = run_pair(COMPREHENSIONS);
+    assert_eq!(interp, vm);
+    assert_eq!(
+        vm.unwrap(),
+        "4\n[1.0, 3.0, 5.0, 7.0]\n8\n[1.0, -2.0, 3.0, -4.0, 5.0, 0.0, 7.0, -8.0]\n"
+    );
+}

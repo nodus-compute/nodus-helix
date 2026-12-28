@@ -89,6 +89,17 @@ byte-for-byte on stdout and error renderings.
 * Multiple `for` clauses, `if` without `for`, and any other Python
   comprehension form (dict/set/generator) are syntax errors.
 * Comprehensions are expressions; they cannot contain statements.
-* The static discharge pass (`helix check`) treats a comprehension as an
-  UNSUPPORTED obligation when it appears in a contract, with the reason
-  stated — it is not translated to Z3.
+* The static discharge pass (`helix check`) translates a comprehension in a
+  contract only where it has a witness (stage G1):
+  * `len([x for x in xs])` is `len(xs)` — a copy has the iterable's length.
+  * `len([x for x in xs if c])` discharges against the exact
+    conditional-count loop walked in the body (`while i < n: if c: acc = acc + 1`),
+    or against the comprehension itself when the body returns one
+    (`return [x for x in xs if c]`): the comprehension's own counting loop
+    supplies the uninterpreted count function Σ for that predicate, applied
+    to the iterable's length, so the obligation is an identity in Σ.
+  * A comprehension whose count the body does not witness stays
+    UNSUPPORTED (or CHECKED with a counterexample at concrete call sites);
+    the checker never guesses a comprehension's length.
+  * Element claims (`result == [x for x in xs if c]`) stay UNSUPPORTED:
+    the elements of a filtered comprehension are uninterpreted.

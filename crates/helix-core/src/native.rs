@@ -1127,6 +1127,8 @@ fn eligible(proto: &FnProto, module: &crate::compile::CompiledModule, idx: usize
             | Instr::GetIndexLL { .. }
             | Instr::GetIndexSL { .. }
             | Instr::BoolCheck(_)
+            | Instr::AssertList
+            | Instr::AssertInt
             | Instr::SetIndexLL { .. }
             | Instr::AxpyStep { .. }
             | Instr::MatmulStep { .. }
@@ -1288,6 +1290,10 @@ fn fresh_lists_ok(chunk: &Chunk) -> bool {
             Instr::BoolCheck(_) => {
                 pop(&mut out);
                 out.stack.push(false);
+            }
+            Instr::AssertList | Instr::AssertInt => {
+                let v = pop(&mut out);
+                out.stack.push(v);
             }
             Instr::GetIndexLL { .. } => out.stack.push(false),
             Instr::GetIndexSL { .. } => {
@@ -2060,6 +2066,34 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.drop_if_handle(o);
                 self.drop_if_handle(ix);
                 self.push(r);
+                self.jump_next(next);
+            }
+            Instr::AssertList => {
+                // G1: list comprehensions compile to AssertList; the native
+                // path checks the list handle (tag 1) and bails to the VM
+                // for anything else (the VM raises the exact error).
+                let v = self.pop();
+                let is_h = self.is_handle(v);
+                let not_h = self.b.ins().icmp_imm(IntCC::Equal, is_h, 0);
+                self.guard(not_h);
+                let cell_ptr = self.b.ins().band_imm(v, INT_PAYLOAD as i64);
+                let tag = self.b.ins().load(types::I32, MemFlagsData::trusted(), cell_ptr, 0);
+                let is_list = self.b.ins().icmp_imm(IntCC::Equal, tag, 1);
+                let not_list = self.b.ins().icmp_imm(IntCC::Equal, is_list, 0);
+                self.guard(not_list);
+                self.push(v);
+                self.jump_next(next);
+            }
+            Instr::AssertInt => {
+                let v = self.pop();
+                let is_i = self.is_imm_int(v);
+                let is_t = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_TRUE as i64);
+                let is_f = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_FALSE as i64);
+                let is_b = self.b.ins().bor(is_t, is_f);
+                let ok = self.b.ins().bor(is_i, is_b);
+                let not_ok = self.b.ins().icmp_imm(IntCC::Equal, ok, 0);
+                self.guard(not_ok);
+                self.push(v);
                 self.jump_next(next);
             }
             Instr::BoolCheck(_) => {
