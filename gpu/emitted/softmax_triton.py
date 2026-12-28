@@ -19,14 +19,45 @@ import triton
 import triton.language as tl
 
 @triton.jit
-def softmax_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):
-    offs = tl.arange(0, BLOCK)
+def softmax_stats_kernel(x_ptr, m_ptr, s_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
     mask = offs < n
     x = tl.load(x_ptr + offs, mask=mask, other=-float("inf"))
     m = tl.max(x, axis=0)
     e = tl.exp(x - m)
     s = tl.sum(tl.where(mask, e, 0.0), axis=0)
-    y = e / s
+    tl.store(m_ptr + pid, m)
+    tl.store(s_ptr + pid, s)
+
+
+@triton.jit
+def softmax_reduce_kernel(m_ptr, s_ptr, ms_ptr, n, BLOCK: tl.constexpr):
+    offs = tl.arange(0, BLOCK)
+    m = tl.full((), -float("inf"), tl.float64)
+    s = tl.full((), 0.0, tl.float64)
+    for start in range(0, n, BLOCK):
+        idx = start + offs
+        mask = idx < n
+        mb = tl.load(m_ptr + idx, mask=mask, other=-float("inf"))
+        sb = tl.load(s_ptr + idx, mask=mask, other=0.0)
+        bm = tl.max(mb, axis=0)
+        nm = tl.maximum(m, bm)
+        s = s * tl.exp(m - nm) + tl.sum(tl.where(mask, sb * tl.exp(mb - nm), 0.0), axis=0)
+        m = nm
+    tl.store(ms_ptr, m)
+    tl.store(ms_ptr + 1, s)
+
+
+@triton.jit
+def softmax_norm_kernel(x_ptr, out_ptr, ms_ptr, n, BLOCK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    m = tl.load(ms_ptr)
+    s = tl.load(ms_ptr + 1)
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0)
+    y = tl.exp(x - m) / s
     tl.store(out_ptr + offs, y, mask=mask)
 
 
@@ -49,9 +80,14 @@ def main():
     x = torch.tensor(xs, dtype=torch.float64, device="cuda").contiguous()
     out = torch.empty_like(x)
     n = x.numel()
-    block = triton.next_power_of_2(n)
-    warps = 4 if block <= 4096 else 8
-    softmax_kernel[(1,)](x, out, n, BLOCK=block, num_warps=warps)
+    block = 1024
+    nblocks = triton.cdiv(n, block)
+    m_buf = torch.empty(nblocks, dtype=torch.float64, device="cuda")
+    s_buf = torch.empty(nblocks, dtype=torch.float64, device="cuda")
+    ms = torch.empty(2, dtype=torch.float64, device="cuda")
+    softmax_stats_kernel[(nblocks,)](x, m_buf, s_buf, n, BLOCK=block, num_warps=4)
+    softmax_reduce_kernel[(1,)](m_buf, s_buf, ms, nblocks, BLOCK=block, num_warps=4)
+    softmax_norm_kernel[(nblocks,)](x, out, ms, n, BLOCK=block, num_warps=4)
     print(helix_repr(out.cpu().tolist()))
     return 0
 

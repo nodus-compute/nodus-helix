@@ -25,7 +25,10 @@ fn shipped_kernels_emit_valid_triton() {
         for (kind, src) in [("list", example(kernel)), ("array", array_kernel(kernel))] {
             let out = emit_triton(&src).unwrap_or_else(|e| panic!("{kernel} ({kind}): {e:?}"));
             assert!(out.starts_with(TRITON_BOUNDARY_HEADER));
-            assert!(out.contains(&format!("def {kernel}_kernel(")), "{kernel}: kernel fn");
+            assert!(
+                out.contains(&format!("def {kernel}_")) && out.contains("_kernel("),
+                "{kernel}: kernel fn"
+            );
             assert!(out.contains("@triton.jit"));
             validate_triton(&out).unwrap_or_else(|e| panic!("{kernel} ({kind}): {e}"));
         }

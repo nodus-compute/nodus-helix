@@ -75,3 +75,43 @@ $ bash gpu/triton_differential.sh   # N2 emitted Triton kernels
 Each script prints the box's GPU name, driver, torch/triton/CUDA versions,
 the per-kernel verdicts, and a final PASS/MISMATCH line. Any mismatch is a
 real result: file it, do not tune the test until it passes.
+
+
+## E2 — array-fed differential and first throughput numbers
+
+Run on the RTX A6000 box (68.209.104.84, torch 2.7.0, triton 3.3.0, CUDA
+12.8, driver 580.105.08), `bash gpu/triton_differential.sh` then
+`python3 gpu/throughput_bench.py`:
+
+* **Differential (array-fed emitted kernels vs Helix VM references):**
+  relu fixed/random BYTE-IDENTICAL; dot max rel error 0 / 1.935e-15;
+  softmax 0 / 5.751e-16; matmul 0 / 8.723e-14 — all reductions
+  TOLERANCE-AGREE (< 1e-12). `TRITON DIFFERENTIAL: PASS`.
+* **Templates for realistic sizes:** the emitted dot kernel is now a
+  multi-block atomic reduction (one block per 1024-element tile,
+  `tl.atomic_add` into the fp64 accumulator) and softmax is a two-pass
+  multi-block kernel (stats / reduce / normalize over 1024-element
+  blocks); the old one-block softmax could not run at 1M elements.
+* **Throughput** (CUDA-event median of 20 runs after 5 warmups; clocks
+  1800→1920 MHz SM, 8001→7601 MHz mem, 30→35 °C; emitted vs hand-written
+  reference Triton in `gpu/reference_triton.py` vs PyTorch eager, fp64):
+
+| kernel | n | emitted ms | ref Triton ms | PyTorch ms | emitted/ref | emitted/PyTorch | emitted GFLOP/s | max rel err vs PyTorch |
+|---|---|---|---|---|---|---|---|---|
+| dot | 1M | 0.0594 | 0.0584 | 0.0451 | 1.02× | 1.32× | 35.3 | 1.13e-15 |
+| dot | 4M | 0.1311 | 0.1311 | 0.1167 | 1.00× | 1.12× | 64.0 | 1.76e-16 |
+| dot | 16M | 0.4137 | 0.4135 | 0.3994 | 1.00× | 1.04× | 81.1 | 6.16e-16 |
+| softmax | 1M | 0.2417 | 0.2417 | 13.4113 | 1.00× | 0.02× | 21.7 | 0.00e+00 |
+| softmax | 4M | 0.7453 | 0.7444 | 53.5777 | 1.00× | 0.01× | 28.1 | 5.88e-16 |
+| softmax | 16M | 2.8334 | 2.8334 | 214.2679 | 1.00× | 0.01× | 29.6 | 7.56e-16 |
+| matmul | 512 | 1.5421 | 1.5401 | 0.6636 | 1.00× | 2.32× | 174.1 | 8.93e-11 |
+| matmul | 1024 | 9.6480 | 9.6707 | 4.4861 | 1.00× | 2.15× | 222.6 | 1.71e-09 |
+| matmul | 2048 | 72.0742 | 72.0558 | 31.8525 | 1.00× | 2.26× | 238.4 | 2.07e-09 |
+
+Honest read: emitted vs reference Triton is 1.00–1.02× (same algorithms,
+codegen parity). Against PyTorch eager: dot within 1.04–1.32× of cuBLAS;
+matmul 2.15–2.32× slower than cuBLAS DGEMM (fp64 `tl.dot` unsupported in
+Triton 3.3, so the tile product is broadcast multiply + sum); softmax
+55–76× faster than PyTorch eager's fp64 softmax on this box (outputs
+agree to 0–7.6e-16 rel error). Matmul max per-element relative error vs
+PyTorch is cancellation-dominated on near-zero cells of random matrices.

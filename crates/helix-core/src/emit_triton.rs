@@ -140,10 +140,13 @@ pub fn validate_triton(src: &str) -> Result<(), String> {
     if !src.contains("dtype=torch.float64") || !src.contains(".contiguous()") {
         return Err("driver must pass contiguous f64 buffers".into());
     }
-    for needle in ["tl.load", "tl.store", "mask"] {
+    for needle in ["tl.load", "mask"] {
         if !src.contains(needle) {
             return Err(format!("missing kernel skeleton element '{needle}'"));
         }
+    }
+    if !src.contains("tl.store") && !src.contains("tl.atomic_add") {
+        return Err("missing kernel skeleton element 'tl.store'".into());
     }
     if !src.contains("tl.program_id") && !src.contains("[(1,)]") {
         return Err("missing kernel skeleton element 'tl.program_id'".into());
@@ -664,23 +667,28 @@ fn emit_elementwise(name: &str, _input: &str, _n: &str, expr: &str) -> String {
 }
 
 fn emit_dot(name: &str, _a: &str, _b: &str, _n: &str) -> String {
-    // C4: tiled reduction template — BLOCK=1024 elements per tile, a loop
-    // over tiles accumulating into a vector, one final tl.sum. num_warps=4
-    // matches the 1024-element tile (4 warps x 256 lanes).
+    // E2: multi-block reduction template — one block per BLOCK=1024
+    // elements, each block reduces its tile with tl.sum and atomically adds
+    // the partial into the fp64 accumulator (sm_60+ supports fp64
+    // atomicAdd). Works at realistic sizes (1M-16M elements) instead of a
+    // single-CTA loop; the result is a reordered sum (tolerance-only).
     let k = format!(
-        "@triton.jit\ndef {name}_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    offs = tl.arange(0, BLOCK)\n    acc = tl.zeros((BLOCK,), dtype=tl.float64)\n    for start in range(0, n, BLOCK):\n        idx = start + offs\n        mask = idx < n\n        a = tl.load(a_ptr + idx, mask=mask, other=0.0)\n        b = tl.load(b_ptr + idx, mask=mask, other=0.0)\n        acc += a * b\n    partial = tl.sum(acc, axis=0)\n    tl.store(out_ptr, partial)\n"
+        "@triton.jit\ndef {name}_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    mask = offs < n\n    a = tl.load(a_ptr + offs, mask=mask, other=0.0)\n    b = tl.load(b_ptr + offs, mask=mask, other=0.0)\n    partial = tl.sum(a * b, axis=0)\n    tl.atomic_add(out_ptr, partial)\n"
     );
-    let body = format!("    a_list, b_list = data\n    a = torch.tensor(a_list, dtype=torch.float64, device=\"cuda\").contiguous()\n    b = torch.tensor(b_list, dtype=torch.float64, device=\"cuda\").contiguous()\n    n = a.numel()\n    out = torch.empty(1, dtype=torch.float64, device=\"cuda\")\n    {name}_kernel[(1,)](a, b, out, n, BLOCK=1024, num_warps=4)\n    print(helix_repr(out.cpu().tolist()[0]))\n    return 0");
+    let body = format!("    a_list, b_list = data\n    a = torch.tensor(a_list, dtype=torch.float64, device=\"cuda\").contiguous()\n    b = torch.tensor(b_list, dtype=torch.float64, device=\"cuda\").contiguous()\n    n = a.numel()\n    out = torch.zeros(1, dtype=torch.float64, device=\"cuda\")\n    grid = (triton.cdiv(n, 1024),)\n    {name}_kernel[grid](a, b, out, n, BLOCK=1024, num_warps=4)\n    print(helix_repr(out.cpu().tolist()[0]))\n    return 0");
     format!("{k}{}", driver_tail(name, &body))
 }
 
 fn emit_softmax(name: &str, _xs: &str, _n: &str) -> String {
-    // C4: one-block softmax template sized to the input (BLOCK =
-    // next_power_of_2(n)), num_warps=4 for blocks up to 4096.
+    // E2: two-pass multi-block softmax template — a stats kernel computes
+    // each block's max and sum-exp, a reduce kernel combines the block
+    // stats into the global max and sum, and a normalize kernel writes
+    // exp(x - m) / s. Works at realistic sizes (1M-16M elements) instead of
+    // one block sized next_power_of_2(n).
     let k = format!(
-        "@triton.jit\ndef {name}_kernel(x_ptr, out_ptr, n, BLOCK: tl.constexpr):\n    offs = tl.arange(0, BLOCK)\n    mask = offs < n\n    x = tl.load(x_ptr + offs, mask=mask, other=-float(\"inf\"))\n    m = tl.max(x, axis=0)\n    e = tl.exp(x - m)\n    s = tl.sum(tl.where(mask, e, 0.0), axis=0)\n    y = e / s\n    tl.store(out_ptr + offs, y, mask=mask)\n"
+        "@triton.jit\ndef {name}_stats_kernel(x_ptr, m_ptr, s_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    mask = offs < n\n    x = tl.load(x_ptr + offs, mask=mask, other=-float(\"inf\"))\n    m = tl.max(x, axis=0)\n    e = tl.exp(x - m)\n    s = tl.sum(tl.where(mask, e, 0.0), axis=0)\n    tl.store(m_ptr + pid, m)\n    tl.store(s_ptr + pid, s)\n\n\n@triton.jit\ndef {name}_reduce_kernel(m_ptr, s_ptr, ms_ptr, n, BLOCK: tl.constexpr):\n    offs = tl.arange(0, BLOCK)\n    m = tl.full((), -float(\"inf\"), tl.float64)\n    s = tl.full((), 0.0, tl.float64)\n    for start in range(0, n, BLOCK):\n        idx = start + offs\n        mask = idx < n\n        mb = tl.load(m_ptr + idx, mask=mask, other=-float(\"inf\"))\n        sb = tl.load(s_ptr + idx, mask=mask, other=0.0)\n        bm = tl.max(mb, axis=0)\n        nm = tl.maximum(m, bm)\n        s = s * tl.exp(m - nm) + tl.sum(tl.where(mask, sb * tl.exp(mb - nm), 0.0), axis=0)\n        m = nm\n    tl.store(ms_ptr, m)\n    tl.store(ms_ptr + 1, s)\n\n\n@triton.jit\ndef {name}_norm_kernel(x_ptr, out_ptr, ms_ptr, n, BLOCK: tl.constexpr):\n    pid = tl.program_id(0)\n    offs = pid * BLOCK + tl.arange(0, BLOCK)\n    mask = offs < n\n    m = tl.load(ms_ptr)\n    s = tl.load(ms_ptr + 1)\n    x = tl.load(x_ptr + offs, mask=mask, other=0.0)\n    y = tl.exp(x - m) / s\n    tl.store(out_ptr + offs, y, mask=mask)\n"
     );
-    let body = format!("    xs = data\n    x = torch.tensor(xs, dtype=torch.float64, device=\"cuda\").contiguous()\n    out = torch.empty_like(x)\n    n = x.numel()\n    block = triton.next_power_of_2(n)\n    warps = 4 if block <= 4096 else 8\n    {name}_kernel[(1,)](x, out, n, BLOCK=block, num_warps=warps)\n    print(helix_repr(out.cpu().tolist()))\n    return 0");
+    let body = format!("    xs = data\n    x = torch.tensor(xs, dtype=torch.float64, device=\"cuda\").contiguous()\n    out = torch.empty_like(x)\n    n = x.numel()\n    block = 1024\n    nblocks = triton.cdiv(n, block)\n    m_buf = torch.empty(nblocks, dtype=torch.float64, device=\"cuda\")\n    s_buf = torch.empty(nblocks, dtype=torch.float64, device=\"cuda\")\n    ms = torch.empty(2, dtype=torch.float64, device=\"cuda\")\n    {name}_stats_kernel[(nblocks,)](x, m_buf, s_buf, n, BLOCK=block, num_warps=4)\n    {name}_reduce_kernel[(1,)](m_buf, s_buf, ms, nblocks, BLOCK=block, num_warps=4)\n    {name}_norm_kernel[(nblocks,)](x, out, ms, n, BLOCK=block, num_warps=4)\n    print(helix_repr(out.cpu().tolist()))\n    return 0");
     format!("{k}{}", driver_tail(name, &body))
 }
 

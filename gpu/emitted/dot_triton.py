@@ -20,16 +20,13 @@ import triton.language as tl
 
 @triton.jit
 def dot_kernel(a_ptr, b_ptr, out_ptr, n, BLOCK: tl.constexpr):
-    offs = tl.arange(0, BLOCK)
-    acc = tl.zeros((BLOCK,), dtype=tl.float64)
-    for start in range(0, n, BLOCK):
-        idx = start + offs
-        mask = idx < n
-        a = tl.load(a_ptr + idx, mask=mask, other=0.0)
-        b = tl.load(b_ptr + idx, mask=mask, other=0.0)
-        acc += a * b
-    partial = tl.sum(acc, axis=0)
-    tl.store(out_ptr, partial)
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    a = tl.load(a_ptr + offs, mask=mask, other=0.0)
+    b = tl.load(b_ptr + offs, mask=mask, other=0.0)
+    partial = tl.sum(a * b, axis=0)
+    tl.atomic_add(out_ptr, partial)
 
 
 def helix_repr(v):
@@ -51,8 +48,9 @@ def main():
     a = torch.tensor(a_list, dtype=torch.float64, device="cuda").contiguous()
     b = torch.tensor(b_list, dtype=torch.float64, device="cuda").contiguous()
     n = a.numel()
-    out = torch.empty(1, dtype=torch.float64, device="cuda")
-    dot_kernel[(1,)](a, b, out, n, BLOCK=1024, num_warps=4)
+    out = torch.zeros(1, dtype=torch.float64, device="cuda")
+    grid = (triton.cdiv(n, 1024),)
+    dot_kernel[grid](a, b, out, n, BLOCK=1024, num_warps=4)
     print(helix_repr(out.cpu().tolist()[0]))
     return 0
 
