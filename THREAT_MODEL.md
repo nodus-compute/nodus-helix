@@ -163,6 +163,36 @@ without a label is treated as L0.
     non-double element, out-of-bounds, borrowed buffer). Arrays are `f64`
     only; there is no integer or generic array type.
 
+17. **Native-to-native calls use a raw register ABI and borrowed
+    parameter slots.** H1/H2 compile eligible functions to a fast
+    `extern "C"` ABI (context pointer + up to 8 raw 64-bit argument words,
+    raw result word) and the module chunk (driver loop) to a native entry
+    that calls them directly without re-entering the VM or looking up the
+    chunk. Arguments are raw `Value` words in registers: lists and arrays
+    are borrowed (the callee's parameter slots alias the caller's handles
+    and are not dropped on return), so there is no Rc clone or re-boxing
+    per call; the result word is returned raw with ownership transferred
+    to the caller. The eligibility check rejects functions that write a
+    parameter slot, mutate a pre-existing list, have more than 8
+    parameters, or keep contracts; the differential corpus (byte-identical
+    output and error text with native on and off) and the `native_main`
+    tests are the guards. A callee that is not eligible (contracts kept,
+    defined later, rebound by a module-level assignment, > 8 params, or a
+    runtime error inside the native code) bails out via the `FALLBACK`
+    sentinel word (an invalid `Value` tag that no valid value can
+    produce): the native frame drops its temporaries and returns
+    `FALLBACK`, and the VM re-runs the call with the exact error/contract
+    semantics. The native main bails at the start of the statement that
+    bailed: every statement starts with an empty stack, the side effects
+    before the bail are in the globals array (which the VM takes over),
+    `MakeFunc`/`StoreName` bindings are replayed up to the resume ip
+    (`stmt_resume`), `print` bails before printing, `SetIndex` either
+    stores or returns an error without storing, and eligible callees are
+    side-effect-free. A bug in the eligibility check or the fallback
+    protocol would be a memory-safety or wrong-answer bug, not a contract
+    violation; `HELIX_NO_NATIVE=1` disables the whole native path for
+    paired A/B.
+
 ## What a checked build guarantees — and does not
 
 **Guarantees** (each with its rung):

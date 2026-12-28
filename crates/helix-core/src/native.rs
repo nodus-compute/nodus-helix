@@ -48,12 +48,35 @@ use std::mem::ManuallyDrop;
 pub struct NativeCtx {
     pub depth: u64,
     pub max_depth: u64,
+    pub max_steps: u64,
+    pub sink: *const SharedSink,
 }
 
-/// Native function ABI:
-/// `(args, nargs, out, max_steps, sink, ctx) -> 0 ok | 1 fallback`.
+/// Native function ABI (H2 fast ABI): `(ctx, a0..a7) -> result bits | FALLBACK`.
+/// Arguments are passed raw in registers (up to 7 in registers plus ctx; the
+/// 8th spills to the stack); the callee borrows them and never clones or
+/// drops a parameter slot (eligible functions never write parameter slots).
+/// The result is returned raw; `FALLBACK` (an invalid Value word) means the
+/// caller must run the function in the VM.
 pub type NativeFn =
-    extern "C" fn(*const u64, usize, *mut u64, u64, *const SharedSink, *mut NativeCtx) -> i64;
+    extern "C" fn(*mut NativeCtx, u64, u64, u64, u64, u64, u64, u64, u64) -> u64;
+
+/// Sentinel returned by a native function or the native module chunk when
+/// the fast path cannot continue: an invalid Value word (reserved band, not
+/// 8-aligned, not a bool/None sentinel), so it can never collide with a
+/// real result.
+pub const FALLBACK: u64 = 0xFFFF_8000_0000_0003;
+
+/// State shared with the native module chunk: the VM resumes at `ip` when
+/// the native chunk returns `FALLBACK`.
+#[repr(C)]
+pub struct MainState {
+    pub ip: u64,
+}
+
+/// Native module-chunk ABI: `(globals, nglobals, ctx, state) -> result | FALLBACK`.
+pub type NativeMainFn =
+    extern "C" fn(*mut u64, u64, *mut NativeCtx, *mut MainState) -> u64;
 
 const BAND: u64 = value::BITS_BAND;
 const NONINT: u64 = value::BITS_NONINT;
@@ -1036,6 +1059,353 @@ fn compile_function(
     Some(f)
 }
 
+/// H1: native entry for the module chunk, compiled on first use and cached
+/// on the chunk. Returns the entry point and the global names in slot order.
+pub fn lookup_main(
+    module: &crate::compile::CompiledModule,
+) -> Option<(NativeMainFn, Vec<String>)> {
+    if native_disabled() || !layout_ok() {
+        return None;
+    }
+    let chunk = module.main.as_ref()?;
+    let cached = chunk.native_main.get_or_init(|| {
+        let r = compile_main(chunk, module);
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: <module> eligible={}", r.is_some());
+        }
+        r
+    });
+    cached.clone()
+}
+
+/// Compile the module chunk to native code. Globals live in a slot array
+/// owned by the VM; a bail-out returns `FALLBACK` with `MainState.ip` set to
+/// the start of the statement that bailed, so the VM resumes there with the
+/// globals synced and an empty stack.
+fn compile_main(
+    chunk: &Chunk,
+    module: &crate::compile::CompiledModule,
+) -> Option<(NativeMainFn, Vec<String>)> {
+    if chunk.code.is_empty() {
+        return None;
+    }
+    // Local slots used by the module chunk (comprehension temporaries): the
+    // chunk's `nlocals` is not filled for the module, so derive the count
+    // from the instructions.
+    let mut nlocals = 0usize;
+    for ins in &chunk.code {
+        let slot = match ins {
+            Instr::LoadLocal(s) | Instr::StoreLocal(s) => Some(*s),
+            Instr::IncLocal { slot, .. }
+            | Instr::IncLocalJump { slot, .. }
+            | Instr::OpLocal { slot, .. } => Some(*slot),
+            Instr::GetIndexLL { obj, idx, .. } => Some((*obj).max(*idx)),
+            Instr::GetIndexSL { idx, .. } => Some(*idx),
+            Instr::SetIndexLL { obj, idx, .. } => Some((*obj).max(*idx)),
+            Instr::CmpLocalJump { a, b, .. } => Some((*a).max(*b)),
+            Instr::AxpyStep { acc, a, ia, b, ib, .. } => {
+                Some((*acc).max(*a).max(*ia).max(*b).max(*ib))
+            }
+            Instr::MatmulStep { acc, a, ia, ib, b, ib2, ic, .. } => {
+                Some((*acc).max(*a).max(*ia).max(*ib).max(*b).max(*ib2).max(*ic))
+            }
+            _ => None,
+        };
+        if let Some(s) = slot {
+            nlocals = nlocals.max(s as usize + 1);
+        }
+    }
+    // Globals: every LoadName/StoreName const index → slot, first-use order.
+    let mut globals: HashMap<u16, usize> = HashMap::new();
+    let mut global_names: Vec<String> = Vec::new();
+    for ins in &chunk.code {
+        if let Instr::LoadName(idx) | Instr::StoreName(idx) = ins {
+            if !globals.contains_key(idx) {
+                let name = match chunk.consts.get(*idx as usize) {
+                    Some(Const::Str(s)) => s.to_string(),
+                    _ => return None,
+                };
+                globals.insert(*idx, global_names.len());
+                global_names.push(name);
+            }
+        }
+    }
+    // Callees: resolve each Call to a native target when the callee is
+    // eligible, contract-free, and bound by a MakeFunc (not released by a
+    // later StoreName) before the call; otherwise the call bails to the VM.
+    let mut callee_specs: Vec<(u16, usize, Option<NativeFn>)> = Vec::new();
+    for (i, ins) in chunk.code.iter().enumerate() {
+        if let Instr::Call(name_idx, _) = ins {
+            if callee_specs.iter().any(|(n, _, _)| n == name_idx) {
+                continue;
+            }
+            let name = match chunk.consts.get(*name_idx as usize) {
+                Some(Const::Str(s)) => s.as_ref(),
+                _ => return None,
+            };
+            // The last binding event for the name before the call must be a
+            // MakeFunc: a module-level assignment releases the function
+            // binding (the VM's StoreName does the same).
+            let mut bound = false;
+            for (k, prev) in chunk.code.iter().enumerate().take(i) {
+                let _ = k;
+                match prev {
+                    Instr::MakeFunc(idx) => {
+                        if let Some(Const::Str(n)) = chunk.consts.get(*idx as usize) {
+                            if n.as_ref() == name {
+                                bound = true;
+                            }
+                        }
+                    }
+                    Instr::StoreName(idx) => {
+                        if let Some(Const::Str(n)) = chunk.consts.get(*idx as usize) {
+                            if n.as_ref() == name {
+                                bound = false;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let resolved = if bound {
+                module.func_index.get(name).and_then(|&fi| {
+                    let callee = module.funcs.get(fi)?;
+                    if !callee.contracts.is_empty() {
+                        return None;
+                    }
+                    if !eligible(callee, module, fi) {
+                        return None;
+                    }
+                    let nf = lookup(callee, module)?;
+                    Some((fi, nf))
+                })
+            } else {
+                None
+            };
+            match resolved {
+                Some((fi, nf)) => callee_specs.push((*name_idx, fi, Some(nf))),
+                None => callee_specs.push((*name_idx, usize::MAX, None)),
+            }
+        }
+    }
+
+    let mut flag_builder = settings::builder();
+    flag_builder.set("use_colocated_libcalls", "false").ok()?;
+    flag_builder.set("is_pic", "false").ok()?;
+    let isa_builder = cranelift_native::builder().ok()?;
+    let isa = isa_builder.finish(settings::Flags::new(flag_builder)).ok()?;
+    let mut jit_builder = JITBuilder::with_isa(isa, default_libcall_names());
+    jit_builder.symbol("helix_rt_clone", helix_rt_clone as *const u8);
+    jit_builder.symbol("helix_rt_drop", helix_rt_drop as *const u8);
+    jit_builder.symbol("helix_rt_binop", helix_rt_binop as *const u8);
+    jit_builder.symbol("helix_rt_unary", helix_rt_unary as *const u8);
+    jit_builder.symbol("helix_rt_index", helix_rt_index as *const u8);
+    jit_builder.symbol("helix_rt_index_assign", helix_rt_index_assign as *const u8);
+    jit_builder.symbol("helix_rt_make_list", helix_rt_make_list as *const u8);
+    jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
+    jit_builder.symbol("helix_rt_axpy_loop", helix_rt_axpy_loop as *const u8);
+    jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
+    jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
+    jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
+    for (_, callee_idx, nf) in &callee_specs {
+        if let Some(nf) = nf {
+            jit_builder.symbol(&format!("helix_callee_{callee_idx}"), *nf as *const u8);
+        }
+    }
+    let mut module = JITModule::new(jit_builder);
+
+    let mut ctx = module.make_context();
+    let mut sig = module.make_signature();
+    for _ in 0..4 {
+        sig.params.push(AbiParam::new(types::I64));
+    }
+    sig.returns.push(AbiParam::new(types::I64));
+    ctx.func.signature = sig.clone();
+
+    let mut declare = |name: &str, nparams: usize, ret: bool| -> Option<FuncId> {
+        let mut s = module.make_signature();
+        for _ in 0..nparams {
+            s.params.push(AbiParam::new(types::I64));
+        }
+        if ret {
+            s.returns.push(AbiParam::new(types::I64));
+        }
+        module.declare_function(name, Linkage::Import, &s).ok()
+    };
+    let helpers = Helpers {
+        clone: declare("helix_rt_clone", 1, true)?,
+        drop: declare("helix_rt_drop", 1, false)?,
+        binop: declare("helix_rt_binop", 3, true)?,
+        unary: declare("helix_rt_unary", 2, true)?,
+        index_assign: declare("helix_rt_index_assign", 3, true)?,
+        make_list: declare("helix_rt_make_list", 2, true)?,
+        builtin: declare("helix_rt_builtin", 4, true)?,
+        axpy_loop: declare("helix_rt_axpy_loop", 7, true)?,
+        relu_array: declare("helix_rt_relu_array", 5, true)?,
+        matmul_array: declare("helix_rt_matmul_array", 4, true)?,
+        softmax_array: declare("helix_rt_softmax_array", 3, true)?,
+    };
+
+    let func_id = module.declare_function("helix_main", Linkage::Export, &sig).ok()?;
+
+    let mut callees: HashMap<u16, CalleeTarget> = HashMap::new();
+    for (name_idx, callee_idx, nf) in &callee_specs {
+        if nf.is_some() {
+            let mut s = module.make_signature();
+            for _ in 0..9 {
+                s.params.push(AbiParam::new(types::I64));
+            }
+            s.returns.push(AbiParam::new(types::I64));
+            let fid = module
+                .declare_function(&format!("helix_callee_{callee_idx}"), Linkage::Import, &s)
+                .ok()?;
+            callees.insert(*name_idx, CalleeTarget::Imported(fid));
+        } else {
+            callees.insert(*name_idx, CalleeTarget::Unresolved);
+        }
+    }
+
+    let mut fb_ctx = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut ctx.func, &mut fb_ctx);
+    let entry = b.create_block();
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    b.seal_block(entry);
+    let params = b.block_params(entry).to_vec();
+    let globals_ptr = params[0];
+    let ctx_ptr = params[2];
+    let state_ptr = params[3];
+    let max_steps = b.ins().load(types::I64, MemFlagsData::trusted(), ctx_ptr, 16);
+    let sink_ptr = b.ins().load(types::I64, MemFlagsData::trusted(), ctx_ptr, 24);
+
+    let sp = b.declare_var(types::I64);
+    let loop_var = b.declare_var(types::I64);
+    let locals_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        (nlocals.max(1) * 8) as u32,
+        3,
+    ));
+    let slots_base = b.ins().stack_addr(types::I64, locals_slot, 0);
+    let uninit = b.ins().iconst(types::I64, UNINIT as i64);
+    for i in 0..nlocals {
+        b.ins().store(MemFlagsData::trusted(), uninit, slots_base, (i * 8) as i32);
+    }
+    let ntemps = chunk.code.len() + 2;
+    let temp_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        (ntemps * 8) as u32,
+        3,
+    ));
+    let temp_base = b.ins().stack_addr(types::I64, temp_slot, 0);
+    let call_out_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        8,
+        3,
+    ));
+    let call_out = b.ins().stack_addr(types::I64, call_out_slot, 0);
+    let vec_out_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        16,
+        3,
+    ));
+    let vec_out = b.ins().stack_addr(types::I64, vec_out_slot, 0);
+    let zero = b.ins().iconst(types::I64, 0);
+    b.def_var(sp, zero);
+    b.def_var(loop_var, zero);
+
+    let blocks: Vec<Block> = (0..chunk.code.len()).map(|_| b.create_block()).collect();
+    let fallback = b.create_block();
+    let ret_block = b.create_block();
+    b.ins().jump(blocks[0], &[]);
+
+    let mut e = Emit {
+        b,
+        module: &mut module,
+        slots_base,
+        nlocals,
+        nparams: 0,
+        sp,
+        loop_var,
+        temp_base,
+        fallback,
+        ret_block,
+        blocks: blocks.clone(),
+        chunk,
+        bounds_elided: &[],
+        bounds_elided_count: 0,
+        sink_ptr,
+        max_steps,
+        ctx_ptr,
+        call_out,
+        vec_out,
+        simd: false,
+        callees,
+        self_func: func_id,
+        helpers,
+        is_main: true,
+        globals,
+        state_ptr,
+        globals_ptr,
+        stmt_resume: &chunk.stmt_resume,
+    };
+    e.emit_all();
+
+    // Fallback: drop the stack values and return FALLBACK; state.ip already
+    // holds the statement-start ip of the bailing instruction.
+    e.b.switch_to_block(fallback);
+    e.drop_all();
+    let fb = e.b.ins().iconst(types::I64, FALLBACK as i64);
+    e.b.ins().return_(&[fb]);
+
+    // Return block: pop the result (or None), drop the rest, return it raw.
+    e.b.switch_to_block(ret_block);
+    let spv = e.b.use_var(e.sp);
+    let is_empty = e.b.ins().icmp_imm(IntCC::Equal, spv, 0);
+    let sp1 = e.b.ins().iadd_imm(spv, -1);
+    let zero = e.b.ins().iconst(types::I64, 0);
+    let safe_sp = e.b.ins().select(is_empty, zero, sp1);
+    let off = e.b.ins().ishl_imm(safe_sp, 3);
+    let addr = e.b.ins().iadd(e.temp_base, off);
+    let loaded = e.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+    let none = e.b.ins().iconst(types::I64, NONE as i64);
+    let result = e.b.ins().select(is_empty, none, loaded);
+    e.b.def_var(e.sp, safe_sp);
+    e.drop_all();
+    e.b.ins().return_(&[result]);
+
+    for blk in blocks.iter().chain([&fallback, &ret_block]) {
+        e.b.seal_block(*blk);
+    }
+    e.b.finalize(module.target_config());
+
+    if let Err(e) = module.define_function(func_id, &mut ctx) {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: <module> define_function failed: {e:?}");
+        }
+        return None;
+    }
+    module.clear_context(&mut ctx);
+    if let Err(e) = module.finalize_definitions() {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: <module> finalize failed: {e:?}");
+        }
+        return None;
+    }
+    let code = module.get_finalized_function(func_id);
+    let f: NativeMainFn = unsafe { std::mem::transmute(code) };
+    if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+        eprintln!("native: compiled <module> -> {:p}", code);
+    }
+    ENGINE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(Engine { modules: Vec::new() });
+        }
+        guard.as_mut().unwrap().modules.push(module);
+    });
+    Some((f, global_names))
+}
+
 // ---------------------------------------------------------------------------
 // Eligibility
 // ---------------------------------------------------------------------------
@@ -1073,7 +1443,7 @@ fn resolve_callee(
 fn eligible(proto: &FnProto, module: &crate::compile::CompiledModule, idx: usize) -> bool {
     let chunk = &proto.body;
     let nparams = proto.nparams as usize;
-    if chunk.code.is_empty() {
+    if chunk.code.is_empty() || nparams > 8 {
         return false;
     }
     for ins in &chunk.code {
@@ -1363,6 +1733,9 @@ struct Helpers {
 enum CalleeTarget {
     SelfFn,
     Imported(FuncId),
+    /// Module chunk: the callee cannot be called natively (not eligible, has
+    /// contracts, or is defined after the call); the call bails to the VM.
+    Unresolved,
 }
 
 struct Emit<'a, 'b, 'c> {
@@ -1370,6 +1743,7 @@ struct Emit<'a, 'b, 'c> {
     module: &'c mut JITModule,
     slots_base: CValue,
     nlocals: usize,
+    nparams: usize,
     sp: Variable,
     loop_var: Variable,
     temp_base: CValue,
@@ -1381,7 +1755,6 @@ struct Emit<'a, 'b, 'c> {
     /// (V2): the bounds guard is skipped at exactly these sites.
     bounds_elided: &'b [Span],
     bounds_elided_count: usize,
-    out_ptr: CValue,
     sink_ptr: CValue,
     max_steps: CValue,
     ctx_ptr: CValue,
@@ -1391,6 +1764,18 @@ struct Emit<'a, 'b, 'c> {
     callees: HashMap<u16, CalleeTarget>,
     self_func: FuncId,
     helpers: Helpers,
+    /// H1: compiling the module chunk (globals instead of locals, resumable
+    /// fallback at statement boundaries).
+    is_main: bool,
+    /// Module chunk: const index of a LoadName/StoreName → global slot.
+    globals: HashMap<u16, usize>,
+    /// Module chunk: pointer to `MainState` (the resume ip is stored here
+    /// at the start of every instruction).
+    state_ptr: CValue,
+    /// Module chunk: pointer to the globals slot array.
+    globals_ptr: CValue,
+    /// Module chunk: per-instruction statement-start ip.
+    stmt_resume: &'b [u32],
 }
 
 fn compile_into(
@@ -1450,7 +1835,7 @@ fn compile_into(
 
     let mut ctx = module.make_context();
     let mut sig = module.make_signature();
-    for _ in 0..6 {
+    for _ in 0..9 {
         sig.params.push(AbiParam::new(types::I64));
     }
     sig.returns.push(AbiParam::new(types::I64));
@@ -1486,7 +1871,7 @@ fn compile_into(
     for (name_idx, callee_idx, nf) in &callee_specs {
         if nf.is_some() {
             let mut s = module.make_signature();
-            for _ in 0..6 {
+            for _ in 0..9 {
                 s.params.push(AbiParam::new(types::I64));
             }
             s.returns.push(AbiParam::new(types::I64));
@@ -1506,11 +1891,10 @@ fn compile_into(
     b.switch_to_block(entry);
     b.seal_block(entry);
     let params = b.block_params(entry).to_vec();
-    let args_ptr = params[0];
-    let out_ptr = params[2];
-    let max_steps = params[3];
-    let sink_ptr = params[4];
-    let ctx_ptr = params[5];
+    let ctx_ptr = params[0];
+    let arg_params = &params[1..9];
+    let max_steps = b.ins().load(types::I64, MemFlagsData::trusted(), ctx_ptr, 16);
+    let sink_ptr = b.ins().load(types::I64, MemFlagsData::trusted(), ctx_ptr, 24);
 
     let sp = b.declare_var(types::I64);
     let loop_var = b.declare_var(types::I64);
@@ -1547,12 +1931,12 @@ fn compile_into(
     b.def_var(sp, zero);
     b.def_var(loop_var, zero);
 
+    // H2: parameter slots are borrowed — the caller owns the argument
+    // values for the duration of the call, and eligible functions never
+    // write a parameter slot (see `eligible`), so no clone or drop is
+    // needed for them.
     for i in 0..nparams {
-        let p = b.ins().load(types::I64, MemFlagsData::trusted(), args_ptr, (i * 8) as i32);
-        let fref = module.declare_func_in_func(helpers.clone, b.func);
-        let call = b.ins().call(fref, &[p]);
-        let c = b.inst_results(call)[0];
-        b.ins().store(MemFlagsData::trusted(), c, slots_base, (i * 8) as i32);
+        b.ins().store(MemFlagsData::trusted(), arg_params[i], slots_base, (i * 8) as i32);
     }
 
     let blocks: Vec<Block> = (0..chunk.code.len()).map(|_| b.create_block()).collect();
@@ -1565,6 +1949,7 @@ fn compile_into(
         module: &mut module,
         slots_base,
         nlocals,
+        nparams,
         sp,
         loop_var,
         temp_base,
@@ -1574,7 +1959,6 @@ fn compile_into(
         chunk,
         bounds_elided: &proto.bounds_elided,
         bounds_elided_count: 0,
-        out_ptr,
         sink_ptr,
         max_steps,
         ctx_ptr,
@@ -1584,6 +1968,11 @@ fn compile_into(
         callees,
         self_func: func_id,
         helpers,
+        is_main: false,
+        globals: HashMap::new(),
+        state_ptr: zero,
+        globals_ptr: zero,
+        stmt_resume: &[],
     };
     e.emit_all();
     if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
@@ -1593,14 +1982,13 @@ fn compile_into(
         );
     }
 
-    // Fallback block: drop every owned value and return 1.
+    // Fallback block: drop every owned value and return FALLBACK.
     e.b.switch_to_block(fallback);
     e.drop_all();
-    let one = e.b.ins().iconst(types::I64, 1);
-    e.b.ins().return_(&[one]);
+    let fb = e.b.ins().iconst(types::I64, FALLBACK as i64);
+    e.b.ins().return_(&[fb]);
 
-    // Return block: pop the result (or None), store it to *out, drop the
-    // rest, return 0.
+    // Return block: pop the result (or None), drop the rest, return it raw.
     e.b.switch_to_block(ret_block);
     let spv = e.b.use_var(e.sp);
     let is_empty = e.b.ins().icmp_imm(IntCC::Equal, spv, 0);
@@ -1613,10 +2001,8 @@ fn compile_into(
     let none = e.b.ins().iconst(types::I64, NONE as i64);
     let result = e.b.ins().select(is_empty, none, loaded);
     e.b.def_var(e.sp, safe_sp);
-    e.b.ins().store(MemFlagsData::trusted(), result, e.out_ptr, 0);
     e.drop_all();
-    let zero = e.b.ins().iconst(types::I64, 0);
-    e.b.ins().return_(&[zero]);
+    e.b.ins().return_(&[result]);
 
     for blk in blocks.iter().chain([&fallback, &ret_block]) {
         e.b.seal_block(*blk);
@@ -1758,7 +2144,9 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
     }
 
     fn drop_all(&mut self) {
-        for i in 0..self.nlocals {
+        // H2: parameter slots are borrowed from the caller (never cloned,
+        // never written by an eligible function), so they are not dropped.
+        for i in self.nparams..self.nlocals {
             let v = self.slot(i);
             self.drop_if_handle(v);
         }
@@ -1801,6 +2189,13 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
         for i in 0..code_len {
             let ins = self.chunk.code[i];
             self.b.switch_to_block(self.blocks[i]);
+            if self.is_main {
+                // Record the statement-start ip so a bail-out resumes the
+                // VM at the start of the current statement.
+                let resume = self.stmt_resume.get(i).copied().unwrap_or(0);
+                let r = self.b.ins().iconst(types::I64, resume as i64);
+                self.b.ins().store(MemFlagsData::trusted(), r, self.state_ptr, 0);
+            }
             let next = if i + 1 < code_len { Some(self.blocks[i + 1]) } else { None };
             self.emit_one(i, ins, next);
         }
@@ -1899,6 +2294,8 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
             Instr::Sub => self.emit_binop_instr(1, next),
             Instr::Mul => self.emit_binop_instr(2, next),
             Instr::Div => self.emit_binop_instr(3, next),
+            Instr::FloorDiv => self.emit_binop_instr(4, next),
+            Instr::Mod => self.emit_binop_instr(5, next),
             Instr::Eq => self.emit_binop_instr(6, next),
             Instr::Ne => self.emit_binop_instr(7, next),
             Instr::Lt => self.emit_binop_instr(8, next),
@@ -2276,6 +2673,14 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.jump_next(next);
             }
             Instr::Call(name_idx, argc) => {
+                let target = match self.callees.get(&name_idx) {
+                    Some(CalleeTarget::SelfFn) => self.self_func,
+                    Some(CalleeTarget::Imported(fid)) => *fid,
+                    _ => {
+                        self.b.ins().jump(self.fallback, &[]);
+                        return;
+                    }
+                };
                 // Depth guard: a call that would exceed the VM's call-depth
                 // limit bails out before the arguments are popped, so the
                 // fallback path still owns and drops them; the VM then raises
@@ -2286,46 +2691,163 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 let over = self.b.ins().icmp(IntCC::UnsignedGreaterThan, d1, maxd);
                 self.guard(over);
                 self.b.ins().store(MemFlagsData::trusted(), d1, self.ctx_ptr, 0);
+                // H2: pop the arguments into registers (a0..a7) and pass them
+                // raw; the callee borrows them, the caller still owns them.
                 let sp = self.b.use_var(self.sp);
                 let new_sp = self.b.ins().iadd_imm(sp, -(argc as i64));
                 self.b.def_var(self.sp, new_sp);
                 let off = self.b.ins().ishl_imm(new_sp, 3);
-                let args_ptr = self.b.ins().iadd(self.temp_base, off);
-                let nk = self.b.ins().iconst(types::I64, argc as i64);
-                let target = self.callees[&name_idx];
-                let which = match target {
-                    CalleeTarget::SelfFn => self.self_func,
-                    CalleeTarget::Imported(fid) => fid,
-                };
+                let base = self.b.ins().iadd(self.temp_base, off);
+                let zero = self.b.ins().iconst(types::I64, 0);
+                let mut regs: [CValue; 8] = [zero; 8];
+                for (i, reg) in regs.iter_mut().enumerate() {
+                    if i < argc as usize {
+                        *reg = self.b.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            base,
+                            (i * 8) as i32,
+                        );
+                    }
+                }
                 let rc = self.call(
-                    which,
+                    target,
                     &[
-                        args_ptr,
-                        nk,
-                        self.call_out,
-                        self.max_steps,
-                        self.sink_ptr,
                         self.ctx_ptr,
+                        regs[0],
+                        regs[1],
+                        regs[2],
+                        regs[3],
+                        regs[4],
+                        regs[5],
+                        regs[6],
+                        regs[7],
                     ],
                 );
                 let d2 = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.ctx_ptr, 0);
                 let d3 = self.b.ins().iadd_imm(d2, -1);
                 self.b.ins().store(MemFlagsData::trusted(), d3, self.ctx_ptr, 0);
                 // The callee borrowed the arguments; the caller still owns them.
-                for i in 0..argc {
-                    let v = self.b.ins().load(
-                        types::I64,
-                        MemFlagsData::trusted(),
-                        args_ptr,
-                        (i * 8) as i32,
-                    );
-                    self.drop_if_handle(v);
+                for reg in regs.iter().take(argc as usize) {
+                    self.drop_if_handle(*reg);
                 }
-                let bad = self.b.ins().icmp_imm(IntCC::NotEqual, rc, 0);
+                let bad = self.b.ins().icmp_imm(IntCC::Equal, rc, FALLBACK as i64);
                 self.guard(bad);
-                let res = self.b.ins().load(types::I64, MemFlagsData::trusted(), self.call_out, 0);
-                self.push(res);
+                self.push(rc);
                 self.jump_next(next);
+            }
+            Instr::LoadName(idx) => {
+                if !self.is_main {
+                    self.b.ins().jump(self.fallback, &[]);
+                    return;
+                }
+                let slot = self.globals[&idx];
+                let v = self.b.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    self.globals_ptr,
+                    (slot * 8) as i32,
+                );
+                let is_uninit = self.b.ins().icmp_imm(IntCC::Equal, v, UNINIT as i64);
+                self.guard(is_uninit);
+                let c = self.call(self.helpers.clone, &[v]);
+                self.push(c);
+                self.jump_next(next);
+            }
+            Instr::StoreName(idx) => {
+                if !self.is_main {
+                    self.b.ins().jump(self.fallback, &[]);
+                    return;
+                }
+                let slot = self.globals[&idx];
+                let v = self.pop();
+                let old = self.b.ins().load(
+                    types::I64,
+                    MemFlagsData::trusted(),
+                    self.globals_ptr,
+                    (slot * 8) as i32,
+                );
+                self.drop_if_handle(old);
+                self.b.ins().store(
+                    MemFlagsData::trusted(),
+                    v,
+                    self.globals_ptr,
+                    (slot * 8) as i32,
+                );
+                self.jump_next(next);
+            }
+            Instr::MakeFunc(_) => {
+                if self.is_main {
+                    // The VM replays MakeFunc up to the resume ip on a
+                    // fallback; on the native path functions are resolved
+                    // statically.
+                    self.jump_next(next);
+                } else {
+                    self.b.ins().jump(self.fallback, &[]);
+                }
+            }
+            Instr::SetIndex => {
+                if !self.is_main {
+                    self.b.ins().jump(self.fallback, &[]);
+                    return;
+                }
+                let ix = self.pop();
+                let o = self.pop();
+                let v = self.pop();
+                let r = self.call(self.helpers.index_assign, &[o, ix, v]);
+                self.guard_err(r);
+                self.drop_if_handle(o);
+                self.drop_if_handle(ix);
+                self.jump_next(next);
+            }
+            Instr::JumpIfFalseOrPop(t) => {
+                if !self.is_main {
+                    self.b.ins().jump(self.fallback, &[]);
+                    return;
+                }
+                let sp = self.b.use_var(self.sp);
+                let sp1 = self.b.ins().iadd_imm(sp, -1);
+                let off = self.b.ins().ishl_imm(sp1, 3);
+                let addr = self.b.ins().iadd(self.temp_base, off);
+                let v = self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let is_t = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_TRUE as i64);
+                let is_f = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_FALSE as i64);
+                let is_b = self.b.ins().bor(is_t, is_f);
+                let not_b = self.b.ins().icmp_imm(IntCC::Equal, is_b, 0);
+                self.guard(not_b);
+                let pop_blk = self.b.create_block();
+                let nxt = self.next_block(next);
+                self.b.ins().brif(is_f, self.blocks[t as usize], &[], pop_blk, &[]);
+                self.b.switch_to_block(pop_blk);
+                self.b.seal_block(pop_blk);
+                self.b.def_var(self.sp, sp1);
+                self.b.ins().jump(nxt, &[]);
+            }
+            Instr::JumpIfTrueOrPop(t) => {
+                if !self.is_main {
+                    self.b.ins().jump(self.fallback, &[]);
+                    return;
+                }
+                let sp = self.b.use_var(self.sp);
+                let sp1 = self.b.ins().iadd_imm(sp, -1);
+                let off = self.b.ins().ishl_imm(sp1, 3);
+                let addr = self.b.ins().iadd(self.temp_base, off);
+                let v = self.b.ins().load(types::I64, MemFlagsData::trusted(), addr, 0);
+                let is_t = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_TRUE as i64);
+                let is_f = self.b.ins().icmp_imm(IntCC::Equal, v, BOOL_FALSE as i64);
+                let is_b = self.b.ins().bor(is_t, is_f);
+                let not_b = self.b.ins().icmp_imm(IntCC::Equal, is_b, 0);
+                self.guard(not_b);
+                let pop_blk = self.b.create_block();
+                let nxt = self.next_block(next);
+                self.b.ins().brif(is_t, self.blocks[t as usize], &[], pop_blk, &[]);
+                self.b.switch_to_block(pop_blk);
+                self.b.seal_block(pop_blk);
+                self.b.def_var(self.sp, sp1);
+                self.b.ins().jump(nxt, &[]);
+            }
+            Instr::FailName(_) | Instr::FailType(_) => {
+                self.b.ins().jump(self.fallback, &[]);
             }
             Instr::Ret => {
                 self.b.ins().jump(self.ret_block, &[]);
@@ -3103,6 +3625,13 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
     }
 
     fn emit_binop(&mut self, op: u8, a: CValue, b: CValue) -> CValue {
+        // Floor division and modulo have no inline fast path: the runtime
+        // helper implements the exact Python-style semantics (and returns
+        // RT_ERR on a zero divisor or overflow).
+        if op == 4 || op == 5 {
+            let opk = self.b.ins().iconst(types::I64, op as i64);
+            return self.call(self.helpers.binop, &[opk, a, b]);
+        }
         let da = self.is_double(a);
         let db = self.is_double(b);
         let both_d = self.b.ins().band(da, db);

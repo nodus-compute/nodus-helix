@@ -178,6 +178,15 @@ pub struct Chunk {
     /// index into this table; their own span (in `spans`) is the span of the
     /// operation itself, exactly as the generic sequence used.
     pub fused_spans: Vec<Span>,
+    /// H1: for each instruction, the ip of the first instruction of the
+    /// statement that contains it (`u32::MAX` while a statement is being
+    /// compiled). The native module chunk resumes in the VM at this ip when
+    /// it bails out, so the VM re-executes the whole statement from a clean
+    /// stack.
+    pub stmt_resume: Vec<u32>,
+    /// Native module-chunk cache (H1): the compiled native entry and the
+    /// global names in slot order, filled on first use.
+    pub native_main: std::cell::OnceCell<Option<(crate::native::NativeMainFn, Vec<String>)>>,
 }
 
 impl Chunk {
@@ -190,6 +199,8 @@ impl Chunk {
             nlocals: 0,
             slot_names: Vec::new(),
             fused_spans: Vec::new(),
+            stmt_resume: Vec::new(),
+            native_main: std::cell::OnceCell::new(),
         }
     }
 }
@@ -446,6 +457,7 @@ impl FnCompiler {
     fn emit(&mut self, chunk: &mut Chunk, instr: Instr, span: Span) {
         chunk.code.push(instr);
         chunk.spans.push(span);
+        chunk.stmt_resume.push(u32::MAX);
     }
 
     /// If the last three instructions are `LoadLocal a, LoadLocal b, OP`
@@ -484,6 +496,7 @@ impl FnCompiler {
                 chunk.fused_spans.push(idx_span);
                 chunk.code.truncate(n - 2);
                 chunk.spans.truncate(n - 2);
+                chunk.stmt_resume.truncate(n - 2);
                 self.emit(chunk, Instr::GetIndexSL { idx, sp }, span);
                 return;
             }
@@ -500,6 +513,7 @@ impl FnCompiler {
         chunk.fused_spans.push(idx_span);
         chunk.code.truncate(n - 3);
         chunk.spans.truncate(n - 3);
+        chunk.stmt_resume.truncate(n - 3);
         self.emit(chunk, make(obj, idx, sp), span);
     }
 
@@ -512,6 +526,7 @@ impl FnCompiler {
         if matches!(chunk.code.last(), Some(Instr::Mul)) {
             let span = chunk.spans.pop().unwrap();
             chunk.code.pop();
+            chunk.stmt_resume.pop();
             Some(span)
         } else {
             None
@@ -669,6 +684,7 @@ impl FnCompiler {
         chunk.fused_spans.push(b_span);
         chunk.code.truncate(n - 3);
         chunk.spans.truncate(n - 3);
+        chunk.stmt_resume.truncate(n - 3);
         Some((op, a, b, sp, span))
     }
 
@@ -710,6 +726,16 @@ impl FnCompiler {
     // ---- statements ------------------------------------------------------
 
     fn compile_stmt(&mut self, chunk: &mut Chunk, stmt: &Stmt) {
+        let start = chunk.code.len() as u32;
+        self.compile_stmt_inner(chunk, stmt);
+        for i in start as usize..chunk.code.len() {
+            if chunk.stmt_resume[i] == u32::MAX {
+                chunk.stmt_resume[i] = start;
+            }
+        }
+    }
+
+    fn compile_stmt_inner(&mut self, chunk: &mut Chunk, stmt: &Stmt) {
         match stmt {
             Stmt::Expr { expr } => {
                 self.compile_expr(chunk, expr);

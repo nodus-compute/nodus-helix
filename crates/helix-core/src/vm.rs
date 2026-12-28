@@ -214,14 +214,87 @@ impl Vm {
 
     pub fn run(mut self) -> VResult<Value> {
         let main = self.module.main.clone().expect("module main chunk");
-        self.frames.push(CallFrame {
-            chunk: main,
-            ip: 0,
-            slots: Vec::new(),
-            init: Vec::new(),
-            stack: Vec::new(),
-            kind: FrameKind::Module,
-        });
+        // H1: run the module chunk natively when it compiles; on a bail-out
+        // the native chunk returns FALLBACK with the resume ip set to the
+        // start of the statement that bailed, and the VM continues from
+        // there with the globals synced and an empty stack.
+        if let Some((nf, global_names)) = crate::native::lookup_main(&self.module) {
+            let mut gbits: Vec<u64> = global_names
+                .iter()
+                .map(|name| {
+                    self.globals
+                        .get(name)
+                        .map(|v| v.to_bits())
+                        .unwrap_or(crate::value::BITS_UNINIT)
+                })
+                .collect();
+            let mut nctx = crate::native::NativeCtx {
+                depth: 0,
+                max_depth: self.limits.max_call_depth as u64,
+                max_steps: self.limits.max_steps,
+                sink: &self.sink as *const SharedSink,
+            };
+            let mut state = crate::native::MainState { ip: 0 };
+            let res = nf(
+                gbits.as_mut_ptr(),
+                gbits.len() as u64,
+                &mut nctx,
+                &mut state,
+            );
+            if res != crate::native::FALLBACK {
+                for b in &gbits {
+                    unsafe { crate::value::bits_drop(*b) };
+                }
+                return Ok(unsafe { Value::from_bits(res) });
+            }
+            if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+                eprintln!("native: <module> fallback at ip {}", state.ip);
+            }
+            // Fallback: take ownership of the globals, replay the MakeFuncs
+            // that executed before the resume point, and resume the VM at
+            // the statement start.
+            for (name, b) in global_names.iter().zip(gbits.iter()) {
+                if *b != crate::value::BITS_UNINIT {
+                    self.globals
+                        .insert(name.clone(), unsafe { Value::from_bits(*b) });
+                }
+            }
+            let resume = (state.ip as usize).min(main.code.len());
+            for i in 0..resume {
+                match main.code[i] {
+                    Instr::MakeFunc(idx) => {
+                        let name = const_str(&main.consts, idx).to_string();
+                        if let Some(&fi) = self.module.func_index.get(&name) {
+                            self.functions.insert(name, self.module.funcs[fi].clone());
+                        }
+                    }
+                    // A module-level assignment releases any function bound
+                    // to the name (the VM's StoreName does the same).
+                    Instr::StoreName(idx) => {
+                        let name = const_str(&main.consts, idx);
+                        self.functions.remove(name);
+                    }
+                    _ => {}
+                }
+            }
+            self.frames.push(CallFrame {
+                chunk: main,
+                ip: resume,
+                slots: Vec::new(),
+                init: Vec::new(),
+                stack: Vec::new(),
+                kind: FrameKind::Module,
+            });
+        } else {
+            self.frames.push(CallFrame {
+                chunk: main,
+                ip: 0,
+                slots: Vec::new(),
+                init: Vec::new(),
+                stack: Vec::new(),
+                kind: FrameKind::Module,
+            });
+        }
         // The running frame lives in `fr`; `self.frames` holds only the
         // enclosing frames. Cold operations (calls, returns, frame end)
         // sync `fr` back before touching `self.frames`, so call depth and
@@ -821,34 +894,20 @@ impl Vm {
         // returns 1 and the VM body below runs instead, so semantics are
         // exactly the VM's.
         if let Some(nf) = crate::native::lookup(&proto, &self.module) {
-            // F3: stack-allocated argument bits for up to 8 args (no Vec
-            // allocation per native call).
-            let mut stack_bits = [0u64; 8];
-            let mut heap_bits: Vec<u64> = Vec::new();
-            let arg_bits: &[u64] = if args.len() <= 8 {
-                for (i, v) in args.iter().enumerate() {
-                    stack_bits[i] = v.to_bits();
-                }
-                &stack_bits[..args.len()]
-            } else {
-                heap_bits = args.iter().map(|v| v.to_bits()).collect();
-                &heap_bits
-            };
-            let mut out: u64 = 0;
+            // H2 fast ABI: arguments in registers (up to 8), result raw.
+            let mut a = [0u64; 8];
+            for (i, v) in args.iter().enumerate().take(8) {
+                a[i] = v.to_bits();
+            }
             let mut nctx = crate::native::NativeCtx {
                 depth: self.frames.len() as u64,
                 max_depth: self.limits.max_call_depth as u64,
+                max_steps: self.limits.max_steps,
+                sink: &self.sink as *const SharedSink,
             };
-            let rc = nf(
-                arg_bits.as_ptr(),
-                arg_bits.len(),
-                &mut out,
-                self.limits.max_steps,
-                &self.sink as *const SharedSink,
-                &mut nctx,
-            );
-            if rc == 0 {
-                let result = unsafe { Value::from_bits(out) };
+            let res = nf(&mut nctx, a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+            if res != crate::native::FALLBACK {
+                let result = unsafe { Value::from_bits(res) };
                 let result = self.check_ensures(&proto, &args, result, old_snapshots)?;
                 self.push(result);
                 return Ok(());
