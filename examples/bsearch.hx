@@ -20,8 +20,8 @@ def bsearch(a, target):
     return -1
 
 a = [2.0, 5.0, 8.0, 12.0, 16.0, 23.0]
-print(bsearch(a, 23.0))   # 5 — the last element
-print(bsearch(a, 7.0))    # -1 — absent, between elements
-print(bsearch(a, 2.0))    # 0 — the first element (wrong-init sentinel)
-print(bsearch(a, 16.0))   # 4 — mid-list (off-by-one sentinel)
-print(bsearch(a, 30.0))   # -1 — absent, above every element (bounds sentinel)
+print(bsearch(a, 23.0))  # 5 — the last element
+print(bsearch(a, 7.0))  # -1 — absent, between elements
+print(bsearch(a, 2.0))  # 0 — the first element (wrong-init sentinel)
+print(bsearch(a, 16.0))  # 4 — mid-list (off-by-one sentinel)
+print(bsearch(a, 30.0))  # -1 — absent, above every element (bounds sentinel)

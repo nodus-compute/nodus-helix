@@ -9,7 +9,14 @@
 
 @requires(len(xs) == n and n >= 1)
 @ensures(forall(i, 0, n, result[i] > 0.0) and abs(sum(i, 0, n, result[i]) - 1.0) < 1e-9)
-@ensures(forall(i, 0, n, abs(result[i] * sum(j, 0, n, exp(xs[j] - maxof(k, 0, n, xs[k]))) - exp(xs[i] - maxof(k, 0, n, xs[k]))) < 1e-12))
+@ensures(forall(
+    i,
+    0,
+    n,
+    abs(result[i] * sum(j, 0, n, exp(xs[j] - maxof(k, 0, n, xs[k])))
+        - exp(xs[i] - maxof(k, 0, n, xs[k])))
+        < 1e-12
+))
 def softmax(xs, n):
     m = xs[0]
     i = 1
