@@ -164,34 +164,34 @@ contract costs are measured separately below._
 
 | kernel | verification | Helix evaluator | Helix VM | CPython (same loop) | NumPy (same math) | VM vs CPython |
 |---|---|---|---|---|---|---|
-| scaled-dot (n=256, 50 calls) | dot: 2/2 VERIFIED (1 elided), 1 kept at runtime | 1929.0 [2076.0–2139.0] µs | 130.0 [132.0–134.0] µs | 490.8 µs | 14.4 µs | 3.8× (VM faster) |
-| scaled-dot-bounds (n=256, 50 calls) | dot: VERIFIED 1/1 (elided) | 1948.0 [2106.0–2138.0] µs | 129.0 [130.0–132.0] µs | 495.2 µs | 14.4 µs | 3.8× (VM faster) |
-| scaled-matmul (n=16, 5 calls) | matmul: 2/5 VERIFIED (2 elided), 3 kept at runtime | 4022.0 [4139.0–4211.0] µs | 320.0 [324.0–327.0] µs | 1097.9 µs | 7.6 µs | 3.4× (VM faster) |
-| scaled-softmax (n=256, 5 calls) | softmax: 1/3 VERIFIED (1 elided), 2 kept at runtime | 567.0 [598.0–608.0] µs | 82.0 [83.0–84.0] µs | 194.7 µs | 10.2 µs | 2.4× (VM faster) |
-| scaled-sumsq (n=256, 50 calls) | sq: unchecked (no contracts); sumsq: 1/2 VERIFIED (1 elided), 1 kept at runtime | 2610.0 [2712.0–2750.0] µs | 152.0 [159.0–162.0] µs | — | — | — |
-| scaled-fib (fib(20), 5 calls) | fib: unchecked (no contracts) | 13212.0 [13447.0–13559.0] µs | 860.0 [904.0–946.0] µs | — | — | — |
+| scaled-dot (n=256, 50 calls) | dot: VERIFIED 2/2 (elided) | 2657.0 [3342.0–3735.0] µs | 221.0 [249.0–252.0] µs | 786.7 µs | 23.2 µs | 3.6× (VM faster) |
+| scaled-dot-bounds (n=256, 50 calls) | dot: VERIFIED 1/1 (elided) | 3298.0 [3573.0–3911.0] µs | 220.0 [248.0–250.0] µs | 825.6 µs | 23.2 µs | 3.8× (VM faster) |
+| scaled-matmul (n=16, 5 calls) | matmul: 2/5 VERIFIED (2 elided), 3 kept at runtime | 6726.0 [6922.0–7070.0] µs | 544.0 [612.0–619.0] µs | 1849.8 µs | 12.5 µs | 3.4× (VM faster) |
+| scaled-softmax (n=256, 5 calls) | softmax: 1/3 VERIFIED (1 elided), 2 kept at runtime | 955.0 [1089.0–1129.0] µs | 138.0 [141.0–143.0] µs | 317.5 µs | 18.0 µs | 2.3× (VM faster) |
+| scaled-sumsq (n=256, 50 calls) | sq: unchecked (no contracts); sumsq: 1/2 VERIFIED (1 elided), 1 kept at runtime | 4365.0 [4572.0–4716.0] µs | 260.0 [266.0–296.0] µs | — | — | — |
+| scaled-fib (fib(20), 5 calls) | fib: unchecked (no contracts) | 22181.0 [22816.0–25601.0] µs | 1447.0 [1517.0–1692.0] µs | — | — | — |
 
 ### Example drivers as shipped (toy sizes)
 
 | kernel | verification | Helix evaluator | Helix VM | VM speedup over evaluator |
 |---|---|---|---|---|
-| dot.hx | dot: 2/2 VERIFIED (1 elided), 1 kept at runtime | 1.0 [2.0–2.0] µs | 0.0 [1.0–1.0] µs | — |
-| matmul.hx | matmul: 4/5 VERIFIED (3 elided), 2 kept at runtime | 5.0 [6.0–7.0] µs | 1.0 [2.0–2.0] µs | 5.00× |
-| softmax.hx | softmax: 1/3 VERIFIED (1 elided), 2 kept at runtime | 5.0 [6.0–7.0] µs | 2.0 [2.0–3.0] µs | 2.50× |
+| dot.hx | dot: VERIFIED 2/2 (elided) | 2.0 [3.0–4.0] µs | 0.0 [1.0–2.0] µs | — |
+| matmul.hx | matmul: 4/5 VERIFIED (4 elided), 1 kept at runtime | 9.0 [10.0–11.0] µs | 3.0 [3.0–4.0] µs | 3.00× |
+| softmax.hx | softmax: 1/3 VERIFIED (1 elided), 2 kept at runtime | 9.0 [10.0–11.0] µs | 4.0 [4.0–5.0] µs | 2.25× |
 
 ### Contract overhead, isolated (default compile: VERIFIED clauses elided by the Z3 discharge; CHECKED/UNSUPPORTED kept at runtime; compared against the same binary with clauses stripped from the AST)
 
 | kernel | verification | evaluator with / without | VM with / without | overhead evaluator | overhead VM |
 |---|---|---|---|---|---|
-| dot.hx | dot: 2/2 VERIFIED (1 elided), 1 kept at runtime | 3.0 / 1.0 µs | 1.0 / 0.0 µs | +200% | — |
-| matmul.hx | matmul: 4/5 VERIFIED (3 elided), 2 kept at runtime | 9.0 / 5.0 µs | 3.0 / 1.0 µs | +80% | +200% |
-| softmax.hx | softmax: 1/3 VERIFIED (1 elided), 2 kept at runtime | 12.0 / 5.0 µs | 9.0 / 2.0 µs | +140% | +350% |
-| scaled-dot (n=256, 50 calls) | dot: 2/2 VERIFIED (1 elided), 1 kept at runtime | 2745.0 / 1929.0 µs | 926.0 / 130.0 µs | +42% | +612% |
-| scaled-dot-bounds (n=256, 50 calls) | dot: VERIFIED 1/1 (elided) | 1966.0 / 1948.0 µs | 124.0 / 129.0 µs | +1% | within noise |
-| scaled-matmul (n=16, 5 calls) | matmul: 2/5 VERIFIED (2 elided), 3 kept at runtime | 6029.0 / 4022.0 µs | 1980.0 / 320.0 µs | +50% | +519% |
+| dot.hx | dot: VERIFIED 2/2 (elided) | 3.0 / 2.0 µs | 0.0 / 0.0 µs | +50% | — |
+| matmul.hx | matmul: 4/5 VERIFIED (4 elided), 1 kept at runtime | 15.0 / 9.0 µs | 5.0 / 3.0 µs | +67% | +67% |
+| softmax.hx | softmax: 1/3 VERIFIED (1 elided), 2 kept at runtime | 21.0 / 9.0 µs | 15.0 / 4.0 µs | +133% | +275% |
+| scaled-dot (n=256, 50 calls) | dot: VERIFIED 2/2 (elided) | 2425.0 / 2657.0 µs | 211.0 / 221.0 µs | within noise | within noise |
+| scaled-dot-bounds (n=256, 50 calls) | dot: VERIFIED 1/1 (elided) | 2275.0 / 3298.0 µs | 133.0 / 220.0 µs | within noise | within noise |
+| scaled-matmul (n=16, 5 calls) | matmul: 2/5 VERIFIED (2 elided), 3 kept at runtime | 10175.0 / 6726.0 µs | 3244.0 / 544.0 µs | +51% | +496% |
 | scaled-softmax (n=256, 5 calls) | softmax: 1/3 VERIFIED (1 elided), 2 kept at runtime | (not runnable within the 50M step budget at this size) | — | — | — |
-| scaled-sumsq (n=256, 50 calls) | sq: unchecked (no contracts); sumsq: 1/2 VERIFIED (1 elided), 1 kept at runtime | 2676.0 / 2610.0 µs | 178.0 / 152.0 µs | +3% | +17% |
-| scaled-fib (fib(20), 5 calls) | fib: unchecked (no contracts) | 13230.0 / 13212.0 µs | 871.0 / 860.0 µs | +0% | +1% |
+| scaled-sumsq (n=256, 50 calls) | sq: unchecked (no contracts); sumsq: 1/2 VERIFIED (1 elided), 1 kept at runtime | 4428.0 / 4365.0 µs | 300.0 / 260.0 µs | +1% | +15% |
+| scaled-fib (fib(20), 5 calls) | fib: unchecked (no contracts) | 21952.0 / 22181.0 µs | 1461.0 / 1447.0 µs | within noise | +1% |
 
 _Methodology: CPU time (user+system of the benchmarking process) on `Mac`, **release build** (`cargo build --release`), 10 warmup runs then 40 timed runs per cell; the headline is the minimum of the timed runs (contention only adds time, so the minimum is the cleanest estimate on a shared machine) and the bracketed range is the interquartile range of the same runs; each cell is measured in 3 rounds with the Helix cells and the CPython transcription interleaved in every round, and the reported number is the minimum across rounds of the per-round minimum (so the VM-vs-CPython ratio comes from measurements close in time); `cargo bench` (criterion) cross-checks the same cells. Contract overhead is measured on identical binaries with contract clauses stripped from the AST — kernel bodies are untouched; the contracted cells are compiled the default way, with every VERIFIED clause elided by the same-compile Z3 discharge and every CHECKED/UNSUPPORTED clause checked at runtime. CPython columns come from `benchmarks/python/*.py` transcriptions: same kernel body, same input construction, same driver loop, timed with `timeit`; they measure the same algorithm, not a tuned alternative. NumPy columns time the same math at the same sizes with vectorized kernels whose summation order differs; `numpy_bench.py` cross-checks every NumPy result against the transcription before timing. Timings are CPU time rather than wall time: CPU time is stable under concurrent load where wall time is not, and on a quiet machine the two agree for these compute-bound kernels. The before/after tables in the two optimization-pass sections below were measured with the binaries interleaved in one session (median of three pairs) so machine-load drift cancels. The design study's stage-2 milestone target of VM ≥10× over the tree-walker is **not met** by these numbers; the measured speedups and the honest gaps are published rather than tuned._
 
