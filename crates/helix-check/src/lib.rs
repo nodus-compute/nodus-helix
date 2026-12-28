@@ -66,17 +66,38 @@ impl DischargeStatus {
     }
 }
 
+/// Whether a clause's runtime evaluation is total: it cannot raise
+/// (i64 overflow, index-out-of-bounds, empty maxof, division by zero,
+/// partial builtins, invalid old()/result use). Proved by the totality
+/// check (T1), not assumed from syntax.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Totality {
+    Total,
+    NotTotal { reason: String },
+}
+
+impl Totality {
+    pub fn is_total(&self) -> bool {
+        matches!(self, Totality::Total)
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Totality::Total => None,
+            Totality::NotTotal { reason } => Some(reason),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ClauseReport {
     pub clause: ClauseKind,
     pub ordinal: usize,
     pub expr_text: String,
     pub status: DischargeStatus,
-    /// Whether the clause's runtime evaluation is total (cannot raise
-    /// overflow, index-out-of-bounds, empty maxof, domain or type errors).
-    /// Only VERIFIED clauses that are also total have their runtime check
-    /// elided: eliding a non-total clause would also remove the error its
-    /// evaluation can raise, changing semantics.
+    /// Whether the clause's runtime evaluation is total (cannot raise).
+    pub totality: Totality,
+    /// Whether the clause's runtime check is elided: VERIFIED and total.
     pub elidable: bool,
 }
 
@@ -138,6 +159,10 @@ impl CheckReport {
                 );
                 if let Some(d) = c.status.detail() {
                     let _ = write!(out, "  ({d})");
+                } else if matches!(c.status, DischargeStatus::Verified) && !c.elidable {
+                    if let Some(r) = c.totality.reason() {
+                        let _ = write!(out, "  (kept at runtime: {r})");
+                    }
                 }
                 let _ = writeln!(out, "  [line {line}]");
             }
@@ -608,6 +633,23 @@ struct Exit<'c> {
     result: Option<Term<'c>>,
 }
 
+/// One counted accumulator loop recorded by the body walk: the canonical
+/// summand key, the uninterpreted sum function, its sort, and the loop's
+/// index range [start, bound).
+#[derive(Clone)]
+struct SumEntry<'c> {
+    key: String,
+    decl: Rc<z3::FuncDecl<'c>>,
+    sort: Sort,
+    start: ZInt<'c>,
+    bound: ZInt<'c>,
+    /// Runtime type of the body loop's accumulator initial value (Int or
+    /// Float): the clause's `sum` accumulator is int until a float summand
+    /// appears, so a body-backed sum is total only when the accumulator
+    /// types agree or the summand is float.
+    acc_ty: RTy,
+}
+
 #[derive(Clone)]
 struct Session<'c> {
     ctx: &'c Context,
@@ -621,9 +663,8 @@ struct Session<'c> {
     forks: u32,
     steps: u32,
     terminated: bool,
-    /// Partial-sum encodings registered by counted accumulator loops:
-    /// (canonical summand key, uninterpreted sum function, its sort).
-    sums: Vec<(String, Rc<z3::FuncDecl<'c>>, Sort)>,
+    /// Partial-sum encodings registered by counted accumulator loops.
+    sums: Vec<SumEntry<'c>>,
     /// Inferred sorts, used to havoc loop-introduced names that are not
     /// visible before the loop.
     sorts: HashMap<String, Sort>,
@@ -985,14 +1026,9 @@ impl<'c> Session<'c> {
                 Term::Int(i) => format!("{i}"),
                 _ => return Err(Unsup("'sum' body must be numeric".into())),
             };
-            if let Some((_, decl, sort)) = self
-                .sums
-                .iter()
-                .find(|(k, _, _)| *k == key)
-                .map(|(_, d, s)| ((), d.clone(), *s))
-            {
-                let applied = decl.apply(&[&hi_t as &dyn z3::ast::Ast]);
-                return Ok(match sort {
+            if let Some(entry) = self.sums.iter().find(|s| s.key == key) {
+                let applied = entry.decl.apply(&[&hi_t as &dyn z3::ast::Ast]);
+                return Ok(match entry.sort {
                     Sort::Real => Term::Real(applied.as_real().unwrap()),
                     _ => Term::Int(applied.as_int().unwrap()),
                 });
@@ -1466,7 +1502,7 @@ impl<'c> Session<'c> {
                 .insert(v.clone(), Term::Int(ZInt::add(self.ctx, &[&start_t, &trip])));
 
             if let Some((acc, g)) = detect_accumulator(body, &v) {
-                self.encode_accumulator(&acc, g, &v, &trip, &start_t)?;
+                self.encode_accumulator(&acc, g, &v, &trip, &start_t, &bound_t)?;
             } else {
                 for name in &mutated {
                     if *name == v {
@@ -1504,7 +1540,8 @@ impl<'c> Session<'c> {
         g: &Expr,
         v: &str,
         trip: &ZInt<'c>,
-        _start: &ZInt<'c>,
+        start: &ZInt<'c>,
+        bound: &ZInt<'c>,
     ) -> TResult<()> {
         let acc0 = match self.lookup(acc)? {
             Term::Real(r) => EitherReal(r.clone()),
@@ -1557,7 +1594,18 @@ impl<'c> Session<'c> {
         // construction, and a matching `sum(i, 0, n, g(i))` clause maps to
         // the same Σ, so the obligation is an identity in Σ and holds for
         // every interpretation of it — in particular the true one.
-        self.sums.push((key, decl.clone(), sort));
+        let acc_ty = match sort {
+            Sort::Real => RTy::Float,
+            _ => RTy::Int,
+        };
+        self.sums.push(SumEntry {
+            key,
+            decl: decl.clone(),
+            sort,
+            start: start.clone(),
+            bound: bound.clone(),
+            acc_ty,
+        });
 
         // Post-loop state: acc = acc0 + Σ(trip); v = start + trip.
         let total = decl.apply(&[trip as &dyn z3::ast::Ast]);
@@ -2481,13 +2529,47 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
         ensures: Vec<(usize, DischargeStatus)>,
         requires_sat: Option<bool>,
         sorts: HashMap<String, Sort>,
+        req_totality: Vec<Totality>,
+        ens_totality: Vec<Totality>,
     }
+
+    let defined: HashSet<String> = funcs.iter().map(|f| f.name.clone()).collect();
+    let sites = collect_call_sites(program, &defined);
+    let float_lists = module_float_lists(program);
 
     let mut analyses: Vec<FnAnalysis> = Vec::new();
     for func in &funcs {
         let sorts = infer_sorts(func);
+        let float_params = float_list_params(func, &sites, &float_lists);
         let mut session = Session::new(&ctx, &func.params, &[], &sorts);
         let requires = translate_requires(&mut session, func);
+        let entry_map = session.entry.clone();
+
+        // Totality of each requires clause: evaluated at entry, assuming the
+        // earlier requires clauses (checked in source order).
+        let req_clauses: Vec<&helix_core::ast::ContractClause> = func
+            .contracts
+            .iter()
+            .filter(|c| c.kind == ClauseKind::Requires)
+            .collect();
+        let mut req_totality = Vec::new();
+        {
+            let mut assumes: Vec<ZBool> = Vec::new();
+            for (k, c) in req_clauses.iter().enumerate() {
+                let tot = check_requires_totality(
+                    &ctx,
+                    c,
+                    &assumes,
+                    &entry_map,
+                    &sorts,
+                    &float_params,
+                );
+                req_totality.push(tot);
+                if let Some(Ok(b)) = requires.get(k).map(|(_, r)| r.as_ref()) {
+                    assumes.push(b.clone());
+                }
+            }
+        }
 
         let requires_sat: Option<bool> = {
             let all: Option<Vec<ZBool>> = requires
@@ -2515,15 +2597,25 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
             .filter_map(|(_, r)| r.as_ref().ok().cloned())
             .collect();
         let mut ensures = Vec::new();
+        let mut ens_totality = Vec::new();
         for (k, c) in func
             .contracts
             .iter()
             .filter(|c| c.kind == ClauseKind::Ensures)
             .enumerate()
         {
-            let entry_map = session.entry.clone();
             let st = discharge_ensures_clause(&ctx, func, &mut session, &entry_map, &assumes, &c.expr);
             ensures.push((k + 1, st));
+            let tot = check_ensures_totality(
+                &ctx,
+                func,
+                c,
+                &assumes,
+                &entry_map,
+                &sorts,
+                &float_params,
+            );
+            ens_totality.push(tot);
         }
 
         analyses.push(FnAnalysis {
@@ -2531,12 +2623,12 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
             ensures,
             requires_sat,
             sorts,
+            req_totality,
+            ens_totality,
         });
     }
 
     // Call sites.
-    let defined: HashSet<String> = funcs.iter().map(|f| f.name.clone()).collect();
-    let sites = collect_call_sites(program, &defined);
     let (module_state, module_facts) = build_module_state(&ctx, program);
     let fn_by_name: HashMap<&str, &FunctionDef> = funcs
         .iter()
@@ -2673,13 +2765,20 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
             };
             summary.count(&status);
             let span = c.expr_span;
-            let elidable = matches!(status, DischargeStatus::Verified)
-                && clause_is_total(a.func, c, &a.sorts);
+            let totality = a
+                .req_totality
+                .get(idx)
+                .cloned()
+                .unwrap_or(Totality::NotTotal {
+                    reason: "totality not checked".into(),
+                });
+            let elidable = matches!(status, DischargeStatus::Verified) && totality.is_total();
             clauses.push(ClauseReport {
                 clause: ClauseKind::Requires,
                 ordinal,
                 expr_text: src[span.start..span.end].to_string(),
                 status,
+                totality,
                 elidable,
             });
         }
@@ -2693,13 +2792,20 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
             let status = a.ensures[k].1.clone();
             summary.count(&status);
             let span = c.expr_span;
-            let elidable = matches!(status, DischargeStatus::Verified)
-                && clause_is_total(a.func, c, &a.sorts);
+            let totality = a
+                .ens_totality
+                .get(k)
+                .cloned()
+                .unwrap_or(Totality::NotTotal {
+                    reason: "totality not checked".into(),
+                });
+            let elidable = matches!(status, DischargeStatus::Verified) && totality.is_total();
             clauses.push(ClauseReport {
                 clause: ClauseKind::Ensures,
                 ordinal: k + 1,
                 expr_text: src[span.start..span.end].to_string(),
                 status,
+                totality,
                 elidable,
             });
         }
@@ -2890,113 +2996,762 @@ pub fn render_compile_log(report: &CheckReport, src: &str, plan: &VerifiedClause
     out
 }
 
-/// Whether the clause's runtime evaluation is total: it cannot raise
-/// (overflow, index-out-of-bounds, empty maxof, domain or type errors,
-/// invalid old()/result use). Only total clauses are elided; a VERIFIED
-/// non-total clause keeps its runtime check because eliding it would also
-/// remove the error its evaluation can raise.
-fn clause_is_total(
-    _func: &FunctionDef,
-    clause: &helix_core::ast::ContractClause,
-    sorts: &HashMap<String, Sort>,
-) -> bool {
-    expr_is_total(&clause.expr, clause.kind == ClauseKind::Ensures, sorts)
+// ---------------------------------------------------------------------------
+// Totality proofs (T1): the clause's runtime evaluation cannot raise
+// ---------------------------------------------------------------------------
+
+/// Runtime type of an expression, as far as the totality check can tell.
+/// `Unknown` covers values whose runtime type the SMT model does not pin
+/// (list elements: a NumList is modeled as Real, but the elements may be
+/// ints at runtime, so arithmetic on them carries an overflow obligation).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RTy {
+    Int,
+    Float,
+    Bool,
+    List,
+    Unknown,
 }
 
-fn expr_is_total(e: &Expr, ensures: bool, sorts: &HashMap<String, Sort>) -> bool {
+/// Module-level list kinds inferred from the module's own assignments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListKind {
+    FloatList,
+    FloatMatrix,
+}
+
+fn is_float_expr(e: &Expr, kinds: &HashMap<String, ListKind>) -> bool {
+    match e {
+        Expr::Float { .. } => true,
+        Expr::Binary { op, left, right, .. } => match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::FloorDiv | BinOp::Mod => {
+                is_float_expr(left, kinds) || is_float_expr(right, kinds)
+            }
+            _ => false,
+        },
+        Expr::Unary { op: UnOp::Neg, expr, .. } => is_float_expr(expr, kinds),
+        Expr::Call { name, .. } => matches!(name.as_str(), "exp" | "log" | "sqrt"),
+        _ => false,
+    }
+}
+
+fn infer_list_kind(e: &Expr, kinds: &HashMap<String, ListKind>) -> Option<ListKind> {
+    match e {
+        Expr::Binary { op: BinOp::Mul, left, right, .. } => {
+            for side in [left.as_ref(), right.as_ref()] {
+                if let Expr::List { items, .. } = side {
+                    if items.len() == 1 && is_float_expr(&items[0], kinds) {
+                        return Some(ListKind::FloatList);
+                    }
+                }
+            }
+            None
+        }
+        Expr::List { items, .. } => {
+            if items.is_empty() {
+                return None;
+            }
+            if items.iter().all(|i| is_float_expr(i, kinds)) {
+                return Some(ListKind::FloatList);
+            }
+            if items.iter().all(|i| {
+                matches!(i, Expr::Name { name, .. } if kinds.get(name) == Some(&ListKind::FloatList))
+            }) {
+                return Some(ListKind::FloatMatrix);
+            }
+            None
+        }
+        Expr::Binary { op: BinOp::Add, left, right, .. } => {
+            let lk = match left.as_ref() {
+                Expr::Name { name, .. } => kinds.get(name).copied(),
+                _ => None,
+            };
+            let rk = match right.as_ref() {
+                Expr::List { items, .. } if items.len() == 1 => match &items[0] {
+                    Expr::Name { name, .. } => kinds.get(name).copied(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match (lk, rk) {
+                (Some(ListKind::FloatMatrix), Some(ListKind::FloatList)) => {
+                    Some(ListKind::FloatMatrix)
+                }
+                (None, Some(ListKind::FloatList)) => Some(ListKind::FloatMatrix),
+                (Some(ListKind::FloatList), Some(ListKind::FloatList)) => {
+                    Some(ListKind::FloatList)
+                }
+                _ => None,
+            }
+        }
+        Expr::Name { name, .. } => kinds.get(name).copied(),
+        _ => None,
+    }
+}
+
+/// Module-level names that hold float lists / float matrices, inferred from
+/// the module's own assignments (a fixpoint over the top-level statements).
+fn module_float_lists(program: &Program) -> HashMap<String, ListKind> {
+    let mut kinds: HashMap<String, ListKind> = HashMap::new();
+    for _ in 0..8 {
+        let mut changed = false;
+        for item in &program.items {
+            match item {
+                Stmt::Assign { target, value, .. } => {
+                    let k = infer_list_kind(value, &kinds);
+                    match k {
+                        Some(k) => {
+                            if kinds.get(target) != Some(&k) {
+                                kinds.insert(target.clone(), k);
+                                changed = true;
+                            }
+                        }
+                        None => {
+                            if kinds.remove(target).is_some() {
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Stmt::IndexAssign { obj, value, .. } => {
+                    if let Expr::Name { name, .. } = obj {
+                        if kinds.get(name) == Some(&ListKind::FloatList)
+                            && !is_float_expr(value, &kinds)
+                        {
+                            kinds.remove(name);
+                            changed = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    kinds
+}
+
+/// Parameters that are float lists / float matrices at every call site in
+/// the module (the module is the whole program: no imports). A parameter
+/// with no call sites, or with any call site whose argument is not a
+/// float list, stays unknown.
+fn float_list_params(
+    func: &FunctionDef,
+    sites: &[CallSite],
+    kinds: &HashMap<String, ListKind>,
+) -> HashMap<String, ListKind> {
+    let mut out = HashMap::new();
+    for (pi, p) in func.params.iter().enumerate() {
+        let mut any = false;
+        let mut kind: Option<ListKind> = None;
+        let mut all = true;
+        for site in sites.iter().filter(|s| s.callee == func.name) {
+            any = true;
+            let arg = match site.args.get(pi) {
+                Some(a) => a,
+                None => {
+                    all = false;
+                    break;
+                }
+            };
+            let k = match site.context {
+                CallContext::Module => infer_list_kind(arg, kinds),
+                CallContext::Fn(_) => None,
+            };
+            match (kind, k) {
+                (None, Some(k)) => kind = Some(k),
+                (Some(a), Some(b)) if a == b => {}
+                _ => {
+                    all = false;
+                    break;
+                }
+            }
+        }
+        if any && all {
+            if let Some(k) = kind {
+                out.insert(p.clone(), k);
+            }
+        }
+    }
+    out
+}
+
+fn runtime_ty(
+    e: &Expr,
+    sorts: &HashMap<String, Sort>,
+    float_params: &HashMap<String, ListKind>,
+) -> RTy {
+    match e {
+        Expr::Int { .. } | Expr::Bool { .. } => RTy::Int,
+        Expr::Float { .. } => RTy::Float,
+        Expr::Str { .. } => RTy::List,
+        Expr::None_ { .. } => RTy::Unknown,
+        Expr::Name { name, .. } => match sorts.get(name) {
+            Some(Sort::Int) => RTy::Int,
+            Some(Sort::Real) => RTy::Float,
+            Some(Sort::Bool) => RTy::Bool,
+            Some(Sort::NumList) | Some(Sort::MatList) => RTy::List,
+            None => RTy::Unknown,
+        },
+        Expr::Old { name, .. } => match sorts.get(name) {
+            Some(Sort::Int) => RTy::Int,
+            Some(Sort::Real) => RTy::Float,
+            Some(Sort::Bool) => RTy::Bool,
+            Some(Sort::NumList) | Some(Sort::MatList) => RTy::List,
+            None => RTy::Unknown,
+        },
+        Expr::List { .. } | Expr::ListComp { .. } => RTy::List,
+        Expr::Unary { op, expr, .. } => match op {
+            UnOp::Not => RTy::Bool,
+            UnOp::Neg => runtime_ty(expr, sorts, float_params),
+        },
+        Expr::Binary { op, left, right, .. } => match op {
+            BinOp::And
+            | BinOp::Or
+            | BinOp::Implies
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge => RTy::Bool,
+            BinOp::Div => RTy::Float,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => {
+                let l = runtime_ty(left, sorts, float_params);
+                let r = runtime_ty(right, sorts, float_params);
+                if l == RTy::Float || r == RTy::Float {
+                    RTy::Float
+                } else if matches!(l, RTy::Int | RTy::Bool) && matches!(r, RTy::Int | RTy::Bool) {
+                    RTy::Int
+                } else {
+                    RTy::Unknown
+                }
+            }
+        },
+        Expr::Call { name, args, .. } => match name.as_str() {
+            "len" => RTy::Int,
+            "min" | "max" | "abs" => args
+                .first()
+                .map(|a| runtime_ty(a, sorts, float_params))
+                .unwrap_or(RTy::Unknown),
+            "exp" | "log" | "sqrt" => RTy::Float,
+            _ => RTy::Unknown,
+        },
+        Expr::Index { obj, .. } => match obj.as_ref() {
+            Expr::Name { name, .. } | Expr::Old { name, .. } => match float_params.get(name) {
+                Some(ListKind::FloatList) => RTy::Float,
+                Some(ListKind::FloatMatrix) => RTy::List,
+                None => RTy::Unknown,
+            },
+            Expr::Index { obj: inner, .. } => match inner.as_ref() {
+                Expr::Name { name, .. } => match float_params.get(name) {
+                    Some(ListKind::FloatMatrix) => RTy::Float,
+                    _ => RTy::Unknown,
+                },
+                _ => RTy::Unknown,
+            },
+            _ => RTy::Unknown,
+        },
+        Expr::Forall { .. } => RTy::Bool,
+        Expr::Sum { body, .. } | Expr::MaxOf { body, .. } => {
+            runtime_ty(body, sorts, float_params)
+        }
+    }
+}
+
+fn prove<'c>(session: &Session<'c>, extra: &[ZBool<'c>], goal: &ZBool<'c>) -> bool {
+    let solver = make_solver(session.ctx);
+    for f in &session.facts {
+        solver.assert(f);
+    }
+    for p in &session.path {
+        solver.assert(p);
+    }
+    for e in extra {
+        solver.assert(e);
+    }
+    solver.assert(&goal.not());
+    matches!(solver.check(), SatResult::Unsat)
+}
+
+fn add_i64_bounds<'c>(session: &mut Session<'c>, terms: Vec<Term<'c>>) {
+    let ctx = session.ctx;
+    let lo = int_const(ctx, i64::MIN);
+    let hi = int_const(ctx, i64::MAX);
+    let zero = int_const(ctx, 0);
+    for t in terms {
+        match t {
+            Term::Int(i) => {
+                session.facts.push(lo.le(&i));
+                session.facts.push(i.le(&hi));
+            }
+            Term::NumList { len, .. } | Term::MatList { len, .. } => {
+                session.facts.push(zero.le(&len));
+                session.facts.push(len.le(&hi));
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Overflow obligation for one integer (or possibly-integer) arithmetic
+/// operation: the mathematical result must fit in i64. Float operands are
+/// handled by the caller (float arithmetic never raises).
+fn arith_overflow_ok<'c>(
+    session: &Session<'c>,
+    extra: &[ZBool<'c>],
+    op: BinOp,
+    l: &Term<'c>,
+    r: &Term<'c>,
+) -> bool {
+    let ctx = session.ctx;
+    let lo_i = int_const(ctx, i64::MIN);
+    let hi_i = int_const(ctx, i64::MAX);
+    match (l, r) {
+        (Term::Int(a), Term::Int(b)) => {
+            let res = match op {
+                BinOp::Add => ZInt::add(ctx, &[a, b]),
+                BinOp::Sub => ZInt::sub(ctx, &[a, b]),
+                _ => ZInt::mul(ctx, &[a, b]),
+            };
+            let ok = ZBool::and(ctx, &[&lo_i.le(&res), &res.le(&hi_i)]);
+            prove(session, extra, &ok)
+        }
+        _ => {
+            let to_r = |t: &Term<'c>| -> Option<ZReal<'c>> {
+                match t {
+                    Term::Int(i) => Some(ZReal::from_int(i)),
+                    Term::Real(r) => Some(r.clone()),
+                    _ => None,
+                }
+            };
+            let (Some(a), Some(b)) = (to_r(l), to_r(r)) else {
+                return false;
+            };
+            let res = match op {
+                BinOp::Add => ZReal::add(ctx, &[&a, &b]),
+                BinOp::Sub => ZReal::sub(ctx, &[&a, &b]),
+                _ => ZReal::mul(ctx, &[&a, &b]),
+            };
+            let lo = ZReal::from_int(&lo_i);
+            let hi = ZReal::from_int(&hi_i);
+            let ok = ZBool::and(ctx, &[&lo.le(&res), &res.le(&hi)]);
+            prove(session, extra, &ok)
+        }
+    }
+}
+
+fn op_sym(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::FloorDiv => "//",
+        BinOp::Mod => "%",
+        _ => "?",
+    }
+}
+
+/// Prove that evaluating `e` cannot raise, under the session's facts, path
+/// conditions and `extra` assumptions (short-circuit conditions, binder
+/// ranges). Returns the first unproven obligation as the reason.
+fn total_expr<'c>(
+    session: &mut Session<'c>,
+    e: &Expr,
+    extra: &mut Vec<ZBool<'c>>,
+    sums: &[SumEntry<'c>],
+    ensures: bool,
+    sorts: &HashMap<String, Sort>,
+    float_params: &HashMap<String, ListKind>,
+) -> Result<(), String> {
+    let ctx = session.ctx;
     match e {
         Expr::Int { .. }
         | Expr::Float { .. }
         | Expr::Bool { .. }
         | Expr::Str { .. }
-        | Expr::None_ { .. } => true,
-        Expr::Name { name, .. } => !(name == "result" && !ensures),
-        Expr::Old { .. } => ensures,
-        Expr::List { items, .. } => items.iter().all(|i| expr_is_total(i, ensures, sorts)),
+        | Expr::None_ { .. } => Ok(()),
+        Expr::Name { name, .. } => {
+            if name == "result" && !ensures {
+                return Err("'result' is only available in ensures clauses".into());
+            }
+            session.lookup(name).map(|_| ()).map_err(|e| e.0)
+        }
+        Expr::Old { .. } => {
+            if ensures {
+                Ok(())
+            } else {
+                Err("old() is only available in ensures clauses".into())
+            }
+        }
+        Expr::List { items, .. } => {
+            for i in items {
+                total_expr(session, i, extra, sums, ensures, sorts, float_params)?;
+            }
+            Ok(())
+        }
         Expr::Unary { op, expr, .. } => {
-            if !expr_is_total(expr, ensures, sorts) {
-                return false;
-            }
+            total_expr(session, expr, extra, sums, ensures, sorts, float_params)?;
             match op {
-                UnOp::Not => true,
-                UnOp::Neg => matches!(expr_sort(expr, sorts), Some(Sort::Real)),
-            }
-        }
-        Expr::Binary { op, left, right, .. } => {
-            if !expr_is_total(left, ensures, sorts) || !expr_is_total(right, ensures, sorts) {
-                return false;
-            }
-            match op {
-                BinOp::And | BinOp::Or | BinOp::Implies => true,
-                BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => true,
-                BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                    matches!(expr_sort(left, sorts), Some(Sort::Real))
-                        && matches!(expr_sort(right, sorts), Some(Sort::Real))
+                UnOp::Not => Ok(()),
+                UnOp::Neg => {
+                    if runtime_ty(expr, sorts, float_params) == RTy::Float {
+                        return Ok(());
+                    }
+                    let t = session.translate(expr).map_err(|e| e.0)?;
+                    match t {
+                        Term::Real(_) => Ok(()),
+                        Term::Int(i) => {
+                            let min = int_const(ctx, i64::MIN);
+                            let goal = i._eq(&min).not();
+                            if prove(session, extra, &goal) {
+                                Ok(())
+                            } else {
+                                Err("integer negation can overflow (operand may be i64::MIN)"
+                                    .into())
+                            }
+                        }
+                        _ => Err("unary '-' on a non-number".into()),
+                    }
                 }
-                BinOp::Div | BinOp::FloorDiv | BinOp::Mod => false,
             }
         }
+        Expr::Binary { op, left, right, .. } => match op {
+            BinOp::And | BinOp::Or | BinOp::Implies => {
+                total_expr(session, left, extra, sums, ensures, sorts, float_params)?;
+                let l = session
+                    .translate(left)
+                    .map_err(|e| e.0)
+                    .and_then(|t| to_bool(&t).map_err(|e| e.0))?;
+                let assumption = match op {
+                    BinOp::Or => l.not(),
+                    _ => l,
+                };
+                extra.push(assumption);
+                let r = total_expr(session, right, extra, sums, ensures, sorts, float_params);
+                extra.pop();
+                r
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                total_expr(session, left, extra, sums, ensures, sorts, float_params)?;
+                total_expr(session, right, extra, sums, ensures, sorts, float_params)?;
+                let l = session.translate(left).map_err(|e| e.0)?;
+                let r = session.translate(right).map_err(|e| e.0)?;
+                let scalar =
+                    |t: &Term| matches!(t, Term::Int(_) | Term::Real(_) | Term::Bool(_));
+                if scalar(&l) && scalar(&r) {
+                    Ok(())
+                } else {
+                    Err("comparison of non-scalar values".into())
+                }
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul => {
+                total_expr(session, left, extra, sums, ensures, sorts, float_params)?;
+                total_expr(session, right, extra, sums, ensures, sorts, float_params)?;
+                let lt = runtime_ty(left, sorts, float_params);
+                let rt = runtime_ty(right, sorts, float_params);
+                if lt == RTy::Float || rt == RTy::Float {
+                    return Ok(());
+                }
+                let l = session.translate(left).map_err(|e| e.0)?;
+                let r = session.translate(right).map_err(|e| e.0)?;
+                if arith_overflow_ok(session, extra, *op, &l, &r) {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "integer overflow possible in clause arithmetic ('{}')",
+                        op_sym(*op)
+                    ))
+                }
+            }
+            BinOp::Div | BinOp::FloorDiv | BinOp::Mod => {
+                total_expr(session, left, extra, sums, ensures, sorts, float_params)?;
+                total_expr(session, right, extra, sums, ensures, sorts, float_params)?;
+                let l = session.translate(left).map_err(|e| e.0)?;
+                let r = session.translate(right).map_err(|e| e.0)?;
+                let nz = match &r {
+                    Term::Int(b) => b._eq(&int_const(ctx, 0)).not(),
+                    Term::Real(b) => b._eq(&real_from_f64(ctx, 0.0)).not(),
+                    _ => return Err("division by a non-number".into()),
+                };
+                if !prove(session, extra, &nz) {
+                    return Err("division by zero possible in clause".into());
+                }
+                let lt = runtime_ty(left, sorts, float_params);
+                let rt = runtime_ty(right, sorts, float_params);
+                if matches!(op, BinOp::FloorDiv | BinOp::Mod)
+                    && lt != RTy::Float
+                    && rt != RTy::Float
+                {
+                    let (Term::Int(a), Term::Int(b)) = (&l, &r) else {
+                        return Err("integer division on non-int terms".into());
+                    };
+                    let min = int_const(ctx, i64::MIN);
+                    let neg1 = int_const(ctx, -1);
+                    let bad = ZBool::and(ctx, &[&a._eq(&min), &b._eq(&neg1)]);
+                    if !prove(session, extra, &bad.not()) {
+                        return Err("integer division overflow possible (i64::MIN // -1)".into());
+                    }
+                }
+                Ok(())
+            }
+        },
         Expr::Call { name, args, .. } => {
-            if !args.iter().all(|a| expr_is_total(a, ensures, sorts)) {
-                return false;
+            for a in args {
+                total_expr(session, a, extra, sums, ensures, sorts, float_params)?;
             }
             match name.as_str() {
-                "len" | "min" | "max" => true,
-                "abs" => matches!(
-                    args.first().and_then(|a| expr_sort(a, sorts)),
-                    Some(Sort::Real)
-                ),
-                _ => false,
+                "len" => match args.first().map(|a| session.translate(a)) {
+                    Some(Ok(Term::NumList { .. })) | Some(Ok(Term::MatList { .. })) => Ok(()),
+                    Some(Ok(_)) => Err("len() of a non-list".into()),
+                    Some(Err(e)) => Err(e.0),
+                    None => Err("len() arity".into()),
+                },
+                "min" | "max" => {
+                    if args.len() != 2 {
+                        return Err("min/max arity".into());
+                    }
+                    let l = session.translate(&args[0]).map_err(|e| e.0)?;
+                    let r = session.translate(&args[1]).map_err(|e| e.0)?;
+                    let scalar =
+                        |t: &Term| matches!(t, Term::Int(_) | Term::Real(_) | Term::Bool(_));
+                    if scalar(&l) && scalar(&r) {
+                        Ok(())
+                    } else {
+                        Err("min/max of non-numbers".into())
+                    }
+                }
+                "abs" => {
+                    if runtime_ty(&args[0], sorts, float_params) == RTy::Float {
+                        return Ok(());
+                    }
+                    let t = session.translate(&args[0]).map_err(|e| e.0)?;
+                    match t {
+                        Term::Real(_) => Ok(()),
+                        Term::Int(i) => {
+                            let min = int_const(ctx, i64::MIN);
+                            if prove(session, extra, &i._eq(&min).not()) {
+                                Ok(())
+                            } else {
+                                Err("abs() can overflow (operand may be i64::MIN)".into())
+                            }
+                        }
+                        _ => Err("abs() of a non-number".into()),
+                    }
+                }
+                "exp" | "log" | "sqrt" => Err(format!(
+                    "'{name}()' can raise (domain/range error); not total"
+                )),
+                other => Err(format!(
+                    "calls to '{other}' are outside the contract fragment"
+                )),
             }
         }
-        Expr::Index { .. } => false,
-        Expr::Forall { .. } | Expr::Sum { .. } | Expr::MaxOf { .. } | Expr::ListComp { .. } => {
-            false
+        Expr::Index { obj, index, .. } => {
+            total_expr(session, obj, extra, sums, ensures, sorts, float_params)?;
+            total_expr(session, index, extra, sums, ensures, sorts, float_params)?;
+            let o = session.translate(obj).map_err(|e| e.0)?;
+            let len = match o {
+                Term::NumList { len, .. } | Term::MatList { len, .. } => len,
+                _ => return Err("indexing a non-list".into()),
+            };
+            let idx = session.translate(index).map_err(|e| e.0)?;
+            let i = to_int(&idx).map_err(|e| e.0)?;
+            let zero = int_const(ctx, 0);
+            let ok = ZBool::and(ctx, &[&zero.le(&i), &i.lt(&len)]);
+            if prove(session, extra, &ok) {
+                Ok(())
+            } else {
+                Err("index may be out of bounds".into())
+            }
         }
+        Expr::Forall { var, lo, hi, body, .. } => {
+            total_expr(session, lo, extra, sums, ensures, sorts, float_params)?;
+            total_expr(session, hi, extra, sums, ensures, sorts, float_params)?;
+            let lo_t = to_int(&session.translate(lo).map_err(|e| e.0)?).map_err(|e| e.0)?;
+            let hi_t = to_int(&session.translate(hi).map_err(|e| e.0)?).map_err(|e| e.0)?;
+            let b = ZInt::new_const(ctx, z3::Symbol::String(session.fresh_name(var)));
+            let range = ZBool::and(ctx, &[&lo_t.le(&b), &b.lt(&hi_t)]);
+            session.binders.push((var.clone(), Term::Int(b)));
+            extra.push(range);
+            let r = total_expr(session, body, extra, sums, ensures, sorts, float_params);
+            extra.pop();
+            session.binders.pop();
+            r
+        }
+        Expr::Sum { var, lo, hi, body, .. } => {
+            total_expr(session, lo, extra, sums, ensures, sorts, float_params)?;
+            total_expr(session, hi, extra, sums, ensures, sorts, float_params)?;
+            let lo_t = to_int(&session.translate(lo).map_err(|e| e.0)?).map_err(|e| e.0)?;
+            let hi_t = to_int(&session.translate(hi).map_err(|e| e.0)?).map_err(|e| e.0)?;
+            if let (Some(lo_v), Some(hi_v)) = (const_int_term(&lo_t), const_int_term(&hi_t)) {
+                if hi_v - lo_v > 512 {
+                    return Err("sum range exceeds the enumeration cap".into());
+                }
+                let mut acc = Term::Int(int_const(ctx, 0));
+                for k in lo_v..hi_v {
+                    session
+                        .binders
+                        .push((var.clone(), Term::Int(int_const(ctx, k))));
+                    let r = total_expr(session, body, extra, sums, ensures, sorts, float_params);
+                    let bt = session.translate(body).ok();
+                    session.binders.pop();
+                    r?;
+                    let Some(bt) = bt else {
+                        return Err("sum body is not translatable".into());
+                    };
+                    if !arith_overflow_ok(session, extra, BinOp::Add, &acc, &bt) {
+                        return Err("sum accumulator can overflow".into());
+                    }
+                    acc = match (&acc, &bt) {
+                        (Term::Int(a), Term::Int(b)) => {
+                            Term::Int(ZInt::add(ctx, &[a, b]))
+                        }
+                        _ => {
+                            let to_r = |t: &Term<'c>| -> Option<ZReal<'c>> {
+                                match t {
+                                    Term::Int(i) => Some(ZReal::from_int(i)),
+                                    Term::Real(r) => Some(r.clone()),
+                                    _ => None,
+                                }
+                            };
+                            match (to_r(&acc), to_r(&bt)) {
+                                (Some(a), Some(b)) => Term::Real(ZReal::add(ctx, &[&a, &b])),
+                                _ => return Err("sum body must be numeric".into()),
+                            }
+                        }
+                    };
+                }
+                return Ok(());
+            }
+            // Symbolic range: total only when it is body-backed (the body's
+            // counted accumulator loop executed the same operations over the
+            // same range) and the accumulator types agree.
+            let canon = ZInt::new_const(ctx, z3::Symbol::String(SUM_BINDER.to_string()));
+            session.binders.push((var.clone(), Term::Int(canon)));
+            let g = session.translate(body);
+            session.binders.pop();
+            let key = match g.map_err(|e| e.0)? {
+                Term::Real(r) => format!("{r}"),
+                Term::Int(i) => format!("{i}"),
+                _ => return Err("sum body must be numeric".into()),
+            };
+            let body_ty = runtime_ty(body, sorts, float_params);
+            if let Some(entry) = sums
+                .iter()
+                .find(|s| s.key == key && s.start == lo_t && s.bound == hi_t)
+            {
+                if body_ty == RTy::Float || entry.acc_ty == RTy::Int {
+                    return Ok(());
+                }
+                return Err(
+                    "sum accumulator may overflow on integer elements (the body's accumulator is float)"
+                        .into(),
+                );
+            }
+            Err("sum over a symbolic range is not provably overflow-free (no matching body accumulator loop over the same range)".into())
+        }
+        Expr::MaxOf { var, lo, hi, body, .. } => {
+            total_expr(session, lo, extra, sums, ensures, sorts, float_params)?;
+            total_expr(session, hi, extra, sums, ensures, sorts, float_params)?;
+            let lo_t = to_int(&session.translate(lo).map_err(|e| e.0)?).map_err(|e| e.0)?;
+            let hi_t = to_int(&session.translate(hi).map_err(|e| e.0)?).map_err(|e| e.0)?;
+            let nonempty = lo_t.lt(&hi_t);
+            if !prove(session, extra, &nonempty) {
+                return Err("maxof() range may be empty".into());
+            }
+            let b = ZInt::new_const(ctx, z3::Symbol::String(session.fresh_name(var)));
+            let range = ZBool::and(ctx, &[&lo_t.le(&b), &b.lt(&hi_t)]);
+            session.binders.push((var.clone(), Term::Int(b)));
+            extra.push(range);
+            let r = total_expr(session, body, extra, sums, ensures, sorts, float_params);
+            extra.pop();
+            session.binders.pop();
+            r
+        }
+        Expr::ListComp { .. } => Err("list comprehension in a clause is not modeled".into()),
     }
 }
 
-/// Best-effort sort of an expression for the totality check; `None` when
-/// unknown (conservatively treated as non-total in arithmetic).
-fn expr_sort(e: &Expr, sorts: &HashMap<String, Sort>) -> Option<Sort> {
-    match e {
-        Expr::Int { .. } => Some(Sort::Int),
-        Expr::Float { .. } => Some(Sort::Real),
-        Expr::Bool { .. } => Some(Sort::Bool),
-        Expr::Name { name, .. } => sorts.get(name).copied(),
-        Expr::Old { name, .. } => sorts.get(name).copied(),
-        Expr::Unary { op, expr, .. } => match op {
-            UnOp::Not => Some(Sort::Bool),
-            UnOp::Neg => expr_sort(expr, sorts),
-        },
-        Expr::Binary { op, left, right, .. } => match op {
-            BinOp::And | BinOp::Or | BinOp::Implies => Some(Sort::Bool),
-            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                Some(Sort::Bool)
-            }
-            BinOp::Div => Some(Sort::Real),
-            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::FloorDiv | BinOp::Mod => {
-                let l = expr_sort(left, sorts);
-                let r = expr_sort(right, sorts);
-                if l == Some(Sort::Real) || r == Some(Sort::Real) {
-                    Some(Sort::Real)
-                } else if l == Some(Sort::Int) && r == Some(Sort::Int) {
-                    Some(Sort::Int)
-                } else {
-                    None
-                }
-            }
-        },
-        Expr::Call { name, args, .. } => match name.as_str() {
-            "len" => Some(Sort::Int),
-            "min" | "max" | "abs" => args.first().and_then(|a| expr_sort(a, sorts)),
-            "exp" | "sqrt" | "log" | "sin" | "cos" => Some(Sort::Real),
-            _ => None,
-        },
-        Expr::Forall { .. } => Some(Sort::Bool),
-        Expr::Sum { .. } => Some(Sort::Real),
-        _ => None,
+fn check_requires_totality<'c>(
+    ctx: &'c Context,
+    clause: &helix_core::ast::ContractClause,
+    assumes: &[ZBool<'c>],
+    entry: &HashMap<String, Term<'c>>,
+    sorts: &HashMap<String, Sort>,
+    float_params: &HashMap<String, ListKind>,
+) -> Totality {
+    let mut session = Session::from_entry(ctx, entry.clone(), sorts.clone());
+    session.state = entry.clone();
+    session.facts = assumes.to_vec();
+    add_i64_bounds(&mut session, entry.values().cloned().collect());
+    let mut extra = Vec::new();
+    match total_expr(&mut session, &clause.expr, &mut extra, &[], false, sorts, float_params) {
+        Ok(()) => Totality::Total,
+        Err(reason) => Totality::NotTotal { reason },
     }
+}
+
+fn check_ensures_totality<'c>(
+    ctx: &'c Context,
+    func: &FunctionDef,
+    clause: &helix_core::ast::ContractClause,
+    assumes: &[ZBool<'c>],
+    entry: &HashMap<String, Term<'c>>,
+    sorts: &HashMap<String, Sort>,
+    float_params: &HashMap<String, ListKind>,
+) -> Totality {
+    let mut walk = Session::from_entry(ctx, entry.clone(), sorts.clone());
+    walk.state = entry.clone();
+    walk.binders.clear();
+    walk.exits.clear();
+    walk.terminated = false;
+    walk.sums.clear();
+    walk.forks = 0;
+    walk.steps = 0;
+    if let Err(e) = walk.exec_block(&func.body) {
+        return Totality::NotTotal {
+            reason: format!(
+                "the body's exit state is outside the SMT fragment ({}), so the clause's totality cannot be proved",
+                e.0
+            ),
+        };
+    }
+    let exits = std::mem::take(&mut walk.exits);
+    if exits.is_empty() {
+        return Totality::NotTotal {
+            reason: "no return statement reachable in the fragment".into(),
+        };
+    }
+    let sums = walk.sums.clone();
+    for exit in &exits {
+        let mut s = Session::from_entry(ctx, entry.clone(), sorts.clone());
+        s.state = exit.state.clone();
+        if let Some(t) = &exit.result {
+            s.state.insert("result".to_string(), t.clone());
+        }
+        s.facts = assumes.to_vec();
+        s.sums = sums.clone();
+        let state_terms: Vec<Term> = s.state.values().cloned().collect();
+        add_i64_bounds(&mut s, state_terms);
+        s.path.push(exit.cond.clone());
+        let mut extra = Vec::new();
+        if let Err(reason) = total_expr(
+            &mut s,
+            &clause.expr,
+            &mut extra,
+            &sums,
+            true,
+            sorts,
+            float_params,
+        ) {
+            return Totality::NotTotal { reason };
+        }
+    }
+    Totality::Total
 }
 
 impl Summary {

@@ -21,10 +21,7 @@ fn function_status_labels() {
     let report = check_program(&program, &src);
     let plan = verified_clauses(&report);
     let statuses = function_statuses(&report, &plan);
-    assert_eq!(
-        statuses.get("dot").unwrap(),
-        "2/2 VERIFIED (1 elided), 1 kept at runtime"
-    );
+    assert_eq!(statuses.get("dot").unwrap(), "VERIFIED 2/2 (elided)");
 
     let src = "def f(n):\n    return n\n\nprint(f(1))\n";
     let program = parse(src);
@@ -54,11 +51,13 @@ fn clause_note_names_the_rung() {
     assert!(note.contains("'f' is 0/1 VERIFIED"), "{note}");
     assert!(note.contains("this clause is CHECKED, kept at runtime"), "{note}");
 
-    let src = example("dot");
-    let program = parse(&src);
-    let report = check_program(&program, &src);
+    // A VERIFIED clause whose evaluation can overflow keeps its runtime
+    // check; the note says so.
+    let src = "@requires(x + 1 > x)\ndef f(x):\n    return x\n\nprint(f(1))\n";
+    let program = parse(src);
+    let report = check_program(&program, src);
     let plan = verified_clauses(&report);
-    let note = clause_note(&report, &plan, "dot", ClauseKind::Ensures, 1).unwrap();
+    let note = clause_note(&report, &plan, "f", ClauseKind::Requires, 1).unwrap();
     assert!(note.contains("this clause is VERIFIED but not total, kept at runtime"), "{note}");
 }
 
@@ -72,10 +71,7 @@ fn dis_header_carries_the_status() {
     let bounds = helix_check::bounds_elision(&bounds_report);
     let statuses = function_statuses(&report, &plan);
     let text = helix_core::disassemble_with_plans(&src, &plan, &bounds, &statuses).unwrap();
-    assert!(
-        text.contains("== fn dot [2/2 VERIFIED (1 elided), 1 kept at runtime]"),
-        "{text}"
-    );
+    assert!(text.contains("== fn dot [VERIFIED 2/2 (elided)]"), "{text}");
 
     let src = "def f(n):\n    return n\n\nprint(f(1))\n";
     let program = parse(src);

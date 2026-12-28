@@ -70,15 +70,22 @@ without a label is treated as L0.
    enforced by tests in this repo; if a test is deleted, the label is
    unaudited. The mutation harness is the canary.
 
-10. **Elision is limited to total clauses.** The solver reasons over
-    mathematical integers and reals; it does not model i64 overflow,
-    out-of-range list indexing, empty `maxof`, or partial builtins. A
-    VERIFIED clause whose runtime evaluation can raise one of those is
-    **not** elided — its runtime check stays, because eliding it would
-    also swallow the error the evaluation raises. Only VERIFIED, total
-    clauses (shape/type conditions over parameters, lengths, and
-    comparisons) lose their runtime checks. The differential corpus is
-    byte-identical with and without the elision plan on both backends.
+10. **Elision requires a totality proof (T1).** A VERIFIED clause is
+    elided only when its runtime evaluation is proved total: every integer
+    arithmetic operation carries an overflow obligation (the mathematical
+    result must fit in i64, matching the VM's error), every index an
+    in-bounds obligation, `maxof` a non-empty range, division a non-zero
+    divisor, and partial builtins (`exp`/`log`/`sqrt`, `abs(i64::MIN)`)
+    are refused. A symbolic `sum` is total only when it is body-backed
+    (matches a counted accumulator loop over the same range) and the
+    accumulator types agree. The proof assumes the SMT sorts: list
+    elements are modeled as `Real` but may be ints at runtime, so
+    arithmetic on them carries an overflow obligation unless every call
+    site in the module passes a float list (a module-level inference; a
+    parameter with no call sites or any non-float call site stays
+    unknown). A runtime value of the wrong sort (e.g. a float equal to an
+    int) is outside the proof. The differential corpus is byte-identical
+    with and without the elision plan on both backends.
 11. **Out-of-range list selects are unconstrained in the SMT model.**
     The checker's array model gives an out-of-range index no value (it is
     unconstrained, so a clause that indexes out of bounds is CHECKED,
