@@ -20,6 +20,18 @@ machine (`run`), then proves, with no `sorry`:
   halts with exactly the evaluator's state.
 * `vm_refines_eval_bounded` — any instruction budget ≥ `lenS s` gives the
   same result (the excess fuel is simply unused).
+* **R1 — bounded loops.** `Stmt.whileLoop c body bound` runs `body` at
+  most `bound` times, checking the condition before each iteration
+  (`evalWhile`). The compiler unrolls the bound: `bound` copies of
+  `cond; jmpIfFalse exit; body`, with the exit offset skipping the body
+  and the remaining unrolled iterations. `compile_exact` proves the
+  loop case by induction on the bound (each iteration consumes
+  `lenB c + 1 + used_body` instructions; the final failing condition
+  consumes `lenB c + 1`), `while_lenS` states the exact budget
+  `bound * (lenB c + 1 + lenS body)`, and `vm_refines_eval_while` is the
+  corollary at that exact budget. `while_witness_eval` /
+  `while_witness_run` are a concrete witness (`while i < 3: x += 1;
+  i += 1` gives `x = 3`).
 
 `MutantCheck.lean` is the differential milestone: the mutant compiler
 `compileEmut` emits `.sub` where the real compiler emits `.add`, and
@@ -34,15 +46,16 @@ Check axiom dependencies (expect only `propext`, `Classical.choice`,
 
 ## Declared scope boundary (read this before citing the theorem)
 
-The machine-checked refinement covers the **loop-free** fragment:
-`skip`, assignment, sequencing, and `if/else` over integer expressions
-and `<`/`=` conditions. **Bounded loops are not machine-checked.** The
-design intent (unroll a bounded `while` to its syntactic bound, or model
-back-edges with a loop-fuel machine) is sketched in the design study, but
-the Lean development above does not include it; the statement
-`vm_refines_eval_bounded` says nothing about programs containing loops.
-Helix's runtime-checked loop bounds are the pragmatic counterpart of this
-gap and are enforced outside this proof.
+The machine-checked refinement covers the **integer fragment with
+bounded loops**: `skip`, assignment, sequencing, `if/else`, and
+`whileLoop` (a `while` with a syntactic trip-count bound) over integer
+expressions and `<`/`=` conditions. The loop proof is by induction on
+the bound over the unrolled compilation; it does not model a back-edge
+machine, and it does not cover loops whose bound is not a static Nat.
+Still outside: floats, lists, builtins, contracts, and the real VM's
+bytecode (the Lean compiler is a model of the fragment, not the VM's
+compiler). Helix's runtime-checked loop bounds remain the pragmatic
+counterpart for the full language.
 
 Build: `lake build` (or `lake env lean Refinement.lean` for a fast
 single-file check).
