@@ -10,7 +10,12 @@ CPython, NumPy, Numba, Codon, Julia (naive loops and broadcast), and Rust.
   `kernel n calls warm` and prints `result elapsed_us` (in-process
   monotonic clock around the `calls` loop, after a warmup call).
 * `helix_nc/` — the Helix programs (`<kernel>_<n>_warm.hx` with 1 call,
-  `<kernel>_<n>_timed.hx` with 1 + calls calls), contract-free bodies.
+  `<kernel>_<n>_timed.hx` with 1 + calls calls), contract-free bodies over
+  lists.
+* `helix_array/` — the same programs over dense `zeros(n)` arrays (D1/D3);
+  the driver's `helix_array` column runs them with the default scalar
+  native path and `helix_array_vec` with `HELIX_SIMD_REASSOC=1` (the
+  vectorized dot loop, opt-in and tolerance-only).
 * `xlang_bench.py` — the driver: builds/uses the binaries, runs the
   matrix, prints µs per kernel call. Tool paths can be overridden with
   `HELIX_BIN`, `PYTHON`, `VENV_PYTHON`, `JULIA`, `CODON_BIN`, `RUST_BIN`.

@@ -88,3 +88,56 @@ fn reassoc_path_is_opt_in_and_tolerance_only() {
     assert!(rel < 1e-12, "reassociated dot differs beyond tolerance: {a} vs {b} (rel {rel:e})");
     let _ = std::fs::remove_file(&prog);
 }
+
+const ARR_DOT: &str = "\
+@requires(len(a) == n and len(b) == n and n >= 0)
+def dot(a, b, n):
+    acc = 0.0
+    i = 0
+    while i < n:
+        acc = acc + a[i] * b[i]
+        i = i + 1
+    return acc
+
+n = 1024
+xs = zeros(n)
+ys = zeros(n)
+i = 0
+while i < n:
+    xs[i] = ((i * 13) % 29) * 0.1 - 1.4
+    ys[i] = ((i * 7) % 23) * 0.07 + 0.3
+    i = i + 1
+print(dot(xs, ys, n))
+";
+
+#[test]
+fn array_dot_vectorized_path_is_opt_in_and_tolerance_only() {
+    let dir = std::env::temp_dir().join(format!("helix-d2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let prog = dir.join("arr_dot.hx");
+    std::fs::write(&prog, ARR_DOT).expect("write");
+    let scalar = helix()
+        .arg("run")
+        .arg("--vm")
+        .arg(&prog)
+        .env_remove("HELIX_SIMD_REASSOC")
+        .output()
+        .expect("scalar");
+    assert!(scalar.status.success());
+    let reassoc = helix()
+        .arg("run")
+        .arg("--vm")
+        .arg(&prog)
+        .env("HELIX_SIMD_REASSOC", "1")
+        .env("HELIX_NATIVE_DEBUG", "1")
+        .output()
+        .expect("reassoc");
+    assert!(reassoc.status.success());
+    let dbg = String::from_utf8_lossy(&reassoc.stderr);
+    assert!(dbg.contains("axpy vectorized loop"), "vectorized path not taken:\n{dbg}");
+    let a: f64 = String::from_utf8_lossy(&scalar.stdout).trim().parse().expect("scalar float");
+    let b: f64 = String::from_utf8_lossy(&reassoc.stdout).trim().parse().expect("reassoc float");
+    let rel = (a - b).abs() / a.abs().max(b.abs()).max(1e-300);
+    assert!(rel < 1e-12, "reassociated array dot differs beyond tolerance: {a} vs {b} (rel {rel:e})");
+    let _ = std::fs::remove_dir_all(&dir);
+}

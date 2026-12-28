@@ -22,7 +22,7 @@ RUST = os.environ.get("RUST_BIN", f"{K}/rust_kernels")
 SIZES = {"dot": [256, 512, 1024], "matmul": [16, 32, 64], "softmax": [256, 512, 1024]}
 
 def calls_for(tool, kernel, n):
-    if tool in ("helix_native", "helix_vm"):
+    if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec"):
         return {("dot", 256): 40000, ("dot", 512): 20000, ("dot", 1024): 10000,
                 ("matmul", 16): 600, ("matmul", 32): 75, ("matmul", 64): 10,
                 ("softmax", 256): 2500, ("softmax", 512): 4000, ("softmax", 1024): 2500}[(kernel, n)]
@@ -53,9 +53,14 @@ def run(cmd, env_extra=None):
 
 def helix_cell(tool, kernel, n, pairs=3):
     calls = calls_for(tool, kernel, n)
-    env = {"HELIX_NO_NATIVE": "1"} if tool == "helix_vm" else None
-    warm_cmd = [HELIX, "run", "--vm", f"{H}/{kernel}_{n}_warm.hx"]
-    timed_cmd = [HELIX, "run", "--vm", f"{H}/{kernel}_{n}_timed.hx"]
+    env = None
+    if tool == "helix_vm":
+        env = {"HELIX_NO_NATIVE": "1"}
+    elif tool == "helix_array_vec":
+        env = {"HELIX_SIMD_REASSOC": "1"}
+    hdir = f"{H}_array" if tool in ("helix_array", "helix_array_vec") else f"{H}_nc"
+    warm_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_warm.hx"]
+    timed_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_timed.hx"]
     warm_t, timed_t = [], []
     out = None
     for i in range(pairs):
@@ -97,12 +102,12 @@ def inproc_cell(tool, kernel, n, runs=3):
         best = el if best is None else min(best, el)
     return (best / calls if best is not None else float("nan")), out
 
-TOOLS = ["helix_native", "helix_vm", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
+TOOLS = ["helix_native", "helix_vm", "helix_array", "helix_array_vec", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
 results = {}
 for kernel in ["dot", "matmul", "softmax"]:
     for n in SIZES[kernel]:
         for tool in TOOLS:
-            if tool in ("helix_native", "helix_vm"):
+            if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec"):
                 us, out = helix_cell(tool, kernel, n)
             else:
                 us, out = inproc_cell(tool, kernel, n)

@@ -233,6 +233,47 @@ pub extern "C" fn helix_rt_axpy_loop(
     }
     let cell_a = unsafe { &*((a & INT_PAYLOAD) as *const value::HeapCell) };
     let cell_b = unsafe { &*((b & INT_PAYLOAD) as *const value::HeapCell) };
+    // D2: dense arrays — the raw f64 buffers are read directly (no
+    // NaN-boxing, no clone), four independent accumulators, LLVM emits
+    // NEON fmul.2d/fadd.2d.
+    if let (value::HeapCell::Array(la), value::HeapCell::Array(lb)) = (cell_a, cell_b) {
+        if la.borrow.get() < 0 || lb.borrow.get() < 0 {
+            return 1;
+        }
+        let (start, end) = (i0 as usize, nn as usize);
+        if end > la.len || end > lb.len {
+            return 1;
+        }
+        let la = unsafe { std::slice::from_raw_parts(la.ptr, la.len) };
+        let lb = unsafe { std::slice::from_raw_parts(lb.ptr, lb.len) };
+        let mut s0 = f64::from_bits(acc);
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        let mut s3 = 0.0f64;
+        let mut k = start;
+        while k + 4 <= end {
+            s0 += la[k] * lb[k];
+            s1 += la[k + 1] * lb[k + 1];
+            s2 += la[k + 2] * lb[k + 2];
+            s3 += la[k + 3] * lb[k + 3];
+            k += 4;
+        }
+        while k < end {
+            s0 += la[k] * lb[k];
+            k += 1;
+        }
+        let res = (s0 + s1) + (s2 + s3);
+        let mut bits = res.to_bits();
+        if bits >= NEG_NAN_MIN {
+            bits = POS_NAN;
+        }
+        let ibits = ((nn as u64) & INT_PAYLOAD) | BAND;
+        unsafe {
+            *out = bits;
+            *out.add(1) = ibits;
+        }
+        return 0;
+    }
     let (value::HeapCell::List(la), value::HeapCell::List(lb)) = (cell_a, cell_b) else {
         return 1;
     };
@@ -634,7 +675,15 @@ fn fresh_lists_ok(chunk: &Chunk) -> bool {
             Instr::AxpyStep { acc, .. } | Instr::MatmulStep { acc, .. } => {
                 out.slots[*acc as usize] = false;
             }
-            Instr::CallBuiltin(_, argc) | Instr::Call(_, argc) => {
+            Instr::CallBuiltin(id, argc) => {
+                for _ in 0..*argc {
+                    pop(&mut out);
+                }
+                // D2: zeros(n) creates a fresh array inside the call, so a
+                // SetIndexLL on it is not an observable side effect.
+                out.stack.push(builtins::from_u8(*id) == BuiltinId::Zeros);
+            }
+            Instr::Call(_, argc) => {
                 for _ in 0..*argc {
                     pop(&mut out);
                 }
