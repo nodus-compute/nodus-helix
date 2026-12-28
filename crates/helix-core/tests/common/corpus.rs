@@ -134,6 +134,16 @@ pub const CORPUS: &[&str] = &[
     // F3: a call with more than 8 arguments exercises the heap-args
     // fallback of the VM call path (the <= 8 path uses a stack array).
     "def sum10(a, b, c, d, e, f, g, h, i, j):\n    return a + b + c + d + e + f + g + h + i + j\n\nprint(sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10))\n",
+    // I1a: elementwise loops over arrays (exact raw-buffer helper, default
+    // path, no tolerance gate): scale, add, saxpy, neg, copy, div.
+    "@requires(len(a) == n and n >= 0)\ndef scale(a, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nxs = zeros(5)\ni = 0\nwhile i < 5:\n    xs[i] = i * 0.5 - 1.0\n    i = i + 1\nprint(scale(xs, 5))\nprint(scale(xs, 0))\n",
+    "@requires(len(a) == n and len(b) == n and n >= 0)\ndef add(a, b, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] + b[i]\n        i = i + 1\n    return out\n\nxs = zeros(4)\nys = zeros(4)\ni = 0\nwhile i < 4:\n    xs[i] = i * 1.5\n    ys[i] = -i * 0.25\n    i = i + 1\nprint(add(xs, ys, 4))\n",
+    "@requires(len(a) == n and len(b) == n and n >= 0)\ndef saxpy(a, b, s, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] * s + b[i]\n        i = i + 1\n    return out\n\nxs = zeros(4)\nys = zeros(4)\ni = 0\nwhile i < 4:\n    xs[i] = i * 1.0\n    ys[i] = 0.5\n    i = i + 1\nprint(saxpy(xs, ys, 2.0, 4))\n",
+    "@requires(len(a) == n and n >= 0)\ndef neg(a, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = -a[i]\n        i = i + 1\n    return out\n\nxs = zeros(3)\nxs[0] = 1.0\nxs[1] = -0.0\nxs[2] = 2.5\nprint(neg(xs, 3))\n",
+    "@requires(len(a) == n and len(b) == n and n >= 0)\ndef div(a, b, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] / b[i]\n        i = i + 1\n    return out\n\nxs = zeros(3)\nys = zeros(3)\nxs[0] = 1.0\nxs[1] = -3.0\nxs[2] = 2.0\nys[0] = 2.0\nys[1] = 4.0\nys[2] = -0.5\nprint(div(xs, ys, 3))\n",
+    "@requires(len(a) == n and len(b) == n and n >= 0)\ndef div(a, b, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] / b[i]\n        i = i + 1\n    return out\n\nxs = zeros(3)\nys = zeros(3)\nxs[0] = 1.0\nys[0] = 2.0\nprint(div(xs, ys, 3))\n",
+    // I1a: the same elementwise loop over lists stays on the scalar path.
+    "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(scale([1.0, -2.0, 3.0], 3))\n",
     // D5: the same kernels on lists stay on the scalar path (no helper).
     "def relu(xs, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        if xs[i] > 0.0:\n            out[i] = xs[i]\n        else:\n            out[i] = 0.0\n        i = i + 1\n    return out\n\nprint(relu([1.0, -2.0, 3.0], 3))\n",
 ];

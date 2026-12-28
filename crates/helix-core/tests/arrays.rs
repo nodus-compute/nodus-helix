@@ -273,3 +273,90 @@ fn d5_exp_approx_is_documented_tolerance_class() {
     assert_eq!(helix_core::native::exp_approx(-746.0), 0.0);
     assert_eq!(helix_core::native::exp_approx(-1000.0), 0.0);
 }
+
+#[test]
+fn i1a_elementwise_helper_matches_scalar_loops_bit_for_bit() {
+    use helix_core::value::Value;
+    let mut res = [0u64; 1];
+    let a = Value::array(vec![1.0, -2.0, 3.5, 0.5, -0.25]);
+    let b = Value::array(vec![2.0, 4.0, -0.5, 1.0, 3.0]);
+    let out = Value::array(vec![9.0; 5]);
+    fn call(op: u64, a: &Value, b: &Value, s: f64, out: &Value, res: &mut [u64; 1]) -> u64 {
+        helix_core::native::helix_rt_ew_array(
+            op,
+            a.to_bits(),
+            b.to_bits(),
+            s.to_bits(),
+            out.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(5).to_bits(),
+            res.as_mut_ptr(),
+        )
+    }
+    let av = a.with_array(|x| x.to_vec()).unwrap();
+    let bv = b.with_array(|x| x.to_vec()).unwrap();
+    let expect = |f: &dyn Fn(f64, f64) -> f64| -> Vec<f64> {
+        av.iter()
+            .zip(bv.iter())
+            .map(|(&x, &y)| {
+                let r = f(x, y);
+                if r.is_nan() && r.is_sign_negative() {
+                    f64::NAN
+                } else {
+                    r
+                }
+            })
+            .collect()
+    };
+    for (op, f) in [
+        (0u64, Box::new(|x: f64, _y: f64| x) as Box<dyn Fn(f64, f64) -> f64>),
+        (1, Box::new(|x, _| -x)),
+        (2, Box::new(|x, y| x + y)),
+        (3, Box::new(|x, y| x - y)),
+        (4, Box::new(|x, y| x * y)),
+        (5, Box::new(|x, y| x / y)),
+        (6, Box::new(|x, _| x + 2.5)),
+        (7, Box::new(|x, _| x - 2.5)),
+        (8, Box::new(|x, _| x * 2.5)),
+        (9, Box::new(|x, _| x / 2.5)),
+        (10, Box::new(|x, _| 2.5 + x)),
+        (11, Box::new(|x, _| 2.5 - x)),
+        (12, Box::new(|x, _| 2.5 * x)),
+        (13, Box::new(|x, _| 2.5 / x)),
+        (14, Box::new(|x, y| x * 2.5 + y)),
+        (15, Box::new(|x, y| x + y * 2.5)),
+    ] {
+        let rc = call(op, &a, &b, 2.5, &out, &mut res);
+        assert_eq!(rc, 0, "op {op} should take the fast path");
+        let got = out.with_array(|x| x.to_vec()).unwrap();
+        let want = expect(&*f);
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert_eq!(g.to_bits(), w.to_bits(), "op {op}: {g} vs {w}");
+        }
+        assert_eq!(res[0], Value::Int(5).to_bits());
+    }
+    // Division by zero bails without writing any output.
+    let zero = Value::array(vec![1.0, 0.0, 1.0, 1.0, 1.0]);
+    let out2 = Value::array(vec![7.0; 5]);
+    assert_eq!(call(5, &a, &zero, 0.0, &out2, &mut res), 1);
+    assert_eq!(out2.with_array(|x| x.to_vec()).unwrap(), vec![7.0; 5]);
+    // Non-array, borrowed, short buffer, non-double scalar all bail.
+    let list = Value::list(vec![Value::Float(1.0)]);
+    assert_eq!(call(0, &list, &b, 0.0, &out, &mut res), 1);
+    assert_eq!(call(0, &a, &b, 0.0, &list, &mut res), 1);
+    let short = Value::array(vec![0.0; 2]);
+    assert_eq!(call(0, &a, &b, 0.0, &short, &mut res), 1);
+    assert_eq!(
+        helix_core::native::helix_rt_ew_array(
+            6,
+            a.to_bits(),
+            b.to_bits(),
+            Value::Bool(true).to_bits(),
+            out.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(5).to_bits(),
+            res.as_mut_ptr(),
+        ),
+        1
+    );
+}

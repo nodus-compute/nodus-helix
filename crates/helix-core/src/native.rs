@@ -403,6 +403,171 @@ pub extern "C" fn helix_rt_relu_array(
     0
 }
 
+/// I1a: exact elementwise loop over dense f64 arrays. Runs
+/// `while i < n: out[i] = <expr>(a[i], b[i], s); i += 1` over raw f64
+/// buffers from `i0`. Every element is computed with the same operations
+/// and rounding as the scalar loop (no reassociation, no tolerance gate),
+/// so the result is bit-identical; the loops are simple enough for LLVM to
+/// auto-vectorize. `op` selects the expression:
+///   0: out = a              1: out = -a
+///   2..=5: out = a +,-,*,/ b
+///   6..=9: out = a +,-,*,/ s
+///  10..=13: out = s +,-,*,/ a
+///  14: out = a * s + b      15: out = a + b * s
+/// Writes the final loop index bits to `res[0]`. Returns 0 on success; 1
+/// when the inputs are outside the fast path (not arrays, borrowed, out of
+/// bounds, i0 < 0, n < i0, non-double scalar, a zero divisor), in which
+/// case the caller bails to the VM.
+#[no_mangle]
+pub extern "C" fn helix_rt_ew_array(
+    op: u64,
+    a: u64,
+    b: u64,
+    s: u64,
+    out: u64,
+    i0: u64,
+    n: u64,
+    res: *mut u64,
+) -> u64 {
+    let Some(i0) = value::bits_as_i64(i0) else { return 1 };
+    let Some(nn) = value::bits_as_i64(n) else { return 1 };
+    if i0 < 0 || nn < i0 {
+        return 1;
+    }
+    if !value::bits_is_handle(a) || !value::bits_is_handle(out) {
+        return 1;
+    }
+    let cell_a = unsafe { &*((a & INT_PAYLOAD) as *const value::HeapCell) };
+    let cell_out = unsafe { &*((out & INT_PAYLOAD) as *const value::HeapCell) };
+    let (value::HeapCell::Array(aa), value::HeapCell::Array(ao)) = (cell_a, cell_out) else {
+        return 1;
+    };
+    if aa.borrow.get() < 0 || ao.borrow.get() < 0 {
+        return 1;
+    }
+    let (start, end) = (i0 as usize, nn as usize);
+    if end > aa.len || end > ao.len {
+        return 1;
+    }
+    let uses_b = (2..=5).contains(&op) || op == 14 || op == 15;
+    let pb: *const f64 = if uses_b {
+        if !value::bits_is_handle(b) {
+            return 1;
+        }
+        let cell_b = unsafe { &*((b & INT_PAYLOAD) as *const value::HeapCell) };
+        let value::HeapCell::Array(ab) = cell_b else {
+            return 1;
+        };
+        if ab.borrow.get() < 0 || end > ab.len {
+            return 1;
+        }
+        ab.ptr
+    } else {
+        std::ptr::null()
+    };
+    let sv = if op >= 6 {
+        if (s >> 48) < 0xFFF1 {
+            canon_f64(f64::from_bits(s))
+        } else if (s & (value::BITS_BAND | value::BITS_NONINT)) == value::BITS_BAND {
+            (((s & INT_PAYLOAD) << 17) as i64 >> 17) as f64
+        } else {
+            return 1;
+        }
+    } else {
+        0.0
+    };
+    let pa: *const f64 = aa.ptr;
+    let po: *mut f64 = ao.ptr;
+    let ok = match op {
+        0 => ew_run::<0>(pa, pb, po, start, end, sv),
+        1 => ew_run::<1>(pa, pb, po, start, end, sv),
+        2 => ew_run::<2>(pa, pb, po, start, end, sv),
+        3 => ew_run::<3>(pa, pb, po, start, end, sv),
+        4 => ew_run::<4>(pa, pb, po, start, end, sv),
+        5 => ew_run::<5>(pa, pb, po, start, end, sv),
+        6 => ew_run::<6>(pa, pb, po, start, end, sv),
+        7 => ew_run::<7>(pa, pb, po, start, end, sv),
+        8 => ew_run::<8>(pa, pb, po, start, end, sv),
+        9 => ew_run::<9>(pa, pb, po, start, end, sv),
+        10 => ew_run::<10>(pa, pb, po, start, end, sv),
+        11 => ew_run::<11>(pa, pb, po, start, end, sv),
+        12 => ew_run::<12>(pa, pb, po, start, end, sv),
+        13 => ew_run::<13>(pa, pb, po, start, end, sv),
+        14 => ew_run::<14>(pa, pb, po, start, end, sv),
+        15 => ew_run::<15>(pa, pb, po, start, end, sv),
+        _ => return 1,
+    };
+    if !ok {
+        return 1;
+    }
+    unsafe { *res = int_bits(nn) };
+    0
+}
+
+/// I1a: one elementwise loop, monomorphized on the op so the match folds
+/// away and LLVM can vectorize. Raw pointers: `out` may alias `a` or `b`
+/// (each element is read before it is written, so aliasing is exact).
+#[inline(always)]
+fn ew_run<const OP: u64>(
+    pa: *const f64,
+    pb: *const f64,
+    po: *mut f64,
+    start: usize,
+    end: usize,
+    s: f64,
+) -> bool {
+    let uses_b = (2..=5).contains(&OP) || OP == 14 || OP == 15;
+    let is_div = OP == 5 || OP == 9 || OP == 13;
+    if is_div {
+        // Pre-scan the divisors so a bail leaves no partial writes (the VM
+        // re-runs the loop and raises the exact division-by-zero error).
+        let mut i = start;
+        while i < end {
+            let d = if OP == 5 {
+                canon_f64(unsafe { *pb.add(i) })
+            } else if OP == 9 {
+                s
+            } else {
+                canon_f64(unsafe { *pa.add(i) })
+            };
+            if d == 0.0 {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    let mut i = start;
+    while i < end {
+        let x = canon_f64(unsafe { *pa.add(i) });
+        let y = if uses_b {
+            canon_f64(unsafe { *pb.add(i) })
+        } else {
+            0.0
+        };
+        let r = match OP {
+            0 => x,
+            1 => -x,
+            2 => x + y,
+            3 => x - y,
+            4 => x * y,
+            5 => x / y,
+            6 => x + s,
+            7 => x - s,
+            8 => x * s,
+            9 => x / s,
+            10 => s + x,
+            11 => s - x,
+            12 => s * x,
+            13 => s / x,
+            14 => x * s + y,
+            _ => x + y * s,
+        };
+        unsafe { *po.add(i) = canon_f64(r) };
+        i += 1;
+    }
+    true
+}
+
 /// F2: raw pointer wrapper for the threaded matmul (the arrays are
 /// read-only for the duration of the call; the borrow flags were checked
 /// before the threads are spawned).
@@ -1205,6 +1370,7 @@ fn compile_main(
     jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
     jit_builder.symbol("helix_rt_axpy_loop", helix_rt_axpy_loop as *const u8);
     jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
+    jit_builder.symbol("helix_rt_ew_array", helix_rt_ew_array as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
     jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
@@ -1242,6 +1408,7 @@ fn compile_main(
         builtin: declare("helix_rt_builtin", 4, true)?,
         axpy_loop: declare("helix_rt_axpy_loop", 7, true)?,
         relu_array: declare("helix_rt_relu_array", 5, true)?,
+        ew_array: declare("helix_rt_ew_array", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
         softmax_array: declare("helix_rt_softmax_array", 3, true)?,
     };
@@ -1714,6 +1881,35 @@ fn fresh_lists_ok(chunk: &Chunk) -> bool {
 // Code generation
 // ---------------------------------------------------------------------------
 
+/// I1a: expression tree parsed from a straight-line elementwise loop body.
+#[derive(Clone)]
+enum EwExpr {
+    Read(u16),
+    Scalar(u16),
+    Const(f64),
+    Neg(Box<EwExpr>),
+    Bin(u8, Box<EwExpr>, Box<EwExpr>),
+}
+
+/// I1a: a matched elementwise array loop (helper op, operand slots, scalar
+/// operand, output slot, loop index/bound slots, exit ip).
+struct EwPattern {
+    op: u64,
+    a: u16,
+    b: u16,
+    scalar: Option<EwScalar>,
+    out: u16,
+    idx: u16,
+    n: u16,
+    exit: usize,
+}
+
+#[derive(Clone, Copy)]
+enum EwScalar {
+    Scalar(u16),
+    Const(f64),
+}
+
 #[derive(Clone, Copy)]
 struct Helpers {
     clone: FuncId,
@@ -1725,6 +1921,7 @@ struct Helpers {
     builtin: FuncId,
     axpy_loop: FuncId,
     relu_array: FuncId,
+    ew_array: FuncId,
     matmul_array: FuncId,
     softmax_array: FuncId,
 }
@@ -1824,6 +2021,7 @@ fn compile_into(
     jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
     jit_builder.symbol("helix_rt_axpy_loop", helix_rt_axpy_loop as *const u8);
     jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
+    jit_builder.symbol("helix_rt_ew_array", helix_rt_ew_array as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
     jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
@@ -1861,6 +2059,7 @@ fn compile_into(
         builtin: declare("helix_rt_builtin", 4, true)?,
         axpy_loop: declare("helix_rt_axpy_loop", 7, true)?,
         relu_array: declare("helix_rt_relu_array", 5, true)?,
+        ew_array: declare("helix_rt_ew_array", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
         softmax_array: declare("helix_rt_softmax_array", 3, true)?,
     };
@@ -2388,6 +2587,11 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 if op == 0 && array_helpers_enabled() {
                     if let Some((xs, out, idx, n, exit)) = self.relu_array_pattern(i) {
                         if self.emit_relu_array(i, xs, out, idx, n, exit) {
+                            return;
+                        }
+                    }
+                    if let Some(ew) = self.elementwise_array_pattern(i) {
+                        if self.emit_elementwise_array(i, &ew) {
                             return;
                         }
                     }
@@ -3343,6 +3547,202 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
             return None;
         }
         Some((xs, n, out, idx, i + 36))
+    }
+
+    /// I1a: match a counted elementwise loop over arrays at instruction `i`
+    /// (the loop header): `CmpLocalJump Lt idx, n -> exit`, a straight-line
+    /// expression over `a[idx]` reads, scalar locals and constants, ending
+    /// in `SetIndexLL out, idx`, then `IncLocalJump idx -> i`. Returns the
+    /// helper op and operand slots; anything else (calls, branches, other
+    /// index slots, non-float constants) does not match and stays scalar.
+    fn elementwise_array_pattern(&self, i: usize) -> Option<EwPattern> {
+        let code = &self.chunk.code;
+        let Instr::CmpLocalJump { op: 0, a: idx, b: n, target, .. } = *code.get(i)? else {
+            return None;
+        };
+        let exit = target as usize;
+        if exit < i + 4 || exit > code.len() {
+            return None;
+        }
+        let Instr::IncLocalJump { slot: inc_slot, target: back, .. } = *code.get(exit - 1)? else {
+            return None;
+        };
+        if inc_slot != idx || back as usize != i {
+            return None;
+        }
+        let Instr::SetIndexLL { obj: out, idx: st_idx, .. } = *code.get(exit - 2)? else {
+            return None;
+        };
+        if st_idx != idx {
+            return None;
+        }
+        let mut stack: Vec<EwExpr> = Vec::new();
+        for ins in &code[i + 1..exit - 2] {
+            match *ins {
+                Instr::GetIndexLL { obj, idx: ix, .. } => {
+                    if ix != idx {
+                        return None;
+                    }
+                    stack.push(EwExpr::Read(obj));
+                }
+                Instr::LoadLocal(slot) => {
+                    if slot == idx || slot == n {
+                        return None;
+                    }
+                    stack.push(EwExpr::Scalar(slot));
+                }
+                Instr::Const(c) => match self.chunk.consts.get(c as usize)? {
+                    Const::Float(f) => stack.push(EwExpr::Const(*f)),
+                    Const::Int(v) if v.unsigned_abs() <= (1u64 << 53) => {
+                        stack.push(EwExpr::Const(*v as f64))
+                    }
+                    _ => return None,
+                },
+                Instr::Add | Instr::Sub | Instr::Mul | Instr::Div => {
+                    let r = stack.pop()?;
+                    let l = stack.pop()?;
+                    let op = match *ins {
+                        Instr::Add => 0u8,
+                        Instr::Sub => 1,
+                        Instr::Mul => 2,
+                        _ => 3,
+                    };
+                    stack.push(EwExpr::Bin(op, Box::new(l), Box::new(r)));
+                }
+                Instr::Neg => {
+                    let x = stack.pop()?;
+                    stack.push(EwExpr::Neg(Box::new(x)));
+                }
+                _ => return None,
+            }
+        }
+        if stack.len() != 1 {
+            return None;
+        }
+        let expr = stack.pop()?;
+        // Map the expression to (helper op, a slot, b slot, scalar source).
+        let mut op = 0u64;
+        let mut a = 0u16;
+        let mut b = 0u16;
+        let mut sc: Option<EwExpr> = None;
+        match &expr {
+            EwExpr::Read(x) => {
+                a = *x;
+            }
+            EwExpr::Neg(inner) => match inner.as_ref() {
+                EwExpr::Read(x) => {
+                    op = 1;
+                    a = *x;
+                }
+                _ => return None,
+            },
+            EwExpr::Bin(bop, l, r) => match (l.as_ref(), r.as_ref()) {
+                (EwExpr::Read(x), EwExpr::Read(y)) => {
+                    op = 2 + *bop as u64;
+                    a = *x;
+                    b = *y;
+                }
+                (EwExpr::Read(x), EwExpr::Scalar(s)) => {
+                    op = 6 + *bop as u64;
+                    a = *x;
+                    sc = Some(EwExpr::Scalar(*s));
+                }
+                (EwExpr::Read(x), EwExpr::Const(c)) => {
+                    op = 6 + *bop as u64;
+                    a = *x;
+                    sc = Some(EwExpr::Const(*c));
+                }
+                (EwExpr::Scalar(s), EwExpr::Read(x)) => {
+                    op = 10 + *bop as u64;
+                    a = *x;
+                    sc = Some(EwExpr::Scalar(*s));
+                }
+                (EwExpr::Const(c), EwExpr::Read(x)) => {
+                    op = 10 + *bop as u64;
+                    a = *x;
+                    sc = Some(EwExpr::Const(*c));
+                }
+                (EwExpr::Bin(2, ml, mr), EwExpr::Read(y)) if *bop == 0 => {
+                    // a[i] * s + b[i]
+                    let (x, s) = match (ml.as_ref(), mr.as_ref()) {
+                        (EwExpr::Read(x), EwExpr::Scalar(s)) => (*x, EwExpr::Scalar(*s)),
+                        (EwExpr::Read(x), EwExpr::Const(c)) => (*x, EwExpr::Const(*c)),
+                        (EwExpr::Scalar(s), EwExpr::Read(x)) => (*x, EwExpr::Scalar(*s)),
+                        (EwExpr::Const(c), EwExpr::Read(x)) => (*x, EwExpr::Const(*c)),
+                        _ => return None,
+                    };
+                    op = 14;
+                    a = x;
+                    b = *y;
+                    sc = Some(s);
+                }
+                (EwExpr::Read(x), EwExpr::Bin(2, ml, mr)) if *bop == 0 => {
+                    // a[i] + b[i] * s
+                    let (y, s) = match (ml.as_ref(), mr.as_ref()) {
+                        (EwExpr::Read(y), EwExpr::Scalar(s)) => (*y, EwExpr::Scalar(*s)),
+                        (EwExpr::Read(y), EwExpr::Const(c)) => (*y, EwExpr::Const(*c)),
+                        (EwExpr::Scalar(s), EwExpr::Read(y)) => (*y, EwExpr::Scalar(*s)),
+                        (EwExpr::Const(c), EwExpr::Read(y)) => (*y, EwExpr::Const(*c)),
+                        _ => return None,
+                    };
+                    op = 15;
+                    a = *x;
+                    b = y;
+                    sc = Some(s);
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+        let scalar = match sc {
+            Some(EwExpr::Scalar(s)) => Some(EwScalar::Scalar(s)),
+            Some(EwExpr::Const(c)) => Some(EwScalar::Const(c)),
+            _ => None,
+        };
+        Some(EwPattern { op, a, b, scalar, out, idx, n, exit })
+    }
+
+    /// I1a: call the elementwise helper at the loop header; on success set
+    /// the loop index slot to the final index and jump to the exit block.
+    fn emit_elementwise_array(&mut self, i: usize, ew: &EwPattern) -> bool {
+        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+            eprintln!("native: elementwise array loop at {} (op {})", i, ew.op);
+        }
+        let av = self.slot(ew.a as usize);
+        let bv = if ew.b == 0 && !matches!(ew.op, 2..=5 | 14 | 15) {
+            av
+        } else {
+            self.slot(ew.b as usize)
+        };
+        let sv = match &ew.scalar {
+            Some(EwScalar::Scalar(slot)) => self.slot(*slot as usize),
+            Some(EwScalar::Const(c)) => self.b.ins().iconst(types::I64, c.to_bits() as i64),
+            None => self.b.ins().iconst(types::I64, 0),
+        };
+        let outv = self.slot(ew.out as usize);
+        let iv = self.slot(ew.idx as usize);
+        let nv = self.slot(ew.n as usize);
+        let opk = self.b.ins().iconst(types::I64, ew.op as i64);
+        let r = self.call(
+            self.helpers.ew_array,
+            &[opk, av, bv, sv, outv, iv, nv, self.vec_out],
+        );
+        let ok = self.b.ins().icmp_imm(IntCC::Equal, r, 0);
+        let ok_blk = self.b.create_block();
+        let fb_blk = self.b.create_block();
+        self.b.ins().brif(ok, ok_blk, &[], fb_blk, &[]);
+        self.b.switch_to_block(fb_blk);
+        self.b.seal_block(fb_blk);
+        self.b.ins().jump(self.fallback, &[]);
+        self.b.switch_to_block(ok_blk);
+        self.b.seal_block(ok_blk);
+        let new_i = self
+            .b
+            .ins()
+            .load(types::I64, MemFlagsData::trusted(), self.vec_out, 0);
+        self.set_slot(ew.idx as usize, new_i);
+        self.jump_next(Some(self.blocks[ew.exit]));
+        true
     }
 
     /// D5: call the relu helper at the loop header; on success set the loop
