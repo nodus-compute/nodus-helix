@@ -117,12 +117,19 @@ without a label is treated as L0.
     expressions, 2-D lists, forall quantifiers). Both are stated
     honestly: the theorem is the formal counterpart of the gate, not a
     replacement for it.
-13. **The discharge cache key is the source text, not a semantic IR
+13. **Reassociated SIMD reductions are opt-in and tolerance-only.** The
+    vectorized axpy loop (`HELIX_SIMD_REASSOC=1`) sums with four
+    accumulators, so its result is not bit-identical to the scalar loop;
+    the default path is scalar and byte-identical, and the flag is
+    labeled tolerance-only (max relative error < 1e-12, like the GPU
+    reduction path). Only the counted dot loop is vectorized; matmul and
+    softmax are unchanged.
+14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would
     return stale verdicts; the cache is bypassable with
     `HELIX_NO_CACHE=1`, and the honesty gates still run on cached reports.
-14. **Step-budget span divergence on non-terminating loops.** The evaluator
+15. **Step-budget span divergence on non-terminating loops.** The evaluator
     charges the step budget per statement/expression and the VM per
     instruction, so an infinite loop can exhaust the budget at a different
     span on the two backends (found while expanding the mutation corpus in

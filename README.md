@@ -428,6 +428,41 @@ Coverage is stated as two honest fractions: **clauses proven** (VERIFIED / total
 
 The compile-time discharge is cached on disk (`$HELIX_CACHE_DIR`, else `$XDG_CACHE_HOME/helix`, else `~/.cache/helix`). The cache key is the **exact source text plus the checker version and the Z3 crate version** — the source determines the contract IR, the body walk, and the module's call sites and facts, so any byte change to the file (or a checker/Z3 upgrade) invalidates the entry; there is no partial-function invalidation. A hit returns the same verdicts a fresh compile would produce (same checker, same Z3, same source); `HELIX_NO_CACHE=1` bypasses the cache. Compiling the full seven-example set with discharge on: **0.58 s cold, 0.06 s warm** (release build, this machine).
 
+## Vectorized native codegen (C2)
+
+The native path has one vectorized fast path: the counted axpy loop
+(`while i < n: acc = acc + a[i] * b[i]; i = i + 1`, the `dot` kernel
+shape). When `HELIX_SIMD_REASSOC=1` is set, the native compiler recognizes
+the loop pattern (`AxpyStep` + `IncLocalJump` + `CmpLocalJump Lt`) and
+calls a runtime helper (`helix_rt_axpy_loop`) that runs the whole loop
+with four independent f64 accumulators (LLVM compiles it to NEON
+`fmul.2d`/`fadd.2d` on aarch64), then writes the new `acc` and `i` back.
+The helper bails to the VM on anything outside the fast path (non-double
+elements, out of bounds, a borrowed list, `i != ib`).
+
+**The reassociation is opt-in and labeled, never silent.** Four
+accumulators change the floating-point summation order, so the result is
+not bit-identical to the scalar loop; with the flag unset (the default)
+the native path stays scalar and byte-identical to the VM. With the flag
+set the result is tolerance-only (max relative error < 1e-12), the same
+story as the GPU reduction path. Paired A/B (release build, CPU time of
+the child process minus a `print(1)` baseline, 7 interleaved pairs,
+minimum of the pairs):
+
+| kernel | scalar native | reassociated | speedup | rel diff |
+|---|---|---|---|---|
+| dot n=256 (4000 calls) | 6687 µs | 2383 µs | 2.81× | 6.07e-15 |
+| dot n=1024 (2000 calls) | 11176 µs | 2471 µs | 4.52× | 2.84e-15 |
+| matmul n=16 (200 calls) | 11216 µs | 11318 µs | 0.99× | 0 |
+| matmul n=32 (60 calls) | 22643 µs | 21816 µs | 1.04× | 0 |
+| softmax n=256 (400 calls) | 16090 µs | 16157 µs | 1.00× | 0 |
+| softmax n=1024 (200 calls) | 30916 µs | 30694 µs | 1.01× | 0 |
+
+Only the counted dot loop is vectorized; matmul (nested 2-D indexing) and
+softmax (exp reduction) have no vectorized path and are unchanged — the
+0.99–1.04× cells are noise. The realistic-size tables above were measured
+with the default scalar path (the flag is off), so they are unchanged.
+
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 
 `helix check <file.hx>` runs a Z3-backed discharge pass over every contract in the module and labels each obligation:

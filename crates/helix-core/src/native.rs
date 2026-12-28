@@ -201,6 +201,92 @@ pub extern "C" fn helix_rt_builtin(id: u64, ptr: *const u64, n: usize, sink: *co
     }
 }
 
+/// C2: vectorized counted axpy loop. Runs
+/// `while i < n: acc = acc + a[i] * b[i]; i = i + 1` over two double lists
+/// with four independent accumulators (a reassociated sum), writing the new
+/// `acc` bits and the new `i` bits to `out` (2 u64s). Returns 0 on success;
+/// 1 when the inputs are outside the fast path (not double lists, out of
+/// bounds, non-double elements, i != ib, or a borrowed list), in which case
+/// the caller bails to the VM. Only called when HELIX_SIMD_REASSOC is set:
+/// the reassociated sum is not bit-identical to the scalar loop.
+#[no_mangle]
+pub extern "C" fn helix_rt_axpy_loop(
+    acc: u64,
+    a: u64,
+    ia: u64,
+    b: u64,
+    ib: u64,
+    n: u64,
+    out: *mut u64,
+) -> u64 {
+    let Some(i0) = value::bits_as_i64(ia) else { return 1 };
+    let Some(i1) = value::bits_as_i64(ib) else { return 1 };
+    let Some(nn) = value::bits_as_i64(n) else { return 1 };
+    if i0 != i1 || i0 < 0 || nn < i0 {
+        return 1;
+    }
+    if !value::bits_is_handle(a) || !value::bits_is_handle(b) {
+        return 1;
+    }
+    if (acc >> 48) >= 0xFFF1 {
+        return 1;
+    }
+    let cell_a = unsafe { &*((a & INT_PAYLOAD) as *const value::HeapCell) };
+    let cell_b = unsafe { &*((b & INT_PAYLOAD) as *const value::HeapCell) };
+    let (value::HeapCell::List(la), value::HeapCell::List(lb)) = (cell_a, cell_b) else {
+        return 1;
+    };
+    if la.borrow.get() < 0 || lb.borrow.get() < 0 {
+        return 1;
+    }
+    let (start, end) = (i0 as usize, nn as usize);
+    if end > la.len || end > lb.len {
+        return 1;
+    }
+    let la = unsafe { std::slice::from_raw_parts(la.ptr, la.len) };
+    let lb = unsafe { std::slice::from_raw_parts(lb.ptr, lb.len) };
+    for k in start..end {
+        if (la[k].to_bits() >> 48) >= 0xFFF1 || (lb[k].to_bits() >> 48) >= 0xFFF1 {
+            return 1;
+        }
+    }
+    let mut s0 = f64::from_bits(acc);
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let mut k = start;
+    while k + 4 <= end {
+        s0 += f64::from_bits(la[k].to_bits()) * f64::from_bits(lb[k].to_bits());
+        s1 += f64::from_bits(la[k + 1].to_bits()) * f64::from_bits(lb[k + 1].to_bits());
+        s2 += f64::from_bits(la[k + 2].to_bits()) * f64::from_bits(lb[k + 2].to_bits());
+        s3 += f64::from_bits(la[k + 3].to_bits()) * f64::from_bits(lb[k + 3].to_bits());
+        k += 4;
+    }
+    while k < end {
+        s0 += f64::from_bits(la[k].to_bits()) * f64::from_bits(lb[k].to_bits());
+        k += 1;
+    }
+    let res = (s0 + s1) + (s2 + s3);
+    let mut bits = res.to_bits();
+    if bits >= NEG_NAN_MIN {
+        bits = POS_NAN;
+    }
+    let ibits = ((nn as u64) & INT_PAYLOAD) | BAND;
+    unsafe {
+        *out = bits;
+        *out.add(1) = ibits;
+    }
+    0
+}
+
+/// C2 gate: reassociated (vectorized) reductions are opt-in via
+/// `HELIX_SIMD_REASSOC=1`; by default the native path stays scalar and
+/// bit-identical to the VM.
+fn simd_reassoc_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_SIMD_REASSOC").is_some())
+}
+
 // ---------------------------------------------------------------------------
 // Engine and cache
 // ---------------------------------------------------------------------------
@@ -584,6 +670,7 @@ struct Helpers {
     index_assign: FuncId,
     make_list: FuncId,
     builtin: FuncId,
+    axpy_loop: FuncId,
 }
 
 #[derive(Clone, Copy)]
@@ -613,6 +700,8 @@ struct Emit<'a, 'b, 'c> {
     max_steps: CValue,
     ctx_ptr: CValue,
     call_out: CValue,
+    vec_out: CValue,
+    simd: bool,
     callees: HashMap<u16, CalleeTarget>,
     self_func: FuncId,
     helpers: Helpers,
@@ -662,6 +751,7 @@ fn compile_into(
     jit_builder.symbol("helix_rt_index_assign", helix_rt_index_assign as *const u8);
     jit_builder.symbol("helix_rt_make_list", helix_rt_make_list as *const u8);
     jit_builder.symbol("helix_rt_builtin", helix_rt_builtin as *const u8);
+    jit_builder.symbol("helix_rt_axpy_loop", helix_rt_axpy_loop as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
         if let Some(nf) = nf {
             jit_builder.symbol(&format!("helix_callee_{callee_idx}"), *nf as *const u8);
@@ -695,6 +785,7 @@ fn compile_into(
         index_assign: declare("helix_rt_index_assign", 3, true)?,
         make_list: declare("helix_rt_make_list", 2, true)?,
         builtin: declare("helix_rt_builtin", 4, true)?,
+        axpy_loop: declare("helix_rt_axpy_loop", 7, true)?,
     };
 
     let func_id = module.declare_function("helix_native", Linkage::Export, &sig).ok()?;
@@ -749,6 +840,12 @@ fn compile_into(
         3,
     ));
     let call_out = b.ins().stack_addr(types::I64, call_out_slot, 0);
+    let vec_out_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        16,
+        3,
+    ));
+    let vec_out = b.ins().stack_addr(types::I64, vec_out_slot, 0);
 
     let uninit = b.ins().iconst(types::I64, UNINIT as i64);
     for i in 0..nlocals {
@@ -790,6 +887,8 @@ fn compile_into(
         max_steps,
         ctx_ptr,
         call_out,
+        vec_out,
+        simd: simd_reassoc_enabled(),
         callees,
         self_func: func_id,
         helpers,
@@ -1296,6 +1395,55 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                 self.jump_next(next);
             }
             Instr::AxpyStep { acc, a, ia, b, ib, sp } => {
+                // C2: when HELIX_SIMD_REASSOC is set and the loop is the
+                // counted axpy pattern (AxpyStep followed by IncLocalJump on
+                // the same index, whose header is CmpLocalJump Lt i, n ->
+                // exit), run the whole loop in the vectorized helper and
+                // jump to the exit block. The helper's sum is reassociated
+                // (four accumulators), so this path is opt-in and labeled
+                // tolerance-only; the default path stays scalar and exact.
+                if self.simd {
+                    if let Some(exit) = self.axpy_vec_pattern(i, ia, ib) {
+                        if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+                            eprintln!("native: axpy vectorized loop at {}", i);
+                        }
+                        let accv = self.slot(acc as usize);
+                        let ao = self.slot(a as usize);
+                        let aiv = self.slot(ia as usize);
+                        let bo = self.slot(b as usize);
+                        let biv = self.slot(ib as usize);
+                        let nv = self.slot(self.axpy_vec_bound(i).unwrap_or(0) as usize);
+                        let r = self.call(
+                            self.helpers.axpy_loop,
+                            &[accv, ao, aiv, bo, biv, nv, self.vec_out],
+                        );
+                        let ok = self.b.ins().icmp_imm(IntCC::Equal, r, 0);
+                        let ok_blk = self.b.create_block();
+                        let fb_blk = self.b.create_block();
+                        self.b.ins().brif(ok, ok_blk, &[], fb_blk, &[]);
+                        self.b.switch_to_block(fb_blk);
+                        self.b.seal_block(fb_blk);
+                        self.b.ins().jump(self.fallback, &[]);
+                        self.b.switch_to_block(ok_blk);
+                        self.b.seal_block(ok_blk);
+                        let new_acc = self.b.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            self.vec_out,
+                            0,
+                        );
+                        let new_i = self.b.ins().load(
+                            types::I64,
+                            MemFlagsData::trusted(),
+                            self.vec_out,
+                            8,
+                        );
+                        self.set_slot(acc as usize, new_acc);
+                        self.set_slot(ia as usize, new_i);
+                        self.jump_next(Some(self.blocks[exit]));
+                        return;
+                    }
+                }
                 let ao = self.slot(a as usize);
                 let ai = self.slot(ia as usize);
                 let elide_a = self.fused_bounds_elided(sp as usize + 2);
@@ -1520,6 +1668,53 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
             .fused_spans
             .get(sp)
             .is_some_and(|s| self.bounds_elided.contains(s))
+    }
+
+    /// C2: match the counted axpy loop at instruction `i`:
+    /// `AxpyStep { acc, a, ia, b, ib }` followed by `IncLocalJump { slot: ia,
+    /// target: t }` where `chunk.code[t]` is `CmpLocalJump { op: Lt, a: ia,
+    /// b: n, target: exit }` and `exit == i + 2`. Returns `exit` when the
+    /// pattern matches and `ia == ib`.
+    fn axpy_vec_pattern(&self, i: usize, ia: u16, ib: u16) -> Option<usize> {
+        if ia != ib {
+            return None;
+        }
+        let code = &self.chunk.code;
+        let inc = code.get(i + 1)?;
+        let (slot, t) = match inc {
+            Instr::IncLocalJump { slot, target, .. } => (*slot, *target as usize),
+            _ => return None,
+        };
+        if slot != ia {
+            return None;
+        }
+        let header = code.get(t)?;
+        match header {
+            Instr::CmpLocalJump { op, a, b, target, .. } => {
+                if *op != 0 || *a != ia {
+                    return None;
+                }
+                let exit = *target as usize;
+                if exit != i + 2 {
+                    return None;
+                }
+                let _ = b;
+                Some(exit)
+            }
+            _ => None,
+        }
+    }
+
+    /// The bound slot `n` of the counted axpy loop at instruction `i`.
+    fn axpy_vec_bound(&self, i: usize) -> Option<u16> {
+        let code = &self.chunk.code;
+        let Instr::IncLocalJump { target, .. } = code.get(i + 1)? else {
+            return None;
+        };
+        match code.get(*target as usize)? {
+            Instr::CmpLocalJump { b, .. } => Some(*b),
+            _ => None,
+        }
     }
 
     fn emit_index_fast(&mut self, obj: CValue, idx: CValue, elide_bounds: bool) -> CValue {
