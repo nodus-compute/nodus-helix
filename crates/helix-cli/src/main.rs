@@ -81,6 +81,9 @@ const USAGE: &str = "usage:
                                 runs the Z3 discharge pass at compile time
   helix build <file.hx>         compile with the Z3 discharge pass and report
                                 the per-clause rung report + elision summary
+  helix verify <file.hx>        the single human-facing verification report:
+                                per-file summary (functions, clauses, rungs,
+                                elided checks, coverage %) + per-clause detail
   helix check [--json] <file.hx>  explicit static discharge report (Z3):
                                 VERIFIED / CHECKED / UNSUPPORTED
   helix dis <file.hx>           print the compiled bytecode
@@ -177,6 +180,29 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 bounds.discharged(),
                 bounds.total()
             );
+            let summary = helix_check::module_summary(&report, &plan, &bounds);
+            print!("{}", summary.render(&file, &report, &plan));
+            Ok(())
+        }
+        "verify" => {
+            let file = match it.next() {
+                Some(f) => f.clone(),
+                None => return Err(CliError::Usage("verify: missing file".into())),
+            };
+            if it.next().is_some() {
+                return Err(CliError::Usage("verify: expected exactly one file".into()));
+            }
+            let src = std::fs::read_to_string(&file)
+                .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
+            let (program, report, plan, bounds) = compile_checked(&src, &file)?;
+            let _ = program;
+            let bounds_plan = bounds_plan_for(&bounds);
+            let summary = helix_check::module_summary(&report, &plan, &bounds);
+            print!("{}", summary.render(&file, &report, &plan));
+            println!();
+            print!("{}", helix_check::render_compile_log(&report, &src, &plan));
+            print!("{}", bounds.render());
+            let _ = bounds_plan;
             Ok(())
         }
         "check" => {

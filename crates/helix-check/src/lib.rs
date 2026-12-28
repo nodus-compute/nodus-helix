@@ -2823,6 +2823,117 @@ pub fn check_program(program: &Program, src: &str) -> CheckReport {
     }
 }
 
+/// Whole-module verification summary (T2): functions, clauses, rungs,
+/// elided checks, and coverage percentages for one file.
+#[derive(Clone, Debug, Default)]
+pub struct ModuleSummary {
+    pub functions: usize,
+    pub functions_with_contracts: usize,
+    pub clauses: usize,
+    pub verified: usize,
+    pub elided: usize,
+    pub checked: usize,
+    pub unsupported: usize,
+    pub bounds_total: usize,
+    pub bounds_discharged: usize,
+}
+
+impl ModuleSummary {
+    /// Fraction of clauses with a proof (VERIFIED / total), in percent.
+    pub fn coverage_pct(&self) -> Option<f64> {
+        if self.clauses == 0 {
+            None
+        } else {
+            Some(100.0 * self.verified as f64 / self.clauses as f64)
+        }
+    }
+
+    /// Fraction of clauses whose runtime check was compiled out, in percent.
+    pub fn elision_pct(&self) -> Option<f64> {
+        if self.clauses == 0 {
+            None
+        } else {
+            Some(100.0 * self.elided as f64 / self.clauses as f64)
+        }
+    }
+
+    pub fn render(&self, file: &str, report: &CheckReport, plan: &VerifiedClauses) -> String {
+        let mut out = String::new();
+        let _ = writeln!(out, "Helix verification report — {file}");
+        let _ = writeln!(
+            out,
+            "  functions: {} ({} with contracts, {} unchecked)",
+            self.functions,
+            self.functions_with_contracts,
+            self.functions - self.functions_with_contracts
+        );
+        let _ = writeln!(
+            out,
+            "  clauses: {} — {} VERIFIED ({} elided at runtime), {} CHECKED, {} UNSUPPORTED",
+            self.clauses, self.verified, self.elided, self.checked, self.unsupported
+        );
+        let _ = writeln!(
+            out,
+            "  bounds: {} of {} index sites discharged (native guard elided)",
+            self.bounds_discharged, self.bounds_total
+        );
+        match (self.coverage_pct(), self.elision_pct()) {
+            (Some(cov), Some(eli)) => {
+                let _ = writeln!(
+                    out,
+                    "  coverage: {:.0}% of clauses proven ({}/{}); {:.0}% elided at runtime ({}/{})",
+                    cov, self.verified, self.clauses, eli, self.elided, self.clauses
+                );
+            }
+            _ => {
+                let _ = writeln!(out, "  coverage: no contracts (unchecked)");
+            }
+        }
+        let statuses = function_statuses(report, plan);
+        let mut names: Vec<&String> = statuses.keys().collect();
+        names.sort();
+        if !names.is_empty() {
+            let _ = writeln!(out, "  per function:");
+            for n in names {
+                let _ = writeln!(out, "    {}  {}", n, statuses[n]);
+            }
+        }
+        out
+    }
+}
+
+/// Build the whole-module summary from the discharge report, the elision
+/// plan, and the bounds report.
+pub fn module_summary(
+    report: &CheckReport,
+    plan: &VerifiedClauses,
+    bounds: &BoundsReport,
+) -> ModuleSummary {
+    let mut s = ModuleSummary {
+        functions: report.functions.len(),
+        bounds_total: bounds.total(),
+        bounds_discharged: bounds.discharged(),
+        ..ModuleSummary::default()
+    };
+    for f in &report.functions {
+        if !f.clauses.is_empty() {
+            s.functions_with_contracts += 1;
+        }
+        for c in &f.clauses {
+            s.clauses += 1;
+            match c.status {
+                DischargeStatus::Verified => s.verified += 1,
+                DischargeStatus::Checked { .. } => s.checked += 1,
+                DischargeStatus::Unsupported { .. } => s.unsupported += 1,
+            }
+            if plan.is_verified(&f.name, c.clause, c.ordinal) {
+                s.elided += 1;
+            }
+        }
+    }
+    s
+}
+
 /// Per-function verification identity for tool output (V3): the clause
 /// counts and the plain-language label shown in `helix dis`, error notes,
 /// and bench headers.

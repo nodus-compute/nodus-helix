@@ -42,7 +42,7 @@ $ ./target/release/helix dis examples/dot.hx          # documented bytecode list
 $ cargo test                                           # 78 tests, incl. the bug-injection harness
 ```
 
-The CLI: `helix run [--vm] <file.hx>`, `helix build <file.hx>`, `helix check [--json] <file.hx>`, `helix emit <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. `run`, `bench`, and `build` run the Z3 discharge pass at compile time and print the per-clause rung report to stderr; `check` is the explicit report tool. `bash demo.sh` walks every rung end to end—runtime, VM agreement, Z3 labels, the mutation harness, the Lean theorems, and the MLIR boundary. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
+The CLI: `helix run [--vm] <file.hx>`, `helix build <file.hx>`, `helix verify <file.hx>`, `helix check [--json] <file.hx>`, `helix emit <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. `run`, `bench`, and `build` run the Z3 discharge pass at compile time and print the per-clause rung report to stderr; `verify` is the single human-facing verification report for a file; `check` is the explicit per-clause report tool. `bash demo.sh` walks every rung end to end—runtime, VM agreement, Z3 labels, the mutation harness, the Lean theorems, and the MLIR boundary. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
 
 ## The language in five minutes
 
@@ -386,6 +386,22 @@ Three additions in one stage:
 * **Counts on the example kernels** (discharged / total index sites): dot 2/2 (`a[i]`, `b[i]`), matmul 4/4 (`A[r]`, `A[r][k]`, `B[k]`, `B[k][c]`), softmax 5/5 (`xs[0]`, `xs[i]` ×4), relu 2/2 (`xs[i]` ×2), bsearch 0/2 (`a[mid]`, `a[lo]` — its requires only says sortedness, so the index is not provably in bounds), clamp 0/0 (no indexing).
 * **What it buys** (paired A/B, same binary, interleaved, min of 8 pairs, 300 runs): on `scaled-dot-bounds` (the dot body with only the shape precondition, so the requires check is elided and the bounds guards are the only difference), native with bounds elided **124.0 µs** vs guards kept **130.0 µs** — **1.048×** (median 1.040×). Native vs VM-only on the same kernel is 2.45× (319.0 → 130.0 µs). On `scaled-dot` (whose kept `ensures` sum check dominates the contracted cell) the bounds gain is 1.005× — the honest dilution.
 * **Miscompile guard.** The corpus is the test: every corpus and example program runs byte-identically with and without the bounds plan on both backends (`elision_keeps_corpus_byte_identical`). If the discharge were unsound and elided a guard that can fire, the native path would skip the bounds check and the differential run would diverge from the evaluator; the corpus's out-of-bounds programs are the canary. `out_of_bounds_sites_are_never_discharged` pins that bsearch's sites and an out-of-bounds program keep their checks.
+
+### Spec-level programs (T2): the whole-module verification report
+
+Verification is reported for the whole file, not just clause by clause. `helix verify <file.hx>` is the single human-facing command: it prints the per-file summary (functions, clauses, rungs, elided checks, coverage %) followed by the per-clause detail and the bounds report. `helix build` prints the same summary after its build line.
+
+```text
+Helix verification report — examples/dot.hx
+  functions: 1 (1 with contracts, 0 unchecked)
+  clauses: 2 — 2 VERIFIED (2 elided at runtime), 0 CHECKED, 0 UNSUPPORTED
+  bounds: 2 of 2 index sites discharged (native guard elided)
+  coverage: 100% of clauses proven (2/2); 100% elided at runtime (2/2)
+  per function:
+    dot  VERIFIED 2/2 (elided)
+```
+
+Coverage is stated as two honest fractions: **clauses proven** (VERIFIED / total clauses) and **elided at runtime** (checks compiled out / total clauses). A file with no contracts reports `coverage: no contracts (unchecked)` and every function is labeled `unchecked (no contracts)`.
 
 ## Static discharge: VERIFIED / CHECKED / UNSUPPORTED
 
