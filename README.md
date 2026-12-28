@@ -898,13 +898,32 @@ Line continuations inside `(...)` and `[...]` work as in Python; comments (`#`) 
 * **Protocol loop.** `initialize`/`initialized`, `textDocument/didOpen`/`didChange`/`didClose`, `textDocument/hover`, `textDocument/definition`, `textDocument/documentSymbol`, `shutdown`/`exit`; unknown requests get JSON-RPC `-32601`.
 * **Tests.** In-process unit tests in `crates/helix-cli/src/lsp.rs` (8: capabilities, rung hints, parse-error diagnostics, hover, definition, symbols, didChange, shutdown/exit) and a scripted JSON-RPC client over the real binary's stdio in `crates/helix-cli/tests/lsp.rs` (initialize → didOpen → diagnostics → hover → definition → documentSymbol → didChange → shutdown → exit).
 
+### Error quality (G5)
+
+Every error the toolchain emits — lexer, parser, runtime (evaluator and VM), contract violations — renders the same four-part shape:
+
+```text
+error[type]: if condition must be a bool, got int
+  --> test.hx:1:4
+   |
+1 | if 1:
+   |    ^
+help: Helix has no truthiness; compare explicitly, e.g. `x != 0`
+```
+
+* **Location and caret.** Every error carries `--> file:line:col` and a caret under the offending span (clamped to the line).
+* **Plain-English explanation.** Messages state what went wrong in terms of the language: `Helix has no truthiness`, `Helix has no negative indexing`, `Helix integers are 64-bit signed; there is no arbitrary-precision promotion`, `functions are not first-class`.
+* **`help:` suggestions.** The suggestion table lives in one place (`help_for` in `crates/helix-core/src/error.rs`), so the evaluator and the VM render identical help text; name errors add a context-aware `did you mean '<name>'?` from the defined functions, globals, locals, and builtins (the same candidate set in both backends). Contract violations suggest fixing the body or the contract; `old(...)`/`result` misuse suggests moving the clause; truthiness errors suggest an explicit comparison; bounds errors give the valid range; overflow suggests 64-bit limits; and so on.
+* **Fragment refusals.** The static checker's UNSUPPORTED verdicts are not errors: they are reported in the verification report with a plain-English reason (`'exp()' is transcendental and outside the SMT fragment; runtime-checked`, `calls to 'h' are outside the SMT fragment (contracts are pure expressions over the interface)`, …) and the clause stays runtime-checked.
+* **Tests.** `crates/helix-core/tests/error_quality.rs` pins the exact header, location, caret, and `help:` line for 40 top errors (and asserts the evaluator and VM render them byte-identically), plus a broader sweep asserting every error has a location and caret.
+
 ## Semantics notes
 
 * **List comprehensions** (`[e for x in it if c]`, stage N4): one `for` clause and an optional `if` filter; the iterable must be a list (`error[type]: list comprehension expects a list, got <type>`), the filter must be a bool, the loop variable is scoped to the comprehension (it shadows an outer binding inside only and does not leak), and the result is a new list. The normative desugaring and the full spec live in `docs/list-comprehensions.md`; multiple `for` clauses and `if` without `for` are syntax errors. A comprehension-returning function compiles to native code when its body fits the native instruction set (G1: `AssertList`/`AssertInt` are native-eligible), and its length contract `@ensures(len(result) == len([x for x in xs if c]))` discharges against the comprehension's own counting loop.
 * **Values**: `int` (i64, checked), `float` (f64), `bool`, `str`, `list` (mutable, reference semantics), `None`. Equality is Python-like across numeric types (`1 == 1.0`, `True == 1`) and structural for lists; ordering across kinds is a type error, while equality across kinds is simply false.
 * **Numeric edge semantics** are Python's, pinned by unit tests: `7 // 2 = 3`, `-7 // 2 = -4`, `-7 % 3 = 1`, `7 / 2 = 3.5`, division by zero (int or float) is a runtime error, float modulo takes the divisor's sign.
 * **Evaluation order** matters for error attribution and is fixed: for `a[i] = v` the right-hand side is evaluated first, then `a`, then `i` (both backends compile in this order).
-* **Errors** all carry file:line:col with a caret excerpt: syntax, name, type, zero-division, index-out-of-bounds, overflow, contract-violation, recursion-limit, step-budget. A run that exceeds `max_call_depth` (64) or the step budget aborts with those errors; the same limits apply to both backends. The step budget exists so a runaway loop fails fast in tests, not as a semantic feature.
+* **Errors** all carry `error[tag]: message`, a `--> file:line:col` location, the source line with a caret excerpt, and a plain-English `help:` suggestion where one exists (G5): syntax, name, type, zero-division, index-out-of-bounds, overflow, contract-violation, recursion-limit, step-budget. Name errors suggest the closest defined name (`did you mean 'total'?`); the evaluator and the VM render identical text, including the help line. A run that exceeds `max_call_depth` (64) or the step budget aborts with those errors; the same limits apply to both backends. The step budget exists so a runaway loop fails fast in tests, not as a semantic feature; the two backends count steps differently, so the step-budget caret marks the expression/instruction where the budget tripped (the tag and message are identical).
 * **`old(x)` cost**: taking snapshots deep-copies list parameters once per call when the function has any `ensures` clause. For a kernel DSL at toy scale this is fine; a later stage can snapshot lazily.
 
 ## Repository layout

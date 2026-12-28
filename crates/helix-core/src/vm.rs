@@ -122,13 +122,48 @@ fn check_slot_init(
     };
     if uninit {
         let name = slot_names.get(s).cloned().unwrap_or_default();
-        return err(
-            ErrorKind::Name,
-            read_span,
-            format!("name '{name}' is not defined"),
-        );
+        return Err(name_error(&name, read_span, slot_names));
     }
     Ok(())
+}
+
+/// The "name is not defined" error with a "did you mean" suggestion from
+/// the local slot names (the evaluator uses the same candidate set).
+fn name_error(name: &str, span: Span, slot_names: &[String]) -> crate::error::HelixError {
+    let mut e = crate::error::HelixError::new(
+        ErrorKind::Name,
+        span,
+        format!("name '{name}' is not defined"),
+    );
+    let cands = slot_names
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|s| !s.starts_with('$'));
+    if let Some(s) = crate::error::suggest_name(name, cands) {
+        e = e.with_help(format!("did you mean '{s}'?"));
+    }
+    e
+}
+
+/// The module-level "name is not defined" error: candidates are the defined
+/// functions, the globals, and the builtins (same set as the evaluator).
+fn global_name_error<'a, F, G>(name: &str, span: Span, functions: F, globals: G) -> crate::error::HelixError
+where
+    F: Iterator<Item = &'a str>,
+    G: Iterator<Item = &'a str>,
+{
+    let mut e = crate::error::HelixError::new(
+        ErrorKind::Name,
+        span,
+        format!("name '{name}' is not defined"),
+    );
+    let cands = functions
+        .chain(globals)
+        .chain(builtins::BUILTIN_NAMES.iter().map(|(n, _)| *n));
+    if let Some(s) = crate::error::suggest_name(name, cands) {
+        e = e.with_help(format!("did you mean '{s}'?"));
+    }
+    e
 }
 
 /// Fused-op shared machinery: read a slot with the exact uninit error the
@@ -151,11 +186,7 @@ fn fused_slot_value(
     };
     if uninit {
         let name = slot_names.get(s).cloned().unwrap_or_default();
-        return err(
-            ErrorKind::Name,
-            read_span,
-            format!("name '{name}' is not defined"),
-        );
+        return Err(name_error(&name, read_span, slot_names));
     }
     Ok(slots[s].clone())
 }
@@ -242,11 +273,7 @@ impl Vm {
                             .get(s)
                             .cloned()
                             .unwrap_or_default();
-                        return err(
-                            ErrorKind::Name,
-                            span,
-                            format!("name '{name}' is not defined"),
-                        );
+                        return Err(name_error(&name, span, &fr.chunk.slot_names));
                     }
                     let v = fr.slots[s].clone();
                     fr.stack.push(v);
@@ -282,11 +309,12 @@ impl Vm {
                             format!("builtin '{name}' cannot be used as a value; call it"),
                         );
                     } else {
-                        return err(
-                            ErrorKind::Name,
+                        return Err(global_name_error(
+                            &name,
                             span,
-                            format!("name '{name}' is not defined"),
-                        );
+                            self.functions.keys().map(|s| s.as_str()),
+                            self.globals.keys().map(|s| s.as_str()),
+                        ));
                     }
                 }
                 Instr::StoreName(idx) => {
@@ -728,11 +756,17 @@ impl Vm {
                 format!("'{name}' is not a function and cannot be called"),
             );
         }
-        err(
+        let mut cands: Vec<&str> = self.functions.keys().map(|s| s.as_str()).collect();
+        cands.extend(builtins::BUILTIN_NAMES.iter().map(|(n, _)| *n));
+        let mut e = crate::error::HelixError::new(
             ErrorKind::Name,
             span,
             format!("unknown function '{name}'"),
-        )
+        );
+        if let Some(s) = crate::error::suggest_name(name, cands) {
+            e = e.with_help(format!("did you mean '{s}'?"));
+        }
+        Err(e)
     }
 
     fn call_function(&mut self, proto: Rc<FnProto>, args: &[Value], span: Span) -> VResult<()> {
@@ -880,11 +914,7 @@ impl Vm {
                     let s = slot as usize;
                     if s >= init.len() || !init[s] {
                         let name = chunk.slot_names.get(s).cloned().unwrap_or_default();
-                        return err(
-                            ErrorKind::Name,
-                            span,
-                            format!("name '{name}' is not defined"),
-                        );
+                        return Err(name_error(&name, span, &chunk.slot_names));
                     }
                     stack.push(slots[s].clone());
                 }
@@ -916,11 +946,12 @@ impl Vm {
                             format!("builtin '{name}' cannot be used as a value; call it"),
                         );
                     } else {
-                        return err(
-                            ErrorKind::Name,
+                        return Err(global_name_error(
+                            &name,
                             span,
-                            format!("name '{name}' is not defined"),
-                        );
+                            self.functions.keys().map(|s| s.as_str()),
+                            self.globals.keys().map(|s| s.as_str()),
+                        ));
                     }
                 }
                 Instr::MakeList(n) => {
@@ -1225,11 +1256,18 @@ impl Vm {
                             ),
                         );
                     } else {
-                        return err(
+                        let mut cands: Vec<&str> =
+                            self.functions.keys().map(|s| s.as_str()).collect();
+                        cands.extend(builtins::BUILTIN_NAMES.iter().map(|(n, _)| *n));
+                        let mut e = crate::error::HelixError::new(
                             ErrorKind::Name,
                             span,
                             format!("unknown function '{name}'"),
                         );
+                        if let Some(s) = crate::error::suggest_name(&name, cands) {
+                            e = e.with_help(format!("did you mean '{s}'?"));
+                        }
+                        return Err(e);
                     }
                 }
                 Instr::CallBuiltin(id, argc) => {

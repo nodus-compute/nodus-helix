@@ -273,11 +273,38 @@ impl<'src> Interp<'src> {
                 format!("builtin '{name}' cannot be used as a value; call it"),
             );
         }
-        err(
+        let is_local = frame.mode == Mode::Function
+            && (frame.locals.contains_key(name)
+                || frame
+                    .assigned
+                    .as_ref()
+                    .map_or(false, |a| a.contains(name)));
+        let mut cands: Vec<&str> = Vec::new();
+        if is_local {
+            cands.extend(
+                frame
+                    .locals
+                    .keys()
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.starts_with('$')),
+            );
+            if let Some(a) = &frame.assigned {
+                cands.extend(a.iter().map(|s| s.as_str()));
+            }
+        } else {
+            cands.extend(self.functions.keys().map(|s| s.as_str()));
+            cands.extend(self.globals.keys().map(|s| s.as_str()));
+            cands.extend(builtins::BUILTIN_NAMES.iter().map(|(n, _)| *n));
+        }
+        let mut e = crate::error::HelixError::new(
             ErrorKind::Name,
             span,
             format!("name '{name}' is not defined"),
-        )
+        );
+        if let Some(s) = crate::error::suggest_name(name, cands) {
+            e = e.with_help(format!("did you mean '{s}'?"));
+        }
+        Err(e)
     }
 
     fn store_name(&mut self, name: &str, value: Value, frame: &mut Frame) {
@@ -589,11 +616,17 @@ impl<'src> Interp<'src> {
                 format!("'{name}' is not a function and cannot be called"),
             );
         }
-        err(
+        let mut cands: Vec<&str> = self.functions.keys().map(|s| s.as_str()).collect();
+        cands.extend(builtins::BUILTIN_NAMES.iter().map(|(n, _)| *n));
+        let mut e = crate::error::HelixError::new(
             ErrorKind::Name,
             span,
             format!("unknown function '{name}'"),
-        )
+        );
+        if let Some(s) = crate::error::suggest_name(name, cands) {
+            e = e.with_help(format!("did you mean '{s}'?"));
+        }
+        Err(e)
     }
 
     fn call_function(&mut self, func: &Rc<FunctionDef>, args: &[Value], span: Span) -> IResult<Value> {
