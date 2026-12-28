@@ -105,6 +105,18 @@ without a label is treated as L0.
     SHA-256 for every elided check, and `helix verify --manifest` re-derives
     it from the source and rejects any mismatch. The manifest records what
     was proven and by which verdict; it does not make the solver sound.
+    R2 states the formal counterpart for the modeled fragment
+    (`proofs/lean/BoundsElision.lean`, no sorry): `bounds_elision_sound`
+    proves that for a counted loop whose index site is discharged under
+    the requires facts (`len(a) = n`, `n ≥ 0`) and the path condition
+    (`0 ≤ i`, `i < n`), every indexing operation in the compiled form
+    (bounds guard elided) is in bounds for any input satisfying the
+    contracts — the `none` (out-of-bounds) branch is never taken. The
+    Lean proof covers the modeled fragment (integer lists, counted loop,
+    one index site); the Z3 gate covers the general case (arbitrary
+    expressions, 2-D lists, forall quantifiers). Both are stated
+    honestly: the theorem is the formal counterpart of the gate, not a
+    replacement for it.
 13. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

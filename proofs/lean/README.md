@@ -57,5 +57,31 @@ bytecode (the Lean compiler is a model of the fragment, not the VM's
 compiler). Helix's runtime-checked loop bounds remain the pragmatic
 counterpart for the full language.
 
+## R2 — bounds-elision soundness (`BoundsElision.lean`)
+
+The Z3 gate (V2) elides the native bounds guard at an index site when the
+discharge proves `0 ≤ i ∧ i < len(a)` under the function's `requires`
+facts and the path condition at the site. `BoundsElision.lean` states and
+proves the formal counterpart for the modeled fragment, with no `sorry`:
+
+* `indexOp` — a compiled list-indexing operation (`none` when out of
+  bounds, `some v` when in bounds).
+* `requiresFacts` / `dischargedAt` — the requires facts (`len(a) = n`,
+  `n ≥ 0`) and the index site's obligation under the path condition
+  (`0 ≤ i`, `i < n`).
+* `bounds_obligation_discharged` — under the requires facts and the path
+  condition, the index is in bounds.
+* `compiledSumGo_in_bounds` / `bounds_elision_sound` — for a counted loop
+  `while i < n: acc = acc + a[i]; i = i + 1` with the bounds guard
+  elided at the index site, every indexing operation in the compiled form
+  is in bounds for any input satisfying the contracts: the compiled loop
+  returns `some s`, never `none`.
+
+Scope (declared): integer lists, a counted loop, one index site. The Z3
+gate covers the general case (arbitrary expressions, 2-D lists, `forall`
+quantifiers); the theorem is the formal counterpart of the gate for the
+modeled fragment, not a replacement for it. THREAT_MODEL hole 12 cites
+both.
+
 Build: `lake build` (or `lake env lean Refinement.lean` for a fast
 single-file check).

@@ -4,4 +4,4 @@ defaultTargets = ["Refinement"]
 
 [[lean_lib]]
 name = "Refinement"
-roots = ["Refinement", "MutantCheck"]
+roots = ["Refinement", "MutantCheck", "BoundsElision"]
