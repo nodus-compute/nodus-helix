@@ -585,55 +585,61 @@ variants on the D5 raw-buffer helpers:
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
-macOS 27.2). Versions: Helix this repo at H (Wave H, release build, rustc
+macOS 27.2). Versions: Helix this repo at I (Wave I, release build, rustc
 1.103.0-nightly), CPython 3.9.6, NumPy 2.0.2, Numba 0.60.0, Codon 0.20.9,
 Julia 1.13.5, Rust 1.103.0-nightly (`rustc -O`). Every kernel is
 single-threaded except NumPy's `A @ B`, which calls Accelerate's BLAS and
-may use multiple threads. All columns were re-measured in one session with
-the H binary.
+may use multiple threads, and Helix's array matmul at n >= 32 (I2
+auto-pick). The dot and softmax rows are from the H session (their code
+paths are unchanged by Wave I); the matmul row was re-measured in one
+session with the I binary (7f0c649) for all columns.
 
-**Methodology.** CPU time, not wall time. Non-Helix tools time the kernel
-loop in-process with a monotonic clock after a warmup call (so JIT
-compilation is excluded), minimum of 3 runs, reported per kernel call.
-Helix has no in-language clock, so its cell is the child process CPU time
-(user+sys) of a timed run (1 + calls kernel calls) minus a one-call warm
-run, minimum of 3 interleaved pairs, divided by calls. All Helix columns
-are the kernel bodies without contract evaluation (the same algorithm the
-other columns run); the cost of the contracts is in the contract-overhead
-table above. `Helix native` is `helix run --vm` with the Cranelift native
-path over lists (H: the driver loop and eligible calls run native-to-native,
-no VM re-entry); `Helix VM` is `HELIX_NO_NATIVE=1`; `Helix array` is the
-same kernel over dense `zeros(n)` arrays with the D5 raw-buffer helpers
-(relu/matmul/softmax; serial, 8×4 NEON micro-kernel for matmul);
-`Helix array+vec` is the array kernel with `HELIX_SIMD_REASSOC=1
-HELIX_VEC_EXP=1` (the opt-in tolerance-gated vectorized dot loop and
-softmax vector exp — its dot and softmax results differ in the last bits);
-`Helix array mt` is `HELIX_MATMUL_THREADS=4` (row-blocked threaded
-matmul, wall-time cell like the non-Helix columns; identical to `Helix
-array` below n=128, where the thread threshold sits, so the n=16–64
-differences are noise).
+**Methodology.** CPU time, not wall time, for single-threaded cells.
+Non-Helix tools time the kernel loop in-process with a monotonic clock
+after a warmup call (so JIT compilation is excluded), minimum of 3 runs,
+reported per kernel call. Helix has no in-language clock, so its cell is
+the child process CPU time (user+sys) of a timed run (1 + calls kernel
+calls) minus a one-call warm run, minimum of 3 interleaved pairs, divided
+by calls. Multithreaded Helix cells (the matmul array cells at n >= 32,
+which auto-pick threads, and the `Helix array mt` column) are wall time,
+like the non-Helix columns, because CPU time would sum the worker threads.
+All Helix columns are the kernel bodies without contract evaluation (the
+same algorithm the other columns run); the cost of the contracts is in
+the contract-overhead table above. `Helix native` is `helix run --vm` with
+the Cranelift native path over lists (H: the driver loop and eligible
+calls run native-to-native, no VM re-entry); `Helix VM` is
+`HELIX_NO_NATIVE=1`; `Helix array` is the same kernel over dense
+`zeros(n)` arrays with the D5 raw-buffer helpers (relu/matmul/softmax;
+8×4 NEON micro-kernel for matmul; serial at n=16, auto-picked 4 threads
+at n=32 and 8 at n=64); `Helix array+vec` is the array kernel with
+`HELIX_SIMD_REASSOC=1 HELIX_VEC_EXP=1` (the opt-in tolerance-gated
+vectorized dot loop and softmax vector exp — its dot and softmax results
+differ in the last bits; matmul is unaffected by those flags and uses the
+same auto-pick); `Helix array mt` is `HELIX_MATMUL_THREADS=4` (row-blocked
+threaded matmul, wall-time cell; at n=32 it matches the auto-pick's 4
+threads, at n=64 the auto-pick uses 8).
 
 | kernel | n | Helix native | Helix VM | Helix array | Helix array+vec | Helix array mt | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | dot | 256 | 1.45 µs | 6.86 µs | 1.50 µs | 0.076 µs | 1.51 µs | 10.08 µs | 0.30 µs | 0.079 µs | 0.093 µs | 0.158 µs | 0.080 µs | 0.34 µs |
 | dot | 512 | 2.87 µs | 12.95 µs | 2.86 µs | 0.138 µs | 2.86 µs | 19.93 µs | 0.40 µs | 0.181 µs | 0.226 µs | 0.243 µs | 0.182 µs | 0.35 µs |
 | dot | 1024 | 5.39 µs | 25.32 µs | 5.66 µs | 0.255 µs | 5.67 µs | 40.73 µs | 0.67 µs | 0.427 µs | 0.510 µs | 0.389 µs | 0.438 µs | 0.60 µs |
-| matmul | 16 | 49.96 µs | 152.54 µs | 0.879 µs | 0.875 µs | 0.890 µs | 207.32 µs | 1.59 µs | 2.53 µs | 2.30 µs | 0.696 µs | 2.30 µs | 1.63 µs |
-| matmul | 32 | 369.84 µs | 1152.69 µs | 3.62 µs | 3.69 µs | 3.55 µs | 1557.98 µs | 9.30 µs | 16.93 µs | 12.32 µs | 2.75 µs | 16.44 µs | 1.79 µs |
-| matmul | 64 | 2846.0 µs | 8961.3 µs | 22.56 µs | 22.33 µs | 22.17 µs | 12372.6 µs | 69.94 µs | 129.73 µs | 106.15 µs | 28.96 µs | 126.21 µs | 3.18 µs |
+| matmul | 16 | 49.94 µs | 151.71 µs | 0.736 µs | 0.819 µs | 0.994 µs | 203.25 µs | 1.59 µs | 2.54 µs | 2.10 µs | 0.650 µs | 2.26 µs | 1.59 µs |
+| matmul | 32 | 362.41 µs | 1138.20 µs | 1.961 µs | 1.991 µs | 2.082 µs | 1579.28 µs | 9.18 µs | 16.90 µs | 12.60 µs | 2.68 µs | 16.20 µs | 1.81 µs |
+| matmul | 64 | 2771.8 µs | 8934.0 µs | 8.099 µs | 8.002 µs | 7.791 µs | 12588.9 µs | 70.69 µs | 130.35 µs | 103.39 µs | 27.87 µs | 124.85 µs | 3.21 µs |
 | softmax | 256 | 8.13 µs | 35.35 µs | 2.07 µs | 0.934 µs | 2.11 µs | 35.58 µs | 2.79 µs | 2.71 µs | 2.17 µs | 1.21 µs | 1.02 µs | 2.07 µs |
 | softmax | 512 | 15.86 µs | 68.99 µs | 4.08 µs | 1.83 µs | 4.00 µs | 75.70 µs | 5.38 µs | 5.31 µs | 3.94 µs | 2.27 µs | 2.18 µs | 2.88 µs |
 | softmax | 1024 | 32.96 µs | 138.49 µs | 8.19 µs | 3.63 µs | 8.23 µs | 160.25 µs | 10.61 µs | 10.50 µs | 7.65 µs | 4.16 µs | 4.17 µs | 3.99 µs |
 
 Columns: `Helix native` = `helix run --vm` over lists (H: driver loop and
 eligible calls native-to-native); `Helix VM` = `HELIX_NO_NATIVE=1`;
-`Helix array` = dense arrays with the D5 raw-buffer helpers (serial, 8×4
-NEON micro-kernel for matmul); `Helix array+vec` =
-`HELIX_SIMD_REASSOC=1 HELIX_VEC_EXP=1` (the opt-in tolerance-gated
-vectorized dot loop and softmax vector exp); `Helix array mt` =
-`HELIX_MATMUL_THREADS=4` (row-blocked threaded matmul, wall-time cell like
-the non-Helix columns; identical to `Helix array` below n=128, where the
-thread threshold sits, so the n=16–64 differences are noise). The Helix
+`Helix array` = dense arrays with the D5 raw-buffer helpers (8×4 NEON
+micro-kernel for matmul; serial at n=16, auto-picked 4 threads at n=32 and
+8 at n=64); `Helix array+vec` = `HELIX_SIMD_REASSOC=1 HELIX_VEC_EXP=1`
+(the opt-in tolerance-gated vectorized dot loop and softmax vector exp);
+`Helix array mt` = `HELIX_MATMUL_THREADS=4` (row-blocked threaded matmul,
+wall-time cell like the non-Helix columns; at n=32 it matches the
+auto-pick's 4 threads, at n=64 the auto-pick uses 8). The Helix
 array cells use larger call counts (25–120 ms of kernel work per timed
 run) so the timed-vs-warm CPU-time difference is well above process
 startup noise; the `Helix array+vec` cells use 5× the calls of the other
@@ -789,14 +795,14 @@ covers negative-NaN, inf and inf*0 inputs bit-for-bit against the scalar
 loop. Per-cell k order is unchanged, so the result is bit-identical to the
 serial path at every thread count (tested at 1/2/4/8/auto and against the
 evaluator). Paired wall-time A/B (serial vs auto, 7 interleaved pairs, min
-of pairs, per call): n=64 20.4 → 8.3 µs (2.5×; across runs serial
-20.3–22.3 µs, auto 8.2–9.4 µs — the machine is shared and the parallel
-cells are noisy); n=32 3.29 → 2.12 µs at 4 threads (1.55×; 8 threads is
+of pairs, per call): n=64 20.4 → 8.10 µs (2.5×; across runs serial
+20.3–22.3 µs, auto 8.0–9.4 µs — the machine is shared and the parallel
+cells are noisy); n=32 3.29 → 1.96 µs at 4 threads (1.68×; 8 threads is
 worse, 2.95 µs, so n=32..63 caps at 4); n=16 stays serial (0.72 µs vs
-0.86 µs at 4 threads). Against NumPy's BLAS in the matrix below: n=32 2.12
-vs 1.76 µs (1.20× behind, within 2×); n=64 8.2 vs 3.12 µs (2.6× behind —
-the 2× target of ≤ 6.35 µs was not met in this session; the best observed
-run was 6.5–6.7 µs, 2.05–2.1× behind). The non-FMA NEON kernel is at ~90% of the non-FMA instruction
+0.86 µs at 4 threads). Against NumPy's BLAS in the matrix below: n=32 1.96
+vs 1.81 µs (1.08× behind, within 2×); n=64 8.10 vs 3.21 µs (2.52× behind
+— the 2× target of ≤ 6.35 µs was not met in this session; the best
+observed run was 6.5–6.7 µs, 2.05–2.1× behind). The non-FMA NEON kernel is at ~90% of the non-FMA instruction
 limit (FMA would halve the ops but change rounding, so it is not used),
 and the remaining gap is the E-core placement of some workers on the
 5P+10E machine plus the result-list allocation (64 row arrays per call).
@@ -812,10 +818,11 @@ vectorized array path (`Helix array+vec`, tolerance-gated: 0.076/0.138/
 at n=512/1024). Honest losses that remain: the default scalar dot paths
 (lists and arrays: 1.45/2.87/5.39 µs and 1.50/2.86/5.66 µs) are 12–18×
 behind Rust/Codon/Julia at all three sizes — the scalar loop, not the call
-boundary (now 0.009 µs, H3); matmul at n=32/64 is 2.0×/7.1× behind
-NumPy's multithreaded BLAS and 1.3× behind Julia's broadcast at n=16/32
-(Helix wins vs Julia broadcast at n=64); and no language beats hand-tuned
-BLAS/cuBLAS on its home turf — that is never claimed.
+boundary (now 0.009 µs, H3); matmul at n=32/64 is 1.08×/2.52× behind
+NumPy's multithreaded BLAS (n=32 within 2×, n=64 outside) and 1.13×
+behind Julia's broadcast at n=16 (Helix wins vs Julia broadcast at n=32
+and n=64); and no language beats hand-tuned BLAS/cuBLAS on its home turf
+— that is never claimed.
 
 **Verification story, one line each.** Helix: contracts checked at
 runtime, Z3 discharge with VERIFIED/CHECKED/UNSUPPORTED labels and
