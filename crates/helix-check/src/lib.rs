@@ -5189,6 +5189,629 @@ fn check_overflow_site(
 }
 
 // ---------------------------------------------------------------------------
+// List elementwise freshness analysis (K2): raw-buffer elementwise loops over
+// provably fresh, unshared local lists
+// ---------------------------------------------------------------------------
+
+/// K2: freshness/uniqueness class of a local variable at a program point.
+/// `FreshList` means the slot holds a list created in this function body
+/// (list literal, list repeat, list concat, comprehension) and no other
+/// live reference to that list exists; `FreshArray` is the same for
+/// `zeros(n)` (handled by the array helper, not a list site). Every other
+/// class is shared and carries why, for the compile-log label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListClass {
+    FreshList,
+    FreshArray,
+    /// Function parameter: an aliased argument.
+    Param,
+    /// Aliased by another name (`alias = out`).
+    Aliased,
+    /// Stored into another list or passed to a call.
+    Captured,
+    /// Not proven fresh (call result, element read, global, unassigned).
+    Unknown,
+}
+
+impl ListClass {
+    fn is_fresh(self) -> bool {
+        matches!(self, ListClass::FreshList | ListClass::FreshArray)
+    }
+
+    fn meet(self, other: ListClass) -> ListClass {
+        if self == other {
+            return self;
+        }
+        match (self, other) {
+            // A fresh list on one path and an array on the other is neither.
+            (ListClass::FreshList, ListClass::FreshArray)
+            | (ListClass::FreshArray, ListClass::FreshList) => ListClass::Unknown,
+            // Fresh on one path and shared on the other: keep the shared
+            // reason for the compile-log label (it is not unshared).
+            (ListClass::FreshList, x) | (ListClass::FreshArray, x) => x,
+            (x, ListClass::FreshList) | (x, ListClass::FreshArray) => x,
+            _ => ListClass::Unknown,
+        }
+    }
+}
+
+fn meet_state(
+    a: &HashMap<String, ListClass>,
+    b: &HashMap<String, ListClass>,
+) -> HashMap<String, ListClass> {
+    let mut out = HashMap::new();
+    for (k, &va) in a {
+        let vb = b.get(k).copied().unwrap_or(ListClass::Unknown);
+        out.insert(k.clone(), va.meet(vb));
+    }
+    for (k, &vb) in b {
+        if !a.contains_key(k) {
+            out.insert(k.clone(), vb.meet(ListClass::Unknown));
+        }
+    }
+    out
+}
+
+/// Mark `name` captured when it currently holds a fresh list (stored into
+/// another list, passed to a call, or used as a plain value).
+fn capture_name(name: &str, state: &mut HashMap<String, ListClass>) {
+    if let Some(c) = state.get_mut(name) {
+        if c.is_fresh() {
+            *c = ListClass::Captured;
+        }
+    }
+}
+
+/// A read of `expr` as a list value without capturing it (the object of an
+/// index read, the argument of `len`, or a list-concat operand: elements
+/// are copied or read, the list handle is not stored). Anything else is a
+/// value use.
+fn read_only_use(expr: &Expr, state: &mut HashMap<String, ListClass>) {
+    match expr {
+        Expr::Name { .. } => {}
+        other => capture_value_uses(other, state),
+    }
+}
+
+fn capture_value_uses(expr: &Expr, state: &mut HashMap<String, ListClass>) {
+    match expr {
+        Expr::Int { .. }
+        | Expr::Float { .. }
+        | Expr::Bool { .. }
+        | Expr::None_ { .. }
+        | Expr::Str { .. }
+        | Expr::Old { .. } => {}
+        Expr::Name { name, .. } => capture_name(name, state),
+        Expr::List { items, .. } => {
+            for it in items {
+                capture_value_uses(it, state);
+            }
+        }
+        Expr::ListComp {
+            expr, iter, cond, ..
+        } => {
+            read_only_use(iter, state);
+            capture_value_uses(expr, state);
+            if let Some(c) = cond {
+                capture_value_uses(c, state);
+            }
+        }
+        Expr::Unary { expr, .. } => capture_value_uses(expr, state),
+        Expr::Binary { op, left, right, .. } => match op {
+            // `[x] * n` / `xs * n`: list repeat copies elements; the list
+            // operand is not captured.
+            BinOp::Mul => {
+                let list_like = |e: &Expr| {
+                    matches!(e, Expr::List { .. } | Expr::ListComp { .. })
+                        || matches!(e, Expr::Name { name, .. } if state.get(name).is_some_and(|c| *c == ListClass::FreshList))
+                };
+                if list_like(left) && !matches!(right.as_ref(), Expr::List { .. } | Expr::ListComp { .. }) {
+                    read_only_use(left, state);
+                    capture_value_uses(right, state);
+                } else if list_like(right) && !matches!(left.as_ref(), Expr::List { .. } | Expr::ListComp { .. }) {
+                    capture_value_uses(left, state);
+                    read_only_use(right, state);
+                } else {
+                    capture_value_uses(left, state);
+                    capture_value_uses(right, state);
+                }
+            }
+            // List concat copies element values; the list handles are not
+            // stored (a list literal operand still captures its own items).
+            BinOp::Add => {
+                read_only_use(left, state);
+                read_only_use(right, state);
+            }
+            _ => {
+                capture_value_uses(left, state);
+                capture_value_uses(right, state);
+            }
+        },
+        Expr::Call { name, args, .. } => {
+            if name == "len" {
+                for a in args {
+                    read_only_use(a, state);
+                }
+            } else {
+                for a in args {
+                    capture_value_uses(a, state);
+                }
+            }
+        }
+        Expr::Index { obj, index, .. } => {
+            read_only_use(obj, state);
+            capture_value_uses(index, state);
+        }
+        Expr::Forall { lo, hi, body, .. }
+        | Expr::Sum { lo, hi, body, .. }
+        | Expr::MaxOf { lo, hi, body, .. } => {
+            capture_value_uses(lo, state);
+            capture_value_uses(hi, state);
+            capture_value_uses(body, state);
+        }
+    }
+}
+
+/// K2: the class of a right-hand-side expression assigned to a variable,
+/// after its value uses have been marked captured.
+fn assign_expr_class(
+    target: &str,
+    value: &Expr,
+    state: &mut HashMap<String, ListClass>,
+) -> ListClass {
+    match value {
+        Expr::Name { name, .. } => {
+            let c = state.get(name).copied().unwrap_or(ListClass::Unknown);
+            if name == target {
+                return c;
+            }
+            match c {
+                ListClass::FreshList | ListClass::FreshArray => {
+                    // `alias = out`: the list now has two names.
+                    state.insert(name.clone(), ListClass::Aliased);
+                    ListClass::Aliased
+                }
+                ListClass::Param => ListClass::Aliased,
+                ListClass::Aliased | ListClass::Captured | ListClass::Unknown => c,
+            }
+        }
+        other => {
+            capture_value_uses(other, state);
+            match other {
+                Expr::List { .. } | Expr::ListComp { .. } => ListClass::FreshList,
+                Expr::Binary { op: BinOp::Add, left, right, .. } => {
+                    let is_list = |e: &Expr| {
+                        matches!(e, Expr::List { .. } | Expr::ListComp { .. })
+                    };
+                    if is_list(left) || is_list(right) {
+                        ListClass::FreshList
+                    } else {
+                        ListClass::Unknown
+                    }
+                }
+                Expr::Binary { op: BinOp::Mul, left, right, .. } => {
+                    let is_list = |e: &Expr| {
+                        matches!(e, Expr::List { .. } | Expr::ListComp { .. })
+                    };
+                    if is_list(left) || is_list(right) {
+                        ListClass::FreshList
+                    } else {
+                        ListClass::Unknown
+                    }
+                }
+                Expr::Call { name, .. } if name == "zeros" => ListClass::FreshArray,
+                _ => ListClass::Unknown,
+            }
+        }
+    }
+}
+
+/// K2: expression tree parsed from a counted elementwise loop body (the
+/// AST mirror of the native matcher's `EwExpr`).
+#[derive(Clone)]
+enum EwAst {
+    Read(String),
+    Scalar(String),
+    Const(f64),
+    Neg(Box<EwAst>),
+    Bin(u8, Box<EwAst>, Box<EwAst>),
+}
+
+fn parse_ew_ast(expr: &Expr, idx: &str, bound: &str) -> Option<EwAst> {
+    match expr {
+        Expr::Index { obj, index, .. } => match (obj.as_ref(), index.as_ref()) {
+            (Expr::Name { name: x, .. }, Expr::Name { name: ix, .. }) if ix == idx => {
+                Some(EwAst::Read(x.clone()))
+            }
+            _ => None,
+        },
+        Expr::Name { name, .. } => {
+            if name == idx || name == bound {
+                None
+            } else {
+                Some(EwAst::Scalar(name.clone()))
+            }
+        }
+        Expr::Float { value, .. } => Some(EwAst::Const(*value)),
+        Expr::Int { value, .. } if value.unsigned_abs() <= (1u64 << 53) => {
+            Some(EwAst::Const(*value as f64))
+        }
+        Expr::Unary { op: UnOp::Neg, expr, .. } => {
+            Some(EwAst::Neg(Box::new(parse_ew_ast(expr, idx, bound)?)))
+        }
+        Expr::Binary { op, left, right, .. } => {
+            let bop = match op {
+                BinOp::Add => 0u8,
+                BinOp::Sub => 1,
+                BinOp::Mul => 2,
+                BinOp::Div => 3,
+                _ => return None,
+            };
+            Some(EwAst::Bin(
+                bop,
+                Box::new(parse_ew_ast(left, idx, bound)?),
+                Box::new(parse_ew_ast(right, idx, bound)?),
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// K2: classify an elementwise expression into the raw-buffer helper's op
+/// numbers (0..=15), the same mapping the native matcher uses. Returns None
+/// when the shape is outside the helper's op set.
+fn classify_ew_ast(expr: &EwAst) -> Option<u64> {
+    match expr {
+        EwAst::Read(_) => Some(0),
+        EwAst::Neg(inner) => match inner.as_ref() {
+            EwAst::Read(_) => Some(1),
+            _ => None,
+        },
+        EwAst::Bin(bop, l, r) => match (l.as_ref(), r.as_ref()) {
+            (EwAst::Read(_), EwAst::Read(_)) => Some(2 + *bop as u64),
+            (EwAst::Read(_), EwAst::Scalar(_) | EwAst::Const(_)) => Some(6 + *bop as u64),
+            (EwAst::Scalar(_) | EwAst::Const(_), EwAst::Read(_)) => Some(10 + *bop as u64),
+            (EwAst::Bin(2, ml, mr), EwAst::Read(_)) if *bop == 0 => match (ml.as_ref(), mr.as_ref()) {
+                (EwAst::Read(_), EwAst::Scalar(_) | EwAst::Const(_)) => Some(14),
+                (EwAst::Scalar(_) | EwAst::Const(_), EwAst::Read(_)) => Some(14),
+                _ => None,
+            },
+            (EwAst::Read(_), EwAst::Bin(2, ml, mr)) if *bop == 0 => match (ml.as_ref(), mr.as_ref()) {
+                (EwAst::Read(_), EwAst::Scalar(_) | EwAst::Const(_)) => Some(15),
+                (EwAst::Scalar(_) | EwAst::Const(_), EwAst::Read(_)) => Some(15),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// K2: a counted elementwise loop candidate: `while i < n: out[i] = expr;
+/// i = i + 1` where `expr` maps to one of the raw-buffer helper's ops.
+struct EwLoopAst {
+    out: String,
+    span: helix_core::span::Span,
+    text: String,
+    #[allow(dead_code)]
+    op: u64,
+}
+
+fn match_ew_loop(cond: &Expr, body: &[Stmt], src: &str) -> Option<EwLoopAst> {
+    let Expr::Binary { op: BinOp::Lt, left, right, .. } = cond else {
+        return None;
+    };
+    let (Expr::Name { name: idx, .. }, Expr::Name { name: bound, .. }) =
+        (left.as_ref(), right.as_ref())
+    else {
+        return None;
+    };
+    if idx == bound || body.len() != 2 {
+        return None;
+    }
+    let Stmt::IndexAssign { obj, index, value, span } = &body[0] else {
+        return None;
+    };
+    let Expr::Name { name: out, .. } = obj else {
+        return None;
+    };
+    let Expr::Name { name: ix, .. } = index else {
+        return None;
+    };
+    if ix != idx || out == idx || out == bound {
+        return None;
+    }
+    let Stmt::Assign { target, value: inc, .. } = &body[1] else {
+        return None;
+    };
+    if target != idx {
+        return None;
+    }
+    let Expr::Binary { op: BinOp::Add, left: il, right: ir, .. } = inc else {
+        return None;
+    };
+    let (Expr::Name { name: iln, .. }, Expr::Int { value: 1, .. }) = (il.as_ref(), ir.as_ref())
+    else {
+        return None;
+    };
+    if iln != idx {
+        return None;
+    }
+    let ast = parse_ew_ast(value, idx, bound)?;
+    let op = classify_ew_ast(&ast)?;
+    let text = src
+        .get(span.start..span.end)
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(EwLoopAst { out: out.clone(), span: *span, text, op })
+}
+
+/// One counted elementwise loop whose output is a list variable, with the
+/// freshness verdict and the compile-log label for the rejected cases.
+#[derive(Clone, Debug)]
+pub struct ListElementwiseSite {
+    pub function: String,
+    pub line: usize,
+    pub span_start: usize,
+    pub span_end: usize,
+    pub text: String,
+    pub out_name: String,
+    pub discharged: bool,
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ListElementwiseReport {
+    pub sites: Vec<ListElementwiseSite>,
+}
+
+impl ListElementwiseReport {
+    pub fn total(&self) -> usize {
+        self.sites.len()
+    }
+
+    pub fn discharged(&self) -> usize {
+        self.sites.iter().filter(|s| s.discharged).count()
+    }
+
+    /// Spans of the `out[i] = expr` assignments whose output list the
+    /// freshness analysis proved fresh and unshared; the native compiler
+    /// may run exactly these loops in the raw-buffer list helper.
+    pub fn discharged_spans(&self) -> HashSet<(usize, usize)> {
+        self.sites
+            .iter()
+            .filter(|s| s.discharged)
+            .map(|s| (s.span_start, s.span_end))
+            .collect()
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for s in &self.sites {
+            let _ = writeln!(
+                out,
+                "  {}  line {}  {}  {}",
+                s.function,
+                s.line,
+                s.text,
+                if s.discharged {
+                    format!(
+                        "raw-buffer list loop (fresh unshared list '{}')",
+                        s.out_name
+                    )
+                } else {
+                    format!(
+                        "list loop stays scalar ({})",
+                        s.reason.as_deref().unwrap_or("not proven fresh")
+                    )
+                }
+            );
+        }
+        let _ = writeln!(
+            out,
+            "list elementwise: {} of {} loops on the raw-buffer path (fresh, unshared output list)",
+            self.discharged(),
+            self.total()
+        );
+        out
+    }
+}
+
+struct ListLocalityCx<'a> {
+    src: &'a str,
+    fname: &'a str,
+    report: &'a mut ListElementwiseReport,
+}
+
+fn list_reason(class: ListClass, out: &str) -> String {
+    match class {
+        ListClass::Param => format!("output '{out}' is a parameter (aliased argument)"),
+        ListClass::Aliased => format!("output '{out}' is shared (aliased by another name)"),
+        ListClass::Captured => {
+            format!("output '{out}' is captured (stored in another list or passed to a call)")
+        }
+        ListClass::Unknown => format!("output '{out}' is not a proven fresh local list"),
+        ListClass::FreshList | ListClass::FreshArray => String::new(),
+    }
+}
+
+fn walk_local_lists_block(
+    stmts: &[Stmt],
+    state: &mut HashMap<String, ListClass>,
+    cx: &mut ListLocalityCx,
+    record: bool,
+) {
+    for stmt in stmts {
+        walk_local_lists_stmt(stmt, state, cx, record);
+    }
+}
+
+fn walk_local_lists_stmt(
+    stmt: &Stmt,
+    state: &mut HashMap<String, ListClass>,
+    cx: &mut ListLocalityCx,
+    record: bool,
+) {
+    match stmt {
+        Stmt::Assign { target, value, .. } => {
+            let class = assign_expr_class(target, value, state);
+            state.insert(target.clone(), class);
+        }
+        Stmt::IndexAssign { obj, index, value, .. } => {
+            if !matches!(obj, Expr::Name { .. }) {
+                capture_value_uses(obj, state);
+            }
+            capture_value_uses(index, state);
+            capture_value_uses(value, state);
+        }
+        Stmt::Expr { expr } => capture_value_uses(expr, state),
+        Stmt::Return { .. } | Stmt::Pass { .. } | Stmt::Def { .. } => {}
+        Stmt::If { arms, else_body, .. } => {
+            let mut cur = state.clone();
+            let mut ends: Vec<HashMap<String, ListClass>> = Vec::new();
+            for arm in arms {
+                capture_value_uses(&arm.cond, &mut cur);
+                let mut s = cur.clone();
+                walk_local_lists_block(&arm.body, &mut s, cx, record);
+                ends.push(s);
+            }
+            let mut end = match else_body {
+                Some(body) => {
+                    let mut s = cur.clone();
+                    walk_local_lists_block(body, &mut s, cx, record);
+                    s
+                }
+                None => cur.clone(),
+            };
+            for s in ends {
+                end = meet_state(&end, &s);
+            }
+            *state = end;
+        }
+        Stmt::While { cond, body, .. } => {
+            // Fixpoint for the loop-header state (aliasing only becomes
+            // more conservative on later iterations), without recording
+            // sites yet; then record the loop itself and its nested sites
+            // once.
+            let mut header = state.clone();
+            capture_value_uses(cond, &mut header);
+            let mut cur = header.clone();
+            for _ in 0..8 {
+                let mut body_state = cur.clone();
+                walk_local_lists_block(body, &mut body_state, cx, false);
+                let next = meet_state(&cur, &body_state);
+                if next == cur {
+                    break;
+                }
+                cur = next;
+            }
+            if record {
+                if let Some(site) = match_ew_loop(cond, body, cx.src) {
+                    let class = cur.get(&site.out).copied().unwrap_or(ListClass::Unknown);
+                    match class {
+                        // Array outputs are the I1a array-helper path, not a
+                        // list site.
+                        ListClass::FreshArray => {}
+                        ListClass::FreshList => {
+                            let line = cx.src[..site.span.start.min(cx.src.len())]
+                                .matches('\n')
+                                .count()
+                                + 1;
+                            cx.report.sites.push(ListElementwiseSite {
+                                function: cx.fname.to_string(),
+                                line,
+                                span_start: site.span.start,
+                                span_end: site.span.end,
+                                text: site.text.clone(),
+                                out_name: site.out.clone(),
+                                discharged: true,
+                                reason: None,
+                            });
+                        }
+                        other => {
+                            let line = cx.src[..site.span.start.min(cx.src.len())]
+                                .matches('\n')
+                                .count()
+                                + 1;
+                            cx.report.sites.push(ListElementwiseSite {
+                                function: cx.fname.to_string(),
+                                line,
+                                span_start: site.span.start,
+                                span_end: site.span.end,
+                                text: site.text.clone(),
+                                out_name: site.out.clone(),
+                                discharged: false,
+                                reason: Some(list_reason(other, &site.out)),
+                            });
+                        }
+                    }
+                }
+            }
+            let mut body_state = cur.clone();
+            walk_local_lists_block(body, &mut body_state, cx, record);
+            *state = meet_state(&cur, &body_state);
+        }
+    }
+}
+
+/// K2: analyze every function body for counted elementwise loops over list
+/// outputs and decide whether the output list is provably a fresh, unshared
+/// local list (created in the function, never a parameter, alias, or
+/// captured reference). Accepted loops may run the exact raw-buffer
+/// elementwise helper over list storage; rejected loops stay scalar and
+/// carry a compile-log label with the reason.
+pub fn discharge_list_elementwise(program: &Program, src: &str) -> ListElementwiseReport {
+    let mut report = ListElementwiseReport::default();
+    for item in &program.items {
+        let Stmt::Def { func, .. } = item else {
+            continue;
+        };
+        let mut state: HashMap<String, ListClass> = HashMap::new();
+        for p in &func.params {
+            state.insert(p.clone(), ListClass::Param);
+        }
+        let mut cx = ListLocalityCx {
+            src,
+            fname: &func.name,
+            report: &mut report,
+        };
+        walk_local_lists_block(&func.body, &mut state, &mut cx, true);
+    }
+    report
+}
+
+/// Build the K2 list-elementwise plan from a report: only loops whose output
+/// list the freshness analysis proved fresh and unshared.
+pub fn list_elementwise_elision(
+    report: &ListElementwiseReport,
+) -> helix_core::ListElementwiseElision {
+    let mut elision = helix_core::ListElementwiseElision::new();
+    for (start, end) in report.discharged_spans() {
+        elision.insert(start, end);
+    }
+    elision
+}
+
+/// Honesty gate for K2 list vectorization: every elided span must be a
+/// discharged site in the same-compile freshness report.
+pub fn assert_list_elementwise_backed(
+    report: &ListElementwiseReport,
+    elision: &helix_core::ListElementwiseElision,
+) -> Result<(), String> {
+    let discharged = report.discharged_spans();
+    for (start, end) in elision.iter() {
+        if !discharged.contains(&(*start, *end)) {
+            return Err(format!(
+                "list elementwise raw-buffer loop at bytes {start}..{end} is not backed by a fresh, unshared output list in this compile"
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // Discharge cache (T3): incremental recompiles
 // ---------------------------------------------------------------------------
 

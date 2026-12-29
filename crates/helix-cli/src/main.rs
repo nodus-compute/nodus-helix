@@ -287,6 +287,8 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             print!("{}", bounds.render());
             let (overflow_report, _overflow_plan) = overflow_plan_for(&program, &src)?;
             print!("{}", overflow_report.render());
+            let (list_ew_report, _list_ew_plan) = list_ew_plan_for(&program, &src)?;
+            print!("{}", list_ew_report.render());
             let _ = bounds_plan;
             if let Some(mpath) = manifest {
                 // R3: re-derive the manifest from the source (fresh check,
@@ -543,6 +545,21 @@ fn overflow_plan_for(
     Ok((report, plan))
 }
 
+/// K2: freshness analysis for counted elementwise loops over list outputs
+/// and the elision plan built from it (only loops whose output list is
+/// proven fresh and unshared enter the plan).
+fn list_ew_plan_for(
+    program: &helix_core::ast::Program,
+    src: &str,
+) -> Result<(helix_check::ListElementwiseReport, helix_core::ListElementwiseElision), CliError> {
+    let report = helix_check::discharge_list_elementwise(program, src);
+    let plan = helix_check::list_elementwise_elision(&report);
+    if let Err(msg) = helix_check::assert_list_elementwise_backed(&report, &plan) {
+        return Err(CliError::Emit(format!("honesty gate: {msg}")));
+    }
+    Ok((report, plan))
+}
+
 /// A/B measurement switch: `HELIX_NO_BOUNDS_ELISION=1` keeps the native
 /// bounds guards even at discharged sites (same binary, same discharge).
 fn bounds_plan_for(report: &helix_check::BoundsReport) -> helix_core::BoundsElision {
@@ -634,6 +651,8 @@ fn exec_file(file: &str, backend: Backend, limits: Limits) -> Result<(), CliErro
     eprint!("{}", bounds.render());
     let (overflow_report, overflow_plan) = overflow_plan_for(&program, &src)?;
     eprint!("{}", overflow_report.render());
+    let (list_ew_report, list_ew_plan) = list_ew_plan_for(&program, &src)?;
+    eprint!("{}", list_ew_report.render());
     let stdout: Rc<RefCell<Vec<u8>>> = Rc::new(RefCell::new(Vec::new()));
     let writer = stdout.clone();
     let sink: helix_core::interp::SharedSink = Rc::new(RefCell::new(move |s: &str| {
@@ -653,6 +672,7 @@ fn exec_file(file: &str, backend: Backend, limits: Limits) -> Result<(), CliErro
         &plan,
         &bounds_plan,
         &overflow_plan,
+        &list_ew_plan,
     ) {
         Ok(()) => Ok(()),
         Err(e) => {

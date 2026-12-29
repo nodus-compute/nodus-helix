@@ -233,6 +233,10 @@ pub struct FnProto {
     /// reassociated sum was statically discharged as overflow-free (I1b):
     /// the native compiler may run those loops with several accumulators.
     pub overflow_elided: Vec<Span>,
+    /// K2: assignment spans of counted elementwise loops whose output list
+    /// the freshness analysis proved to be a fresh, unshared local list:
+    /// the native compiler may run the raw-buffer helper over list storage.
+    pub list_ew_elided: Vec<Span>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -274,17 +278,20 @@ pub fn compile_with_plans(
         verified,
         bounds,
         &crate::verify::OverflowElision::new(),
+        &crate::verify::ListElementwiseElision::new(),
     )
 }
 
-/// Compile with all three elision plans: VERIFIED contract clauses, discharged
-/// bounds checks, and discharged overflow-free integer reductions (I1b).
+/// Compile with all four elision plans: VERIFIED contract clauses, discharged
+/// bounds checks, discharged overflow-free integer reductions (I1b), and
+/// proven fresh/unshared list elementwise loops (K2).
 pub fn compile_with_all_plans(
     program: &Program,
     src: &str,
     verified: &crate::verify::VerifiedClauses,
     bounds: &crate::verify::BoundsElision,
     overflow: &crate::verify::OverflowElision,
+    list_ew: &crate::verify::ListElementwiseElision,
 ) -> CompiledModule {
     let mut module = CompiledModule::default();
 
@@ -301,7 +308,7 @@ pub fn compile_with_all_plans(
     // Compile every top-level function and its contract chunks.
     for stmt in &program.items {
         if let Stmt::Def { func, .. } = stmt {
-            let proto = compile_function(func, src, verified, bounds, overflow);
+            let proto = compile_function(func, src, verified, bounds, overflow, list_ew);
             let idx = module.funcs.len();
             module.func_index.insert(func.name.clone(), idx);
             module.funcs.push(Rc::new(proto));
@@ -318,6 +325,7 @@ fn compile_function(
     verified: &crate::verify::VerifiedClauses,
     bounds: &crate::verify::BoundsElision,
     overflow: &crate::verify::OverflowElision,
+    list_ew: &crate::verify::ListElementwiseElision,
 ) -> FnProto {
     let nparams = func.params.len() as u16;
     let mut has_ensures = false;
@@ -414,6 +422,12 @@ fn compile_function(
             overflow_elided.push(Span::new(*start, *end));
         }
     }
+    let mut list_ew_elided: Vec<Span> = Vec::new();
+    if !list_ew.is_empty() {
+        for (start, end) in list_ew.iter() {
+            list_ew_elided.push(Span::new(*start, *end));
+        }
+    }
     FnProto {
         name: func.name.clone(),
         params: func.params.clone(),
@@ -424,6 +438,7 @@ fn compile_function(
         native: std::cell::OnceCell::new(),
         bounds_elided,
         overflow_elided,
+        list_ew_elided,
     }
 }
 

@@ -790,6 +790,15 @@ pub fn bits_as_i64(b: u64) -> Option<i64> {
     None
 }
 
+/// True when raw bits encode a `Float`: doubles are stored raw and only
+/// −NaN patterns whose top 16 bits fall in the reserved tag band are
+/// canonicalized at construction, so a float word's top 16 bits are never
+/// 0xFFFF (the band used by ints, bools, None, and handles).
+#[inline]
+pub fn bits_is_float(b: u64) -> bool {
+    (b >> 48) != 0xFFFF
+}
+
 #[inline]
 pub fn bits_is_handle(b: u64) -> bool {
     (b & (BAND | NONINT)) == (BAND | NONINT) && (b & 7) == 0

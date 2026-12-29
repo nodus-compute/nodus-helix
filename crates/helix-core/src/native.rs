@@ -516,6 +516,69 @@ pub extern "C" fn helix_rt_ew_array(
     n: u64,
     res: *mut u64,
 ) -> u64 {
+    ew_impl(op, a, b, s, out, i0, n, res, false)
+}
+
+/// K2: elementwise loop whose output list the same-compile freshness
+/// analysis proved to be a fresh, unshared local list (never a parameter,
+/// alias, or captured reference). Identical to `helix_rt_ew_array`, except
+/// the output may be a list and inputs may be lists or arrays. A list of
+/// floats stores the raw double bits in its `Value` buffer, so the same
+/// exact loop runs over it directly; a list input is pre-scanned for
+/// non-float elements (ints, strings, handles) before any write and bails
+/// to the VM when one is found, so results and errors stay the VM's. The
+/// output list is only written by a fresh, unshared local slot, and the
+/// helper is all-or-nothing (no partial writes on bail), so the raw stores
+/// are unobservable until the loop completes.
+#[no_mangle]
+pub extern "C" fn helix_rt_ew_list(
+    op: u64,
+    a: u64,
+    b: u64,
+    s: u64,
+    out: u64,
+    i0: u64,
+    n: u64,
+    res: *mut u64,
+) -> u64 {
+    ew_impl(op, a, b, s, out, i0, n, res, true)
+}
+
+/// K2: raw f64 pointer to a list's `Value` buffer, or None when the value
+/// is not a list or any word in `start..end` is not a Float. Bails on a
+/// borrowed list or a short buffer. Reads only; no writes happen before
+/// every input passes this check.
+fn ew_list_input_ptr(v: u64, start: usize, end: usize) -> Option<*const f64> {
+    if !value::bits_is_handle(v) {
+        return None;
+    }
+    let cell = unsafe { &*((v & INT_PAYLOAD) as *const value::HeapCell) };
+    let value::HeapCell::List(la) = cell else {
+        return None;
+    };
+    if la.borrow.get() < 0 || end > la.len {
+        return None;
+    }
+    let words = la.ptr as *const u64;
+    for i in start..end {
+        if !value::bits_is_float(unsafe { *words.add(i) }) {
+            return None;
+        }
+    }
+    Some(la.ptr as *const f64)
+}
+
+fn ew_impl(
+    op: u64,
+    a: u64,
+    b: u64,
+    s: u64,
+    out: u64,
+    i0: u64,
+    n: u64,
+    res: *mut u64,
+    allow_list_out: bool,
+) -> u64 {
     let Some(i0) = value::bits_as_i64(i0) else { return 1 };
     let Some(nn) = value::bits_as_i64(n) else { return 1 };
     if i0 < 0 || nn < i0 {
@@ -524,33 +587,65 @@ pub extern "C" fn helix_rt_ew_array(
     if !value::bits_is_handle(a) || !value::bits_is_handle(out) {
         return 1;
     }
-    let cell_a = unsafe { &*((a & INT_PAYLOAD) as *const value::HeapCell) };
-    let cell_out = unsafe { &*((out & INT_PAYLOAD) as *const value::HeapCell) };
-    let (value::HeapCell::Array(aa), value::HeapCell::Array(ao)) = (cell_a, cell_out) else {
-        return 1;
-    };
-    if aa.borrow.get() < 0 || ao.borrow.get() < 0 {
-        return 1;
-    }
     let (start, end) = (i0 as usize, nn as usize);
-    if end > aa.len || end > ao.len {
-        return 1;
-    }
     let uses_b = (2..=5).contains(&op) || op == 14 || op == 15;
+    // Inputs first: a list input is float-pre-scanned before any write, so
+    // a bail leaves the output untouched for the VM's scalar loop.
+    let pa: *const f64 = match value::bits_is_handle(a) {
+        true => {
+            let cell_a = unsafe { &*((a & INT_PAYLOAD) as *const value::HeapCell) };
+            match cell_a {
+                value::HeapCell::Array(aa) => {
+                    if aa.borrow.get() < 0 || end > aa.len {
+                        return 1;
+                    }
+                    aa.ptr
+                }
+                value::HeapCell::List(_) => match ew_list_input_ptr(a, start, end) {
+                    Some(p) => p,
+                    None => return 1,
+                },
+                _ => return 1,
+            }
+        }
+        false => return 1,
+    };
     let pb: *const f64 = if uses_b {
         if !value::bits_is_handle(b) {
             return 1;
         }
         let cell_b = unsafe { &*((b & INT_PAYLOAD) as *const value::HeapCell) };
-        let value::HeapCell::Array(ab) = cell_b else {
-            return 1;
-        };
-        if ab.borrow.get() < 0 || end > ab.len {
-            return 1;
+        match cell_b {
+            value::HeapCell::Array(ab) => {
+                if ab.borrow.get() < 0 || end > ab.len {
+                    return 1;
+                }
+                ab.ptr
+            }
+            value::HeapCell::List(_) => match ew_list_input_ptr(b, start, end) {
+                Some(p) => p,
+                None => return 1,
+            },
+            _ => return 1,
         }
-        ab.ptr
     } else {
         std::ptr::null()
+    };
+    let cell_out = unsafe { &*((out & INT_PAYLOAD) as *const value::HeapCell) };
+    let po: *mut f64 = match cell_out {
+        value::HeapCell::Array(ao) => {
+            if ao.borrow.get() < 0 || end > ao.len {
+                return 1;
+            }
+            ao.ptr
+        }
+        value::HeapCell::List(lo) if allow_list_out => {
+            if lo.borrow.get() < 0 || end > lo.len {
+                return 1;
+            }
+            lo.ptr as *mut f64
+        }
+        _ => return 1,
     };
     let sv = if op >= 6 {
         if (s >> 48) < 0xFFF1 {
@@ -563,8 +658,6 @@ pub extern "C" fn helix_rt_ew_array(
     } else {
         0.0
     };
-    let pa: *const f64 = aa.ptr;
-    let po: *mut f64 = ao.ptr;
     let ok = match op {
         0 => ew_run::<0>(pa, pb, po, start, end, sv),
         1 => ew_run::<1>(pa, pb, po, start, end, sv),
@@ -2107,6 +2200,7 @@ fn compile_main(
     jit_builder.symbol("helix_rt_axpy_loop_int", helix_rt_axpy_loop_int as *const u8);
     jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
     jit_builder.symbol("helix_rt_ew_array", helix_rt_ew_array as *const u8);
+    jit_builder.symbol("helix_rt_ew_list", helix_rt_ew_list as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
     jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
@@ -2146,6 +2240,7 @@ fn compile_main(
         axpy_loop_int: declare("helix_rt_axpy_loop_int", 7, true)?,
         relu_array: declare("helix_rt_relu_array", 5, true)?,
         ew_array: declare("helix_rt_ew_array", 8, true)?,
+        ew_list: declare("helix_rt_ew_list", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
         softmax_array: declare("helix_rt_softmax_array", 3, true)?,
     };
@@ -2237,6 +2332,7 @@ fn compile_main(
         chunk,
         bounds_elided: &[],
         overflow_elided: &[],
+        list_ew_elided: &[],
         bounds_elided_count: 0,
         sink_ptr,
         max_steps,
@@ -2661,6 +2757,7 @@ struct Helpers {
     axpy_loop_int: FuncId,
     relu_array: FuncId,
     ew_array: FuncId,
+    ew_list: FuncId,
     matmul_array: FuncId,
     softmax_array: FuncId,
 }
@@ -2691,6 +2788,9 @@ struct Emit<'a, 'b, 'c> {
     /// (V2): the bounds guard is skipped at exactly these sites.
     bounds_elided: &'b [Span],
     overflow_elided: &'b [Span],
+    /// K2: assignment spans of list elementwise loops proven to write a
+    /// fresh, unshared local list.
+    list_ew_elided: &'b [Span],
     bounds_elided_count: usize,
     sink_ptr: CValue,
     max_steps: CValue,
@@ -2763,6 +2863,7 @@ fn compile_into(
     jit_builder.symbol("helix_rt_axpy_loop_int", helix_rt_axpy_loop_int as *const u8);
     jit_builder.symbol("helix_rt_relu_array", helix_rt_relu_array as *const u8);
     jit_builder.symbol("helix_rt_ew_array", helix_rt_ew_array as *const u8);
+    jit_builder.symbol("helix_rt_ew_list", helix_rt_ew_list as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
     jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
@@ -2802,6 +2903,7 @@ fn compile_into(
         axpy_loop_int: declare("helix_rt_axpy_loop_int", 7, true)?,
         relu_array: declare("helix_rt_relu_array", 5, true)?,
         ew_array: declare("helix_rt_ew_array", 8, true)?,
+        ew_list: declare("helix_rt_ew_list", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
         softmax_array: declare("helix_rt_softmax_array", 3, true)?,
     };
@@ -2900,6 +3002,7 @@ fn compile_into(
         chunk,
         bounds_elided: &proto.bounds_elided,
         overflow_elided: &proto.overflow_elided,
+        list_ew_elided: &proto.list_ew_elided,
         bounds_elided_count: 0,
         sink_ptr,
         max_steps,
@@ -3959,6 +4062,16 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
             .is_some_and(|s| self.overflow_elided.contains(s))
     }
 
+    /// K2: true when the instruction's span is a counted elementwise loop
+    /// whose output list the freshness analysis proved to be a fresh,
+    /// unshared local list.
+    fn list_ew_elided_at(&self, i: usize) -> bool {
+        self.chunk
+            .spans
+            .get(i)
+            .is_some_and(|s| self.list_ew_elided.contains(s))
+    }
+
     fn bounds_elided_at(&self, i: usize) -> bool {
         self.chunk
             .spans
@@ -4545,8 +4658,20 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
     /// I1a: call the elementwise helper at the loop header; on success set
     /// the loop index slot to the final index and jump to the exit block.
     fn emit_elementwise_array(&mut self, i: usize, ew: &EwPattern) -> bool {
+        // K2: the output assignment's span is the plan key. A proven
+        // fresh/unshared list output runs the list-capable helper (which
+        // also accepts list inputs with a float pre-scan); every other
+        // loop keeps the array-only helper and bails to the VM on lists.
+        let list_out = self.list_ew_elided_at(ew.exit - 2);
         if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
-            eprintln!("native: elementwise array loop at {} (op {})", i, ew.op);
+            if list_out {
+                eprintln!(
+                    "native: elementwise list loop at {} (op {}, fresh unshared list)",
+                    i, ew.op
+                );
+            } else {
+                eprintln!("native: elementwise array loop at {} (op {})", i, ew.op);
+            }
         }
         let av = self.slot(ew.a as usize);
         let bv = if ew.b == 0 && !matches!(ew.op, 2..=5 | 14 | 15) {
@@ -4563,8 +4688,9 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
         let iv = self.slot(ew.idx as usize);
         let nv = self.slot(ew.n as usize);
         let opk = self.b.ins().iconst(types::I64, ew.op as i64);
+        let helper = if list_out { self.helpers.ew_list } else { self.helpers.ew_array };
         let r = self.call(
-            self.helpers.ew_array,
+            helper,
             &[opk, av, bv, sv, outv, iv, nv, self.vec_out],
         );
         let ok = self.b.ins().icmp_imm(IntCC::Equal, r, 0);

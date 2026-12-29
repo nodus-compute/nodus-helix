@@ -112,3 +112,39 @@ impl OverflowElision {
         self.spans.iter()
     }
 }
+
+/// K2: list elementwise raw-buffer plan. Spans of `out[i] = <expr>` assignments
+/// in counted elementwise loops whose output list the same-compile freshness
+/// analysis proved to be a fresh, unshared local list (never a parameter,
+/// alias, or captured reference). Only these loops may run the raw-buffer
+/// elementwise helper over list storage; every other list loop stays scalar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListElementwiseElision {
+    spans: HashSet<(usize, usize)>,
+}
+
+impl ListElementwiseElision {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert(&mut self, start: usize, end: usize) {
+        self.spans.insert((start, end));
+    }
+
+    pub fn contains(&self, start: usize, end: usize) -> bool {
+        self.spans.contains(&(start, end))
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &(usize, usize)> {
+        self.spans.iter()
+    }
+}

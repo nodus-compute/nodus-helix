@@ -246,6 +246,180 @@ fn d5_helpers_match_scalar_loops_bit_for_bit() {
 }
 
 #[test]
+fn k2_list_elementwise_helper_matches_scalar_loops_bit_for_bit() {
+    // K2: the raw-buffer elementwise helper over list storage. A list of
+    // floats stores raw double bits in its Value buffer, so the same exact
+    // loop runs over it; every op must match the scalar loop bit for bit,
+    // mixed list/array inputs work, and every bail (non-float element,
+    // zero divisor, short list, borrowed, non-double scalar, list output
+    // without the plan) leaves the output untouched.
+    use helix_core::value::Value;
+    let canon = |x: f64| {
+        if x.is_nan() {
+            f64::from_bits(helix_core::value::BITS_POS_NAN)
+        } else {
+            x
+        }
+    };
+    let xs = [1.5, -2.25, 0.5, 3.0, -0.5];
+    let ys = [2.0, 4.0, -1.0, 3.0, 8.0];
+    let list_of = |v: &[f64]| Value::list(v.iter().map(|x| Value::Float(*x)).collect());
+    let a = list_of(&xs);
+    let b = list_of(&ys);
+    let mut res = [0u64; 2];
+    let call_list = |op: u64, a: &Value, b: &Value, s: f64, out: &Value, res: &mut [u64; 2]| {
+        helix_core::native::helix_rt_ew_list(
+            op,
+            a.to_bits(),
+            b.to_bits(),
+            Value::Float(s).to_bits(),
+            out.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(5).to_bits(),
+            res.as_mut_ptr(),
+        )
+    };
+    let expect = |f: &dyn Fn(f64, f64) -> f64| -> Vec<f64> {
+        (0..5)
+            .map(|i| {
+                let r = canon(f(canon(xs[i]), canon(ys[i])));
+                if (r.to_bits() >> 48) == 0xFFFF {
+                    f64::from_bits(helix_core::value::BITS_POS_NAN)
+                } else {
+                    r
+                }
+            })
+            .collect()
+    };
+    for (op, f) in [
+        (0u64, Box::new(|x: f64, _y: f64| x) as Box<dyn Fn(f64, f64) -> f64>),
+        (1, Box::new(|x, _| -x)),
+        (2, Box::new(|x, y| x + y)),
+        (3, Box::new(|x, y| x - y)),
+        (4, Box::new(|x, y| x * y)),
+        (5, Box::new(|x, y| x / y)),
+        (6, Box::new(|x, _| x + 2.5)),
+        (7, Box::new(|x, _| x - 2.5)),
+        (8, Box::new(|x, _| x * 2.5)),
+        (9, Box::new(|x, _| x / 2.5)),
+        (10, Box::new(|x, _| 2.5 + x)),
+        (11, Box::new(|x, _| 2.5 - x)),
+        (12, Box::new(|x, _| 2.5 * x)),
+        (13, Box::new(|x, _| 2.5 / x)),
+        (14, Box::new(|x, y| x * 2.5 + y)),
+        (15, Box::new(|x, y| x + y * 2.5)),
+    ] {
+        let out = list_of(&[7.0; 5]);
+        let rc = call_list(op, &a, &b, 2.5, &out, &mut res);
+        assert_eq!(rc, 0, "op {op} should take the list fast path");
+        let got = out.with_list(|l| {
+            l.iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect::<Vec<f64>>()
+        }).unwrap();
+        let want = expect(&*f);
+        for (g, w) in got.iter().zip(want.iter()) {
+            assert_eq!(g.to_bits(), w.to_bits(), "op {op}: {g} vs {w}");
+        }
+        assert_eq!(res[0], Value::Int(5).to_bits());
+        // Mixed: array input a, list input b, list output.
+        let a_arr = Value::array(xs.to_vec());
+        let out_m = list_of(&[7.0; 5]);
+        let rc = call_list(op, &a_arr, &b, 2.5, &out_m, &mut res);
+        assert_eq!(rc, 0, "op {op} mixed inputs");
+        let got_m = out_m.with_list(|l| {
+            l.iter().map(|v| v.as_f64().unwrap()).collect::<Vec<f64>>()
+        }).unwrap();
+        for (g, w) in got_m.iter().zip(want.iter()) {
+            assert_eq!(g.to_bits(), w.to_bits(), "op {op} mixed: {g} vs {w}");
+        }
+    }
+    // In-place: out and a are the same list handle (fresh local list).
+    let out_ip = list_of(&xs);
+    let rc = call_list(8, &out_ip, &b, 2.0, &out_ip, &mut res);
+    assert_eq!(rc, 0);
+    let got_ip = out_ip.with_list(|l| {
+        l.iter().map(|v| v.as_f64().unwrap()).collect::<Vec<f64>>()
+    }).unwrap();
+    let want_ip: Vec<f64> = xs.iter().map(|x| x * 2.0).collect();
+    for (g, w) in got_ip.iter().zip(want_ip.iter()) {
+        assert_eq!(g.to_bits(), w.to_bits(), "in-place: {g} vs {w}");
+    }
+    // The array-only helper still bails on a list output (unchanged I1a).
+    let out_arr = Value::array(vec![7.0; 5]);
+    assert_eq!(
+        helix_core::native::helix_rt_ew_array(
+            0,
+            a.to_bits(),
+            b.to_bits(),
+            Value::Int(0).to_bits(),
+            out_arr.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(5).to_bits(),
+            res.as_mut_ptr(),
+        ),
+        0
+    );
+    let out_list = list_of(&[7.0; 5]);
+    assert_eq!(
+        helix_core::native::helix_rt_ew_array(
+            0,
+            a.to_bits(),
+            b.to_bits(),
+            Value::Int(0).to_bits(),
+            out_list.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(5).to_bits(),
+            res.as_mut_ptr(),
+        ),
+        1
+    );
+    // Non-float elements in an input list bail before any write: ints,
+    // strings, None, nested lists.
+    for bad in [
+        Value::Int(3),
+        Value::Str("x".into()),
+        Value::None,
+        Value::list(vec![Value::Float(1.0)]),
+    ] {
+        let bad_list = Value::list(vec![Value::Float(1.0), bad, Value::Float(3.0)]);
+        let out = list_of(&[7.0; 5]);
+        assert_eq!(call_list(8, &bad_list, &b, 2.0, &out, &mut res), 1);
+        assert_eq!(
+            out.with_list(|l| l.iter().map(|v| v.as_f64().unwrap()).collect::<Vec<f64>>()).unwrap(),
+            vec![7.0; 5],
+            "a bailed list loop must not write any output"
+        );
+    }
+    // Zero divisor anywhere in a list input bails without writing.
+    let zero_b = list_of(&[1.0, 0.0, 2.0, 3.0, 4.0]);
+    let out = list_of(&[7.0; 5]);
+    assert_eq!(call_list(5, &a, &zero_b, 0.0, &out, &mut res), 1);
+    assert_eq!(
+        out.with_list(|l| l.iter().map(|v| v.as_f64().unwrap()).collect::<Vec<f64>>()).unwrap(),
+        vec![7.0; 5]
+    );
+    // Short list output, non-double scalar, non-list output all bail.
+    let short = list_of(&[0.0; 2]);
+    assert_eq!(call_list(8, &a, &b, 2.0, &short, &mut res), 1);
+    assert_eq!(
+        helix_core::native::helix_rt_ew_list(
+            6,
+            a.to_bits(),
+            b.to_bits(),
+            Value::Bool(true).to_bits(),
+            out_list.to_bits(),
+            Value::Int(0).to_bits(),
+            Value::Int(5).to_bits(),
+            res.as_mut_ptr(),
+        ),
+        1
+    );
+    let not_a_list = Value::Int(4);
+    assert_eq!(call_list(8, &a, &b, 2.0, &not_a_list, &mut res), 1);
+}
+
+#[test]
 fn k1_matmul_large_n_matches_scalar_bit_for_bit() {
     // K1: the default exact matmul (8x4 NEON, no FMA) must stay bit-identical
     // to the scalar k-order loop at large n and on the column tails

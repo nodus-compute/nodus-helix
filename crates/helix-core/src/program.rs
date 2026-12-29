@@ -114,12 +114,14 @@ pub fn run_program_ast_with_plans(
         verified,
         bounds,
         &crate::verify::OverflowElision::new(),
+        &crate::verify::ListElementwiseElision::new(),
     )
 }
 
-/// Run an already-parsed program with all three elision plans: VERIFIED
-/// contract clauses, discharged bounds checks, and discharged overflow-free
-/// integer reductions (I1b).
+/// Run an already-parsed program with all four elision plans: VERIFIED
+/// contract clauses, discharged bounds checks, discharged overflow-free
+/// integer reductions (I1b), and proven fresh/unshared list elementwise
+/// loops (K2).
 pub fn run_program_ast_with_all_plans(
     program: &crate::ast::Program,
     src: &str,
@@ -130,6 +132,7 @@ pub fn run_program_ast_with_all_plans(
     verified: &crate::verify::VerifiedClauses,
     bounds: &crate::verify::BoundsElision,
     overflow: &crate::verify::OverflowElision,
+    list_ew: &crate::verify::ListElementwiseElision,
 ) -> Result<(), HelixError> {
     match backend {
         Backend::Interp => {
@@ -143,7 +146,7 @@ pub fn run_program_ast_with_all_plans(
             interp.run(program)
         }
         Backend::Vm => {
-            let module = compile::compile_with_all_plans(program, src, verified, bounds, overflow);
+            let module = compile::compile_with_all_plans(program, src, verified, bounds, overflow, list_ew);
             let vm = Vm::new(src, filename.to_string(), limits, sink, module);
             vm.run()?;
             Ok(())

@@ -28,4 +28,4 @@ pub use program::{
     run_program_ast_with_plans, run_program_ast_with_verified, run_source,
     run_source_with_verified, Backend,
 };
-pub use verify::{BoundsElision, OverflowElision, VerifiedClauses};
+pub use verify::{BoundsElision, ListElementwiseElision, OverflowElision, VerifiedClauses};

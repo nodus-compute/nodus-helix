@@ -143,14 +143,23 @@ without a label is treated as L0.
     share), so every cell's k order is unchanged and the result is
     bit-identical to the serial path at every thread count (tested at
     1/2/4/8/auto). The default auto-picks threads at n >= 32 (up to 4 at
-    n=32..63, up to 8 at n >= 64, capped by available cores);
+    n=32..127, up to 8 at n >= 128, capped by available cores);
     `HELIX_MATMUL_THREADS=N` overrides it and the debug label reports the
-    chosen count. Contract checks stay at the call boundary. The FMA
+    chosen count. The pool's job slots are process-wide, so the parallel
+    dispatch is serialized by a process-wide mutex (Helix programs are
+    single-threaded; the lock only matters for concurrent host callers).
+    Contract checks stay at the call boundary. The FMA
     matmul kernel (`HELIX_MATMUL_FMA=1`) is opt-in and tolerance-only:
     `vfmaq_f64` rounds once per multiply-add instead of twice, so its
     output differs from the scalar loop in the last bits (max relative
     error 2.1e-16 on the rounding test inputs, inside the 1e-12 gate); the
     default path keeps the exact no-FMA kernel and stays bit-identical.
+    K1 adds an 8x6 FMA column blocking (24 accumulators, no register
+    spills) with 8x4 and 8x2 column tails; `HELIX_MATMUL_8X8=1` selects
+    the 8x8 variant (37 registers, spills on the serial path) for paired
+    A/B. Per-cell k order is unchanged in every blocking, so the FMA path
+    stays deterministic across thread counts and the exact path stays
+    bit-identical.
     The pool's performance-core preference (J2) is scheduling only: an
     affinity tag where supported, else QoS USER_INTERACTIVE on the workers
     and the calling thread plus a preemptible real-time time-constraint
@@ -236,6 +245,35 @@ without a label is treated as L0.
     reassociation at all: each element uses the scalar loop's operations
     and rounding, so it needs no tolerance gate; it bails to the VM on
     non-array, borrowed, short, non-double-scalar or zero-divisor inputs.
+
+19. **List elementwise raw-buffer path trusts the freshness analysis
+    (K2).** A counted elementwise loop over a list output runs the
+    raw-buffer helper (`helix_rt_ew_list`) only when the same-compile
+    freshness analysis in `helix-check` proves the output slot holds a
+    fresh, unshared local list (created in the function body; never a
+    parameter, an alias, a captured reference, or a call result) at the
+    loop header. The honesty gate (`assert_list_elementwise_backed`)
+    refuses any span not in that report, and rejected loops stay scalar
+    with a compile-log label naming the reason. A list of floats stores
+    the raw double bits in its `Value` buffer, so the helper runs the same
+    exact loop (no reassociation, no tolerance gate) over list storage;
+    writing a canonicalized double word back into a `Value` slot is a
+    valid Float value, so the element representation cannot be corrupted.
+    Input lists are float-pre-scanned over the loop range before any
+    write (`bits_is_float`: top 16 bits are never 0xFFFF for a Float) and
+    bail to the VM on an int/string/bool/None/handle element, so the VM's
+    coercion (`int * float`) and its exact type errors with the loop's
+    spans stay authoritative; divisor pre-scans and bounds/borrow checks
+    also run before any write, so the helper is all-or-nothing and a bail
+    leaves the output untouched. A soundness bug in the freshness analysis
+    would let a shared/aliased output list be written speculatively, but
+    because the helper only writes the exact values the scalar loop would
+    write (and never partially on bail), the observable result would still
+    be the scalar loop's; a bug in the float pre-scan would be a
+    wrong-answer bug, and the differential corpus (evaluator vs VM vs
+    native, with and without the plan, including int-element and error
+    cases) is the guard. `HELIX_NO_ARRAY_HELPERS=1` disables the list
+    helper too (paired A/B and scalar fallback).
 
 ## What a checked build guarantees — and does not
 

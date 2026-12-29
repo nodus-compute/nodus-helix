@@ -940,6 +940,51 @@ the K1 rows use fixed one-call warm files; and `helix run --max-steps N`
 because a single n=256 list matmul does 16.7M inner iterations and
 exceeds the default safety net (the default limits are unchanged).
 
+**K2 — list elementwise loops: freshness-gated raw-buffer path (default,
+exact).** The I1a raw-buffer elementwise helper required dense arrays; the
+same counted loop over lists (`out = [0.0] * n; out[i] = a[i] * 2.0`)
+stayed on the scalar loop. The freshness analysis in `helix-check`
+(`discharge_list_elementwise`) now proves whether the output list is a
+fresh, unshared local list — created in the function body (list literal,
+list repeat, list concat, comprehension) and never a parameter, never
+aliased by another name, never captured (stored into another list or
+passed to a call), never a call result — with a meet at branches and a
+fixpoint at loops. Every counted elementwise loop gets a compile-log
+label: `raw-buffer list loop (fresh unshared list 'out')`, or
+`list loop stays scalar (<reason>)` with the reason spelled out
+(`output 'a' is a parameter (aliased argument)`, `shared (aliased by
+another name)`, `captured (stored in another list or passed to a call)`,
+`not a proven fresh local list`); the summary line is `list elementwise:
+N of M loops on the raw-buffer path (fresh, unshared output list)`. The
+accepted assignment spans go into a same-compile plan (honesty gate
+`assert_list_elementwise_backed`), and the native compiler calls
+`helix_rt_ew_list` at exactly those loops; rejected loops call the
+array-only helper and fall back to the VM scalar loop. A list of floats
+stores the raw double bits in its `Value` buffer, so the exact same
+elementwise loop (no reassociation, no tolerance gate) runs over list
+storage directly. List inputs are float-pre-scanned over the loop range
+before any write and bail to the VM when an element is an int, string,
+bool, None, or handle — so `a[i] * 2.0` on int elements keeps the VM's
+coercion, and type, zero-division, and bounds errors stay the VM's with
+the loop's spans; divisor pre-scans and bounds/borrow checks also run
+before any write, so the helper is all-or-nothing and a bail leaves the
+output untouched. Corpus: 13 new programs cover the accept boundary
+(scale, add, saxpy, fresh local input, in-place on a fresh list, partial
+range, branch-merged fresh lists, int-element and NaN/inf inputs), the
+reject boundary (parameter output, alias, captured in a list, captured
+by a call, call result, aliased argument, branch meet), and the runtime
+errors (string element, zero division, bounds); a differential test runs
+the whole corpus with the plan and asserts the accepted and rejected
+loops are both exercised, byte-identical across evaluator, VM, and
+native. Paired A/B (helper vs `HELIX_NO_ARRAY_HELPERS=1` scalar loop, 5
+interleaved pairs, per call, µs): scale 0.239/0.407/0.745 vs
+2.012/3.942/7.670 at n=256/512/1024 (8.4×/9.7×/10.3×); add
+0.326/0.568/1.046 vs 2.357/4.622/9.140 (7.2×/8.1×/8.7×); saxpy
+0.332/0.577/1.072 vs 2.690/5.295/10.496 (8.1×/9.2×/9.8×). The list path
+is slower than the array helper (scale n=1024: 0.745 vs 0.244 µs)
+because of the input float pre-scan and the list allocation; the win over
+the scalar list loop is the claim.
+
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
 wins every softmax cell at n=256/512/1024 (vs Rust, Codon, Julia, Numba,

@@ -142,8 +142,36 @@ pub const CORPUS: &[&str] = &[
     "@requires(len(a) == n and n >= 0)\ndef neg(a, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = -a[i]\n        i = i + 1\n    return out\n\nxs = zeros(3)\nxs[0] = 1.0\nxs[1] = -0.0\nxs[2] = 2.5\nprint(neg(xs, 3))\n",
     "@requires(len(a) == n and len(b) == n and n >= 0)\ndef div(a, b, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] / b[i]\n        i = i + 1\n    return out\n\nxs = zeros(3)\nys = zeros(3)\nxs[0] = 1.0\nxs[1] = -3.0\nxs[2] = 2.0\nys[0] = 2.0\nys[1] = 4.0\nys[2] = -0.5\nprint(div(xs, ys, 3))\n",
     "@requires(len(a) == n and len(b) == n and n >= 0)\ndef div(a, b, n):\n    out = zeros(n)\n    i = 0\n    while i < n:\n        out[i] = a[i] / b[i]\n        i = i + 1\n    return out\n\nxs = zeros(3)\nys = zeros(3)\nxs[0] = 1.0\nys[0] = 2.0\nprint(div(xs, ys, 3))\n",
-    // I1a: the same elementwise loop over lists stays on the scalar path.
-    "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(scale([1.0, -2.0, 3.0], 3))\n",
+    // I1a/K2: the same elementwise loop over lists: the output `out` is a
+    // fresh, unshared local list, so it takes the exact raw-buffer list
+    // helper by default (byte-identical to the scalar loop).
+    "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(scale([1.0, -2.0, 3.0], 3))\nprint(scale([], 0))\n",
+    // K2 accept boundary: two list inputs, scalar local, fresh output.
+    "def add(a, b, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] + b[i]\n        i = i + 1\n    return out\n\ndef saxpy(a, b, s, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * s + b[i]\n        i = i + 1\n    return out\n\nprint(add([1.0, 2.5, -3.0], [0.5, -1.0, 2.0], 3))\nprint(saxpy([1.0, 2.0], [3.0, 4.0], 1.5, 2))\n",
+    // K2 accept boundary: fresh local list input and fresh local output.
+    "def double_all(n):\n    xs = [0.0] * n\n    i = 0\n    while i < n:\n        xs[i] = i * 0.5 - 1.0\n        i = i + 1\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = xs[i] * 2.0\n        i = i + 1\n    return out\n\nprint(double_all(4))\n",
+    // K2 accept boundary: in-place on a fresh unshared local list, and a
+    // partial range loop that leaves the tail untouched.
+    "def dbl_inplace(n):\n    xs = [1.0] * n\n    i = 0\n    while i < n:\n        xs[i] = xs[i] * 2.0\n        i = i + 1\n    return xs\n\ndef part(a, n, m):\n    out = [7.0] * n\n    i = 0\n    while i < m:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(dbl_inplace(4))\nprint(part([1.0, 2.0, 3.0], 3, 2))\n",
+    // K2 runtime bail: a list input with int elements is pre-scanned and
+    // the VM runs the scalar loop (int*float coercion); NaN/inf inputs take
+    // the raw-buffer path with canonicalized results.
+    "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(scale([1, 2, 3], 3))\ninf = 1.0e308 * 10.0\nprint(scale([inf, -inf, inf - inf, 0.0], 4))\n",
+    // K2 reject boundary: the output is a parameter (aliased argument).
+    "def scale_into(a, n):\n    i = 0\n    while i < n:\n        a[i] = a[i] * 2.0\n        i = i + 1\n    return a\n\nprint(scale_into([1.0, 2.0], 2))\n",
+    // K2 reject boundary: the fresh output list is shared by an alias.
+    "def shared(a, n):\n    out = [0.0] * n\n    alias = out\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(shared([1.0, 2.0], 2))\n",
+    // K2 reject boundary: the fresh output list is captured in another list.
+    "def captured(a, n):\n    out = [0.0] * n\n    rows = [] + [out]\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(captured([1.0, 2.0], 2))\n",
+    // K2 reject boundary: the output comes from a call, is passed to a
+    // call, or aliases an argument.
+    "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\ndef fromcall(a, n):\n    out = scale(a, n)\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\ndef cap_call(a, n):\n    out = [0.0] * n\n    tmp = scale(out, n)\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\ndef alias_arg(a, n):\n    out = a\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(fromcall([1.0, 2.0], 2))\nprint(cap_call([1.0, 2.0], 2))\nprint(alias_arg([1.0, 2.0], 2))\n",
+    // K2 errors inside list elementwise loops: type error on a string
+    // element (pre-scan bail to the VM's error), zero division (divisor
+    // pre-scan bail), and a bounds error.
+    "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(scale([\"a\"], 1))\n",
+    "def div(a, b, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] / b[i]\n        i = i + 1\n    return out\n\nprint(div([1.0, 2.0], [1.0, 0.0], 2))\n",
+    "def scale(a, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = a[i] * 2.0\n        i = i + 1\n    return out\n\nprint(scale([1.0, 2.0], 3))\n",
     // I1b: integer reductions. The discharged loop (element bounds + trip
     // bound prove |acc0| + trip * max|g| <= i64::MAX) runs the reassociated
     // integer helper; the unproved loop stays scalar; both are byte-identical

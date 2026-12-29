@@ -96,6 +96,71 @@ fn disassembly_renders_every_opcode_shape() {
     assert!(matmul_text.contains("GetIndexSL"), "{matmul_text}");
 }
 
+/// K2: the freshness-gated list elementwise plan must keep the whole
+/// corpus byte-identical. Accepted loops run the raw-buffer list helper
+/// (native path), rejected loops and runtime bails fall back to the scalar
+/// VM loop; both must match the evaluator's stdout or error byte for byte.
+#[test]
+fn list_elementwise_plan_keeps_corpus_byte_identical() {
+    let run_with = |program: &helix_core::ast::Program,
+                    src: &str,
+                    backend: Backend,
+                    plan: &helix_core::ListElementwiseElision|
+     -> Result<String, String> {
+        let (sink, buf) = helix_core::interp::collecting_sink();
+        let result = helix_core::run_program_ast_with_all_plans(
+            program,
+            src,
+            "test.hx",
+            backend,
+            helix_core::interp::Limits::default(),
+            sink,
+            &helix_core::VerifiedClauses::new(),
+            &helix_core::BoundsElision::new(),
+            &helix_core::OverflowElision::new(),
+            plan,
+        );
+        let out = buf.borrow().join("");
+        result
+            .map(|_| out)
+            .map_err(|e| helix_core::error::render_error_full(&e, src, "test.hx"))
+    };
+    let mut elided_total = 0usize;
+    let mut rejected_total = 0usize;
+    for (i, src) in CORPUS.iter().enumerate() {
+        let program = match helix_core::lexer::lex(src)
+            .ok()
+            .and_then(|t| helix_core::parser::parse(t).ok())
+        {
+            Some(p) => p,
+            None => continue,
+        };
+        let report = helix_check::discharge_list_elementwise(&program, src);
+        let plan = helix_check::list_elementwise_elision(&report);
+        helix_check::assert_list_elementwise_backed(&report, &plan).expect("honesty gate");
+        elided_total += plan.len();
+        rejected_total += report.total() - report.discharged();
+        let interp = run_with(&program, src, Backend::Interp, &helix_core::ListElementwiseElision::new());
+        let vm = run_with(&program, src, Backend::Vm, &plan);
+        match (&interp, &vm) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "corpus[{i}] outputs differ with the K2 plan:\n{src}"),
+            (Err(a), Err(b)) => {
+                assert_eq!(a, b, "corpus[{i}] errors differ with the K2 plan:\n{src}");
+            }
+            (Ok(a), Err(b)) => panic!("corpus[{i}] evaluator ok ({a:?}) but VM failed with the K2 plan:\n{b}\n{src}"),
+            (Err(a), Ok(b)) => panic!("corpus[{i}] evaluator failed:\n{a}\nbut VM ok ({b:?}) with the K2 plan\n{src}"),
+        }
+    }
+    assert!(
+        elided_total >= 8,
+        "the corpus must exercise the raw-buffer list path (only {elided_total} accepted loops)"
+    );
+    assert!(
+        rejected_total >= 5,
+        "the corpus must exercise the reject boundary (only {rejected_total} rejected loops)"
+    );
+}
+
 /// Verification is the compiler's default: with the same-compile Z3
 /// discharge plan, VERIFIED clauses lose their runtime checks. The corpus
 /// must stay byte-identical with and without the plan on both backends.
