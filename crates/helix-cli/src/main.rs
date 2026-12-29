@@ -85,8 +85,11 @@ enum CliError {
 }
 
 const USAGE: &str = "usage:
-  helix run [--vm] <file.hx>    run a program (evaluator, or bytecode VM);
-                                runs the Z3 discharge pass at compile time
+  helix run [--vm] [--max-steps N] <file.hx>
+                                run a program (evaluator, or bytecode VM);
+                                runs the Z3 discharge pass at compile time;
+                                --max-steps raises the 50M-step safety net
+                                (default 50000000)
   helix build <file.hx>         compile with the Z3 discharge pass and report
                                 the per-clause rung report + elision summary
   helix verify <file.hx>        the single human-facing verification report:
@@ -127,9 +130,19 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
         "run" => {
             let mut vm = false;
             let mut file: Option<String> = None;
-            for a in it {
+            let mut max_steps: Option<u64> = None;
+            let mut it = it.peekable();
+            while let Some(a) = it.next() {
                 match a.as_str() {
                     "--vm" => vm = true,
+                    "--max-steps" => {
+                        let v = it.next().ok_or_else(|| {
+                            CliError::Usage("run: --max-steps needs a value".into())
+                        })?;
+                        max_steps = Some(v.parse().map_err(|_| {
+                            CliError::Usage(format!("run: bad --max-steps value '{v}'"))
+                        })?);
+                    }
                     f if f.starts_with('-') => {
                         return Err(CliError::Usage(format!("unknown flag '{a}'")))
                     }
@@ -142,7 +155,11 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 }
             }
             let file = file.ok_or_else(|| CliError::Usage("run: missing file".into()))?;
-            exec_file(&file, if vm { Backend::Vm } else { Backend::Interp })
+            let mut limits = Limits::default();
+            if let Some(m) = max_steps {
+                limits.max_steps = m;
+            }
+            exec_file(&file, if vm { Backend::Vm } else { Backend::Interp }, limits)
         }
         "bench" => {
             let mut warmup = 10usize;
@@ -609,7 +626,7 @@ fn build_native(
     Ok(out_path)
 }
 
-fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
+fn exec_file(file: &str, backend: Backend, limits: Limits) -> Result<(), CliError> {
     let src = std::fs::read_to_string(file)
         .map_err(|e| CliError::Io(format!("cannot read {file}: {e}")))?;
     let (program, report, plan, bounds) = compile_checked(&src, file)?;
@@ -625,7 +642,6 @@ fn exec_file(file: &str, backend: Backend) -> Result<(), CliError> {
         let _ = w.write_all(s.as_bytes());
         let _ = std::io::stdout().write_all(s.as_bytes());
     }));
-    let limits = Limits::default();
     let bounds_plan = bounds_plan_for(&bounds);
     match run_program_ast_with_all_plans(
         &program,

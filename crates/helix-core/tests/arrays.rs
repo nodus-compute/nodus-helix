@@ -246,6 +246,62 @@ fn d5_helpers_match_scalar_loops_bit_for_bit() {
 }
 
 #[test]
+fn k1_matmul_large_n_matches_scalar_bit_for_bit() {
+    // K1: the default exact matmul (8x4 NEON, no FMA) must stay bit-identical
+    // to the scalar k-order loop at large n and on the column tails
+    // (n=128 is 21x6+2 on the FMA blocking, n=256 is 42x6+4; default is
+    // 4-wide so 7/13/14/16/128/256 cover the 1/2/3-column scalar tails and
+    // the full 4-column blocks). Rounding inputs (0.1 steps) make any
+    // k-order change visible in the bits.
+    use helix_core::value::Value;
+    let mut res = [0u64; 2];
+    for n in [7usize, 13, 14, 16, 128, 256] {
+        let a_rows: Vec<Vec<f64>> = (0..n)
+            .map(|r| {
+                (0..n)
+                    .map(|c| ((r * n + c) % 7) as f64 * 0.1 + 0.3)
+                    .collect()
+            })
+            .collect();
+        let b_rows: Vec<Vec<f64>> = (0..n)
+            .map(|r| (0..n).map(|c| ((r + c) % 5) as f64 * 0.1 + 0.7).collect())
+            .collect();
+        let a = Value::list(a_rows.iter().map(|r| Value::array(r.clone())).collect());
+        let b = Value::list(b_rows.iter().map(|r| Value::array(r.clone())).collect());
+        let rc = helix_core::native::helix_rt_matmul_array(
+            a.to_bits(),
+            b.to_bits(),
+            Value::Int(n as i64).to_bits(),
+            res.as_mut_ptr(),
+        );
+        assert_eq!(rc, 0, "n={n} bailed out of the array fast path");
+        let result = unsafe { Value::from_bits(res[0]) };
+        let got: Vec<Vec<f64>> = result
+            .with_list(|rows| {
+                rows.iter()
+                    .map(|row| row.with_array(|r| r.to_vec()).unwrap())
+                    .collect()
+            })
+            .unwrap();
+        for r in 0..n {
+            for c in 0..n {
+                let mut cell = 0.0f64;
+                for k in 0..n {
+                    cell = cell + a_rows[r][k] * b_rows[k][c];
+                }
+                assert_eq!(
+                    got[r][c].to_bits(),
+                    cell.to_bits(),
+                    "n={n} matmul cell ({r},{c}) differs: got {} want {}",
+                    got[r][c],
+                    cell
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn i2_matmul_nan_and_inf_match_scalar_canonicalization() {
     use helix_core::value::Value;
     // I2: the kernel skips per-operation canonicalization and canonicalizes
@@ -342,6 +398,65 @@ fn i2_matmul_nan_and_inf_match_scalar_canonicalization() {
     }
     assert!(nan_cells > 0, "test must exercise NaN cells");
     assert!(inf_cells > 0, "test must exercise inf cells");
+}
+
+#[test]
+fn i2_concurrent_matmul_calls_do_not_share_job_slots() {
+    // The threaded matmul pool is process-wide; two host threads calling
+    // the helper at the same time must both get their own exact result.
+    use helix_core::value::Value;
+    let n = 64usize;
+    let a_rows: Vec<Vec<f64>> = (0..n)
+        .map(|r| (0..n).map(|c| ((r * n + c) % 7) as f64 * 0.5).collect())
+        .collect();
+    let b_rows: Vec<Vec<f64>> = (0..n)
+        .map(|r| (0..n).map(|c| ((r + c) % 5) as f64 * 0.25).collect())
+        .collect();
+    let mut expected = vec![vec![0.0f64; n]; n];
+    for r in 0..n {
+        for c in 0..n {
+            let mut cell = 0.0f64;
+            for k in 0..n {
+                cell = cell + a_rows[r][k] * b_rows[k][c];
+            }
+            expected[r][c] = cell;
+        }
+    }
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let a_rows = a_rows.clone();
+            let b_rows = b_rows.clone();
+            let expected = expected.clone();
+            std::thread::spawn(move || {
+                let a = Value::list(a_rows.iter().map(|r| Value::array(r.clone())).collect());
+                let b = Value::list(b_rows.iter().map(|r| Value::array(r.clone())).collect());
+                let mut res = [0u64; 2];
+                let rc = helix_core::native::helix_rt_matmul_array(
+                    a.to_bits(),
+                    b.to_bits(),
+                    Value::Int(n as i64).to_bits(),
+                    res.as_mut_ptr(),
+                );
+                assert_eq!(rc, 0);
+                let result = unsafe { Value::from_bits(res[0]) };
+                let got: Vec<Vec<f64>> = result
+                    .with_list(|rows| {
+                        rows.iter()
+                            .map(|row| row.with_array(|r| r.to_vec()).unwrap())
+                            .collect()
+                    })
+                    .unwrap();
+                for r in 0..n {
+                    for c in 0..n {
+                        assert_eq!(got[r][c].to_bits(), expected[r][c].to_bits());
+                    }
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().expect("concurrent matmul thread");
+    }
 }
 
 #[test]

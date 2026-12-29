@@ -607,6 +607,115 @@ fn matmul_fma_is_tolerance_gated() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const ARR_MATMUL_K1: &str = "\
+def matmul(A, B, n):
+    result = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            cell = 0.0
+            k = 0
+            while k < n:
+                cell = cell + A[r][k] * B[k][c]
+                k = k + 1
+            row[c] = cell
+            c = c + 1
+        result = result + [row]
+        r = r + 1
+    return result
+
+def run(n):
+    A = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            row[c] = ((r * n + c) % 7) * 0.1 + 0.3
+            c = c + 1
+        A = A + [row]
+        r = r + 1
+    B = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            row[c] = ((r + c) % 5) * 0.1 + 0.7
+            c = c + 1
+        B = B + [row]
+        r = r + 1
+    C = matmul(A, B, n)
+    r = 0
+    while r < n:
+        c = 0
+        while c < n:
+            print(C[r][c])
+            c = c + 1
+        r = r + 1
+
+run(16)
+run(128)
+run(256)
+";
+
+#[test]
+fn k1_matmul_fma_large_n_and_tails() {
+    // K1: the 8x6 FMA blocking (24 accumulators, no spills) with 8x4/8x2
+    // column tails and 8-row blocks must stay within the FMA tolerance at
+    // n=16 (8x4 tail), n=128 (8x2 tail) and n=256 (8x4 tail), be
+    // deterministic across thread counts, and leave the default exact path
+    // untouched (bit-identical to the evaluator at n=64 is covered above).
+    let dir = std::env::temp_dir().join(format!("helix-k1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("matmul_k1.hx");
+    std::fs::write(&file, ARR_MATMUL_K1).expect("write");
+    let base = helix().arg("run").arg("--vm").arg(&file).output().expect("base");
+    assert!(base.status.success(), "base failed: {}", String::from_utf8_lossy(&base.stderr));
+    let fma = helix()
+        .env("HELIX_MATMUL_FMA", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("fma");
+    assert!(fma.status.success(), "fma failed: {}", String::from_utf8_lossy(&fma.stderr));
+    let fma_t1 = helix()
+        .env("HELIX_MATMUL_FMA", "1")
+        .env("HELIX_MATMUL_THREADS", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("fma t1");
+    assert!(fma_t1.status.success(), "fma t1 failed: {}", String::from_utf8_lossy(&fma_t1.stderr));
+    assert_eq!(fma.stdout, fma_t1.stdout, "FMA matmul must be identical across thread counts");
+    let parse = |bytes: &[u8]| -> Vec<f64> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(|l| l.trim().parse::<f64>().expect("float"))
+            .collect()
+    };
+    let a = parse(&base.stdout);
+    let b = parse(&fma.stdout);
+    assert_eq!(a.len(), 16 * 16 + 128 * 128 + 256 * 256);
+    assert_eq!(a.len(), b.len());
+    let mut worst = 0.0f64;
+    let mut differ = 0usize;
+    for (x, y) in a.iter().zip(&b) {
+        if x != y {
+            differ += 1;
+        }
+        let denom = x.abs().max(y.abs()).max(1e-300);
+        worst = worst.max((x - y).abs() / denom);
+    }
+    assert!(worst < 1e-12, "FMA matmul max rel error {worst:.3e}");
+    assert!(differ > 0, "FMA path should differ in the last bits on rounding inputs");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const ARR_MATMUL_SMALL: &str = "\
 def matmul(A, B, n):
     result = []
@@ -653,6 +762,8 @@ def run(n):
 print(run(16))
 print(run(32))
 print(run(64))
+print(run(128))
+print(run(256))
 ";
 
 #[test]
@@ -677,6 +788,10 @@ fn matmul_auto_pick_threshold_labels() {
     assert!(err.contains(&want32), "n=32 auto-pick label missing (wanted {want32:?}):\n{err}");
     let want64 = format!("native: matmul n=64 threads={} blocks=8", cores.clamp(1, 4));
     assert!(err.contains(&want64), "n=64 auto-pick label missing (wanted {want64:?}):\n{err}");
+    let want128 = format!("native: matmul n=128 threads={} blocks=16", cores.clamp(1, 8));
+    assert!(err.contains(&want128), "n=128 auto-pick label missing (wanted {want128:?}):\n{err}");
+    let want256 = format!("native: matmul n=256 threads={} blocks=32", cores.clamp(1, 8));
+    assert!(err.contains(&want256), "n=256 auto-pick label missing (wanted {want256:?}):\n{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

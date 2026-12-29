@@ -19,36 +19,42 @@ JULIA = os.environ.get("JULIA", os.path.expanduser("~/.juliaup/bin/julia"))
 CODON = os.environ.get("CODON_BIN", f"{K}/codon_kernels")
 RUST = os.environ.get("RUST_BIN", f"{K}/rust_kernels")
 
-SIZES = {"dot": [256, 512, 1024], "matmul": [16, 32, 64], "softmax": [256, 512, 1024]}
+SIZES = {"dot": [256, 512, 1024], "matmul": [16, 32, 64, 128, 256], "softmax": [256, 512, 1024]}
 
 def calls_for(tool, kernel, n):
     if tool in ("helix_native", "helix_vm"):
         return {("dot", 256): 40000, ("dot", 512): 20000, ("dot", 1024): 10000,
                 ("matmul", 16): 600, ("matmul", 32): 75, ("matmul", 64): 10,
+                ("matmul", 128): 3, ("matmul", 256): 2,
                 ("softmax", 256): 2500, ("softmax", 512): 4000, ("softmax", 1024): 2500}[(kernel, n)]
     if tool == "helix_array_vec":
         # H: the vectorized cells are fast (0.03-4 us), so use 5x the calls
         # (25-70 ms of kernel work per timed run) to stay above startup noise.
         return {("dot", 256): 1000000, ("dot", 512): 500000, ("dot", 1024): 250000,
                 ("matmul", 16): 40000, ("matmul", 32): 8000, ("matmul", 64): 2000,
+                ("matmul", 128): 2001, ("matmul", 256): 1001,
                 ("softmax", 256): 40000, ("softmax", 512): 20000, ("softmax", 1024): 10000}[(kernel, n)]
     if tool in ("helix_array", "helix_array_mt", "helix_array_fma"):
         # F4: larger call counts so the timed-vs-warm CPU-time difference is
         # well above process-startup noise (25-120 ms of kernel work).
         return {("dot", 256): 200000, ("dot", 512): 100000, ("dot", 1024): 50000,
                 ("matmul", 16): 40000, ("matmul", 32): 8000, ("matmul", 64): 2000,
+                ("matmul", 128): 2001, ("matmul", 256): 1001,
                 ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
     if tool == "cpython":
         return {("dot", 256): 20000, ("dot", 512): 10000, ("dot", 1024): 5000,
                 ("matmul", 16): 500, ("matmul", 32): 100, ("matmul", 64): 15,
+                ("matmul", 128): 30, ("matmul", 256): 8,
                 ("softmax", 256): 4000, ("softmax", 512): 2000, ("softmax", 1024): 1000}[(kernel, n)]
     if tool == "numpy":
         return {("dot", 256): 100000, ("dot", 512): 50000, ("dot", 1024): 25000,
                 ("matmul", 16): 20000, ("matmul", 32): 5000, ("matmul", 64): 500,
+                ("matmul", 128): 200, ("matmul", 256): 50,
                 ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
     # numba, codon, julia, julia_bc, rust
     return {("dot", 256): 200000, ("dot", 512): 100000, ("dot", 1024): 50000,
             ("matmul", 16): 20000, ("matmul", 32): 5000, ("matmul", 64): 500,
+            ("matmul", 128): 500, ("matmul", 256): 100,
             ("softmax", 256): 20000, ("softmax", 512): 10000, ("softmax", 1024): 5000}[(kernel, n)]
 
 def run(cmd, env_extra=None, wall=False):
@@ -83,14 +89,19 @@ def helix_cell(tool, kernel, n, pairs=3):
     elif tool == "helix_array_fma":
         env = {"HELIX_MATMUL_FMA": "1"}
     hdir = f"{ROOT}/helix_array" if tool in ("helix_array", "helix_array_vec", "helix_array_mt", "helix_array_fma") else f"{ROOT}/helix_nc"
-    warm_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_warm.hx"]
+    extra = []
+    if tool in ("helix_native", "helix_vm") and kernel == "matmul" and n >= 128:
+        # A single n=256 scalar list matmul exceeds the default 50M-step
+        # safety net (16.7M inner iterations); raise it for the scalar cells.
+        extra = ["--max-steps", "1000000000"]
+    warm_cmd = [HELIX, "run", "--vm"] + extra + [f"{hdir}/{kernel}_{n}_warm.hx"]
     suffix = "_timed_vec" if tool == "helix_array_vec" and kernel in ("dot", "softmax") else "_timed"
     if tool == "helix_vm" and kernel == "softmax" and n == 1024:
         # 2500 calls exceed the 50M-step budget on the VM; 1000 calls stay
         # under it (the F4 cell timed the error path).
         calls = 1000
         suffix = "_timed_vm"
-    timed_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}{suffix}.hx"]
+    timed_cmd = [HELIX, "run", "--vm"] + extra + [f"{hdir}/{kernel}_{n}{suffix}.hx"]
     warm_t, timed_t = [], []
     out = None
     # I2: the default matmul auto-picks threads at n >= 32, so its cell is

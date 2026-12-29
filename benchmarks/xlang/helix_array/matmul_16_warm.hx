@@ -38,7 +38,7 @@ while r < n:
     B = B + [row]
     r = r + 1
 k = 0
-while k < 101:
+while k < 1:
     C = matmul(A, B, n)
     k = k + 1
 print(C[0][0] + C[n - 1][n - 1])

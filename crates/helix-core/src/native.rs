@@ -688,13 +688,91 @@ fn matmul_rows(
 ) {
     let rb = if matmul_8x4_enabled() { 8 } else { 4 };
     let fma = matmul_fma_enabled();
+    // K1: FMA column blocking. 8x6 (24 accumulators) fits the 32-register
+    // NEON file without spills and beats 8x4 by ~11% at n=256 and 8x8 on
+    // the serial path by 13-16%; 8x8 is within noise of 8x6 on the
+    // parallel path and is kept for A/B via HELIX_MATMUL_8X8=1.
+    let cb = if fma && rb == 8 {
+        if matmul_8x8_enabled() { 8 } else { 6 }
+    } else {
+        4
+    };
     let mut r0 = r_start;
     while r0 < r_end {
         let r1 = (r0 + rb).min(r_end);
         let mut c0 = c_start;
         while c0 < c_end {
-            let c1 = (c0 + 4).min(n);
-            if r1 - r0 == 8 && c1 - c0 == 4 {
+            let c1 = (c0 + cb).min(n);
+            if fma && r1 - r0 == 8 && c1 - c0 == 8 {
+                let mut acc = [[0.0f64; 8]; 8];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    mm8x8_neon_fma(pa, pb, n, r0, c0, &mut acc);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for k in 0..n {
+                    let bk = pb[k].0;
+                    for r in 0..8 {
+                        let a_rk = unsafe { *pa[r0 + r].0.add(k) };
+                        for j in 0..8 {
+                            let bkc = unsafe { *bk.add(c0 + j) };
+                            acc[r][j] = a_rk.mul_add(bkc, acc[r][j]);
+                        }
+                    }
+                }
+                for r in 0..8 {
+                    let row = unsafe { (pc[r0 + r].0 as *mut f64).add(c0) };
+                    for j in 0..8 {
+                        unsafe { *row.add(j) = acc[r][j] };
+                    }
+                }
+            } else if fma && r1 - r0 == 8 && c1 - c0 == 6 {
+                let mut acc = [[0.0f64; 6]; 8];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    mm8x6_neon_fma(pa, pb, n, r0, c0, &mut acc);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for k in 0..n {
+                    let bk = pb[k].0;
+                    for r in 0..8 {
+                        let a_rk = unsafe { *pa[r0 + r].0.add(k) };
+                        for j in 0..6 {
+                            let bkc = unsafe { *bk.add(c0 + j) };
+                            acc[r][j] = a_rk.mul_add(bkc, acc[r][j]);
+                        }
+                    }
+                }
+                for r in 0..8 {
+                    let row = unsafe { (pc[r0 + r].0 as *mut f64).add(c0) };
+                    for j in 0..6 {
+                        unsafe { *row.add(j) = acc[r][j] };
+                    }
+                }
+            } else if fma && r1 - r0 == 8 && c1 - c0 == 2 {
+                let mut acc = [[0.0f64; 2]; 8];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    mm8x2_neon_fma(pa, pb, n, r0, c0, &mut acc);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for k in 0..n {
+                    let bk = pb[k].0;
+                    for r in 0..8 {
+                        let a_rk = unsafe { *pa[r0 + r].0.add(k) };
+                        for j in 0..2 {
+                            let bkc = unsafe { *bk.add(c0 + j) };
+                            acc[r][j] = a_rk.mul_add(bkc, acc[r][j]);
+                        }
+                    }
+                }
+                for r in 0..8 {
+                    let row = unsafe { (pc[r0 + r].0 as *mut f64).add(c0) };
+                    for j in 0..2 {
+                        unsafe { *row.add(j) = acc[r][j] };
+                    }
+                }
+            } else if r1 - r0 == 8 && c1 - c0 == 4 {
                 let mut acc = [[0.0f64; 4]; 8];
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
@@ -789,7 +867,7 @@ fn matmul_rows(
                     }
                 }
             }
-            c0 += 4;
+            c0 += cb;
         }
         r0 += rb;
     }
@@ -902,6 +980,121 @@ unsafe fn mm8x4_neon_fma(
     }
 }
 
+/// K1: 2-wide NEON 8x6 micro-kernel with fused multiply-add (aarch64):
+/// 8 rows x 3 vectors = 24 accumulators + 3 B + 1 A = 28 registers, so it
+/// fits the 32-register NEON file without spills (unlike 8x8).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn mm8x6_neon_fma(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    acc: &mut [[f64; 6]; 8],
+) {
+    use std::arch::aarch64::*;
+    let mut v = [[vdupq_n_f64(0.0); 3]; 8];
+    for r in 0..8 {
+        v[r][0] = vld1q_f64(acc[r].as_ptr());
+        v[r][1] = vld1q_f64(acc[r].as_ptr().add(2));
+        v[r][2] = vld1q_f64(acc[r].as_ptr().add(4));
+    }
+    for k in 0..n {
+        let bk = pb[k].0;
+        let b0 = vld1q_f64(bk.add(c0));
+        let b1 = vld1q_f64(bk.add(c0 + 2));
+        let b2 = vld1q_f64(bk.add(c0 + 4));
+        for r in 0..8 {
+            let a = vdupq_n_f64(*pa[r0 + r].0.add(k));
+            v[r][0] = vfmaq_f64(v[r][0], a, b0);
+            v[r][1] = vfmaq_f64(v[r][1], a, b1);
+            v[r][2] = vfmaq_f64(v[r][2], a, b2);
+        }
+    }
+    for r in 0..8 {
+        vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
+        vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
+        vst1q_f64(acc[r].as_mut_ptr().add(4), v[r][2]);
+    }
+}
+
+/// K1: 2-wide NEON 8x2 micro-kernel with fused multiply-add (aarch64) for
+/// the 2-column tail of the 8x6 blocking.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn mm8x2_neon_fma(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    acc: &mut [[f64; 2]; 8],
+) {
+    use std::arch::aarch64::*;
+    let mut v = [vdupq_n_f64(0.0); 8];
+    for r in 0..8 {
+        v[r] = vld1q_f64(acc[r].as_ptr());
+    }
+    for k in 0..n {
+        let bk = pb[k].0;
+        let b0 = vld1q_f64(bk.add(c0));
+        for r in 0..8 {
+            let a = vdupq_n_f64(*pa[r0 + r].0.add(k));
+            v[r] = vfmaq_f64(v[r], a, b0);
+        }
+    }
+    for r in 0..8 {
+        vst1q_f64(acc[r].as_mut_ptr(), v[r]);
+    }
+}
+
+/// K1: 2-wide NEON 8x8 micro-kernel with fused multiply-add (aarch64).
+/// 8 rows x 8 columns per block: 8 rows x 4 vectors = 32 accumulators, the
+/// 4 B vectors loaded once per k and reused across the 8 rows. With 32
+/// NEON registers the accumulators fill the register file, so the compiler
+/// may spill a few; measured against 8x4 below. FMA is opt-in and
+/// tolerance-gated (HELIX_MATMUL_FMA=1), like the 8x4 FMA kernel.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn mm8x8_neon_fma(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    acc: &mut [[f64; 8]; 8],
+) {
+    use std::arch::aarch64::*;
+    let mut v = [[vdupq_n_f64(0.0); 4]; 8];
+    for r in 0..8 {
+        v[r][0] = vld1q_f64(acc[r].as_ptr());
+        v[r][1] = vld1q_f64(acc[r].as_ptr().add(2));
+        v[r][2] = vld1q_f64(acc[r].as_ptr().add(4));
+        v[r][3] = vld1q_f64(acc[r].as_ptr().add(6));
+    }
+    for k in 0..n {
+        let bk = pb[k].0;
+        let b0 = vld1q_f64(bk.add(c0));
+        let b1 = vld1q_f64(bk.add(c0 + 2));
+        let b2 = vld1q_f64(bk.add(c0 + 4));
+        let b3 = vld1q_f64(bk.add(c0 + 6));
+        for r in 0..8 {
+            let a = vdupq_n_f64(*pa[r0 + r].0.add(k));
+            v[r][0] = vfmaq_f64(v[r][0], a, b0);
+            v[r][1] = vfmaq_f64(v[r][1], a, b1);
+            v[r][2] = vfmaq_f64(v[r][2], a, b2);
+            v[r][3] = vfmaq_f64(v[r][3], a, b3);
+        }
+    }
+    for r in 0..8 {
+        vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
+        vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
+        vst1q_f64(acc[r].as_mut_ptr().add(4), v[r][2]);
+        vst1q_f64(acc[r].as_mut_ptr().add(6), v[r][3]);
+    }
+}
+
 /// J1: 2-wide NEON 4x4 micro-kernel with fused multiply-add (aarch64).
 #[cfg(target_arch = "aarch64")]
 #[inline]
@@ -933,6 +1126,13 @@ unsafe fn mm4x4_neon_fma(
         vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
         vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
     }
+}
+
+/// K1: `HELIX_MATMUL_8X8=1` selects the 8x8 FMA kernel for paired A/B;
+/// the default FMA blocking is 8x6 (24 accumulators, no register spills).
+fn matmul_8x8_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_MATMUL_8X8").is_some())
 }
 
 /// J1 gate: the FMA matmul kernel is opt-in via `HELIX_MATMUL_FMA=1` and
@@ -1272,6 +1472,12 @@ fn matmul_parallel(
     n: usize,
     threads: usize,
 ) {
+    // The job slots and the worker pool are process-wide, so concurrent
+    // calls from different host threads (e.g. parallel tests) must not
+    // overwrite each other's batch: serialize the dispatch. Helix programs
+    // are single-threaded, so there is no contention in normal use.
+    static DISPATCH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _dispatch = DISPATCH.lock().unwrap_or_else(|e| e.into_inner());
     let pool = matmul_pool();
     ensure_matmul_workers(pool, threads.saturating_sub(1));
     let threads = (*pool.workers.lock().unwrap() + 1).min(threads);
