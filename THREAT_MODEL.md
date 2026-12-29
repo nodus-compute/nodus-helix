@@ -133,12 +133,19 @@ without a label is treated as L0.
     (inside the 1e-12 tolerance gate) and its sum is reassociated, so the
     output differs in the last bits; the default path stays bit-identical.
     The 8x4 matmul micro-kernel (NEON 2-wide, no FMA) keeps the per-cell k
-    order and is bit-identical; the no-canonicalization fast path is only
-    taken when the inputs contain no NaN (invalid operations produce the
-    positive default NaN). The opt-in threaded matmul
-    (`HELIX_MATMUL_THREADS=N`, default 1) splits rows only, so every
-    cell's k order is unchanged and the result is bit-identical to the
-    serial path; contract checks stay at the call boundary.
+    order and is bit-identical. The kernel skips per-operation
+    canonicalization and canonicalizes each output cell once; any NaN in a
+    cell's computation makes the cell NaN, which maps to +NaN exactly as
+    the scalar loop's per-operation canonicalization does (a test covers
+    negative-NaN, inf and inf*0 inputs bit-for-bit against the scalar
+    loop). The threaded matmul splits rows only (static row-block
+    assignment across a persistent pool; the calling thread runs its
+    share), so every cell's k order is unchanged and the result is
+    bit-identical to the serial path at every thread count (tested at
+    1/2/4/8/auto). The default auto-picks threads at n >= 64 (up to 8,
+    capped by available cores); `HELIX_MATMUL_THREADS=N` overrides it and
+    the debug label reports the chosen count. Contract checks stay at the
+    call boundary.
 14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

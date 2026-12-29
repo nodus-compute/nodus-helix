@@ -768,6 +768,37 @@ gate):
   n=1024 verify at the call site, and the discharge cache version was
   bumped. THREAT_MODEL hole 18 documents the trust boundary.
 
+**I2 — matmul: thread auto-pick, static row-block pool, direct row
+writes.** The raw-buffer matmul helper now picks its thread count from the
+problem size by default: serial below n=64 (dispatch would cost more than
+the work), up to 8 threads at n >= 64 (capped by the available cores).
+`HELIX_MATMUL_THREADS=N` still overrides it (clamped 1..=16), and the
+`HELIX_NATIVE_DEBUG` label reports the chosen count (`native: matmul n=64
+threads=8 blocks=8` / `native: matmul n=32 serial`). The persistent pool
+uses static row-block assignment (the calling thread runs blocks 0, T, 2T,
+...; worker w runs w, w+T, ...) with one completion decrement per worker,
+so there are no per-block atomics; a lost-wakeup race in the park path
+(notify before the worker slept) was found at 16 threads on a 15-core
+machine and fixed by holding the park mutex across the generation bump and
+notify. The 8x4 NEON micro-kernel (4x4 for 4-row blocks; `HELIX_MATMUL_4X4=1`
+selects 4x4 for A/B) writes directly into the result row arrays — no
+intermediate n×n buffer or copy — and canonicalizes each output cell once
+instead of per operation; rows with no NaN skip the pass, and a test
+covers negative-NaN, inf and inf*0 inputs bit-for-bit against the scalar
+loop. Per-cell k order is unchanged, so the result is bit-identical to the
+serial path at every thread count (tested at 1/2/4/8/auto and against the
+evaluator). Paired wall-time A/B (serial vs auto, 7 interleaved pairs, min
+of pairs, per call): n=64 20.4 → 8.3 µs (2.5×; across runs serial
+20.3–22.3 µs, auto 8.2–9.4 µs — the machine is shared and the parallel
+cells are noisy); n=32 stays serial (auto = serial, 3.2 µs). Against
+NumPy's BLAS in the matrix below: n=32 3.2 vs 1.79 µs (1.8× behind, within
+2×); n=64 8.3 vs 3.18 µs (2.6× behind — the 2× target of ≤ 6.35 µs was
+not met in this session; the best observed run was 6.5–6.7 µs, 2.05–2.1×
+behind). The non-FMA NEON kernel is at ~90% of the non-FMA instruction
+limit (FMA would halve the ops but change rounding, so it is not used),
+and the remaining gap is the E-core placement of some workers on the
+5P+10E machine plus the result-list allocation (64 row arrays per call).
+
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
 wins every softmax cell at n=256/512/1024 (vs Rust, Codon, Julia, Numba,

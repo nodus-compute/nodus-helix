@@ -198,6 +198,7 @@ fn d5_helpers_match_scalar_loops_bit_for_bit() {
         1
     );
 
+
     // softmax: max scan + exp sum + normalize in the scalar loop's order.
     let xs = Value::array(vec![-1.4, -0.3, 0.8, 1.9, -0.7, 0.2, 1.3, -1.1]);
     let rc = helix_core::native::helix_rt_softmax_array(
@@ -242,6 +243,105 @@ fn d5_helpers_match_scalar_loops_bit_for_bit() {
         ),
         1
     );
+}
+
+#[test]
+fn i2_matmul_nan_and_inf_match_scalar_canonicalization() {
+    use helix_core::value::Value;
+    // I2: the kernel skips per-operation canonicalization and canonicalizes
+    // the output cells once; any NaN in a cell's computation must still map
+    // to +NaN exactly like the scalar loop's per-operation canonicalization,
+    // and inf cells must stay inf. n=64 exercises the threaded path.
+    let n = 64usize;
+    let neg_nan = f64::from_bits(0xfff8000000000001);
+    let pos_inf = f64::INFINITY;
+    let neg_inf = f64::NEG_INFINITY;
+    let a_rows: Vec<Vec<f64>> = (0..n)
+        .map(|r| {
+            (0..n)
+                .map(|c| {
+                    if r == 0 {
+                        return pos_inf;
+                    }
+                    match (r + c) % 7 {
+                        0 => neg_nan,
+                        1 => pos_inf,
+                        2 => neg_inf,
+                        3 => 0.0,
+                        _ => ((r * n + c) % 11) as f64 * 0.5 - 2.0,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let b_rows: Vec<Vec<f64>> = (0..n)
+        .map(|r| {
+            (0..n)
+                .map(|c| {
+                    if c == 0 {
+                        return 1.0;
+                    }
+                    match (r * 3 + c) % 5 {
+                        0 => neg_nan,
+                        1 => pos_inf,
+                        2 => neg_inf,
+                        3 => 0.0,
+                        _ => ((r + c) % 13) as f64 * 0.25 - 1.0,
+                    }
+                })
+                .collect()
+        })
+        .collect();
+    let a = Value::list(a_rows.iter().map(|r| Value::array(r.clone())).collect());
+    let b = Value::list(b_rows.iter().map(|r| Value::array(r.clone())).collect());
+    let mut res = [0u64; 2];
+    let rc = helix_core::native::helix_rt_matmul_array(
+        a.to_bits(),
+        b.to_bits(),
+        Value::Int(n as i64).to_bits(),
+        res.as_mut_ptr(),
+    );
+    assert_eq!(rc, 0);
+    let result = unsafe { Value::from_bits(res[0]) };
+    let got: Vec<Vec<f64>> = result
+        .with_list(|rows| {
+            rows.iter()
+                .map(|row| row.with_array(|r| r.to_vec()).unwrap())
+                .collect()
+        })
+        .unwrap();
+    let canon = |x: f64| {
+        if x.is_nan() {
+            f64::from_bits(helix_core::value::BITS_POS_NAN)
+        } else {
+            x
+        }
+    };
+    let mut nan_cells = 0usize;
+    let mut inf_cells = 0usize;
+    for r in 0..n {
+        for c in 0..n {
+            let mut cell = 0.0f64;
+            for k in 0..n {
+                cell = canon(cell + canon(a_rows[r][k] * b_rows[k][c]));
+            }
+            if cell.is_nan() {
+                nan_cells += 1;
+            }
+            if cell.is_infinite() {
+                inf_cells += 1;
+            }
+            assert_eq!(
+                got[r][c].to_bits(),
+                cell.to_bits(),
+                "matmul cell ({r},{c}) differs: got {} expected {}",
+                got[r][c],
+                cell
+            );
+        }
+    }
+    assert!(nan_cells > 0, "test must exercise NaN cells");
+    assert!(inf_cells > 0, "test must exercise inf cells");
 }
 
 #[test]

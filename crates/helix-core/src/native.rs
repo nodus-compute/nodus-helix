@@ -676,78 +676,92 @@ impl SendPtrMut {
 /// `r_start..r_end` row-major; every cell accumulates over k in increasing
 /// order (the scalar loop's order), so the result is bit-identical to the
 /// serial path regardless of how rows are split across threads.
-fn matmul_rows<const CANON: bool>(
+fn matmul_rows(
     pa: &[SendPtr],
     pb: &[SendPtr],
+    pc: &[SendPtr],
     n: usize,
     r_start: usize,
     r_end: usize,
-    c_out: &mut [f64],
+    c_start: usize,
+    c_end: usize,
 ) {
     let rb = if matmul_8x4_enabled() { 8 } else { 4 };
     let mut r0 = r_start;
     while r0 < r_end {
         let r1 = (r0 + rb).min(r_end);
-        let mut c0 = 0;
-        while c0 < n {
+        let mut c0 = c_start;
+        while c0 < c_end {
             let c1 = (c0 + 4).min(n);
-            if rb == 8 && r1 - r0 == 8 && c1 - c0 == 4 {
+            if r1 - r0 == 8 && c1 - c0 == 4 {
                 let mut acc = [[0.0f64; 4]; 8];
-                if CANON {
-                    for k in 0..n {
-                        let bk = pb[k].0;
-                        let b0 = unsafe { *bk.add(c0) };
-                        let b1 = unsafe { *bk.add(c0 + 1) };
-                        let b2 = unsafe { *bk.add(c0 + 2) };
-                        let b3 = unsafe { *bk.add(c0 + 3) };
-                        for r in 0..8 {
-                            let a_rk = unsafe { *pa[r0 + r].0.add(k) };
-                            acc[r][0] = canon_f64(acc[r][0] + canon_f64(a_rk * b0));
-                            acc[r][1] = canon_f64(acc[r][1] + canon_f64(a_rk * b1));
-                            acc[r][2] = canon_f64(acc[r][2] + canon_f64(a_rk * b2));
-                            acc[r][3] = canon_f64(acc[r][3] + canon_f64(a_rk * b3));
-                        }
-                    }
-                } else {
-                    #[cfg(target_arch = "aarch64")]
-                    unsafe {
-                        mm8x4_neon(pa, pb, n, r0, c0, &mut acc);
-                    }
-                    #[cfg(not(target_arch = "aarch64"))]
-                    for k in 0..n {
-                        let bk = pb[k].0;
-                        let b0 = unsafe { *bk.add(c0) };
-                        let b1 = unsafe { *bk.add(c0 + 1) };
-                        let b2 = unsafe { *bk.add(c0 + 2) };
-                        let b3 = unsafe { *bk.add(c0 + 3) };
-                        for r in 0..8 {
-                            let a_rk = unsafe { *pa[r0 + r].0.add(k) };
-                            acc[r][0] += a_rk * b0;
-                            acc[r][1] += a_rk * b1;
-                            acc[r][2] += a_rk * b2;
-                            acc[r][3] += a_rk * b3;
-                        }
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    mm8x4_neon(pa, pb, n, r0, c0, &mut acc);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for k in 0..n {
+                    let bk = pb[k].0;
+                    let b0 = unsafe { *bk.add(c0) };
+                    let b1 = unsafe { *bk.add(c0 + 1) };
+                    let b2 = unsafe { *bk.add(c0 + 2) };
+                    let b3 = unsafe { *bk.add(c0 + 3) };
+                    for r in 0..8 {
+                        let a_rk = unsafe { *pa[r0 + r].0.add(k) };
+                        acc[r][0] += a_rk * b0;
+                        acc[r][1] += a_rk * b1;
+                        acc[r][2] += a_rk * b2;
+                        acc[r][3] += a_rk * b3;
                     }
                 }
                 for r in 0..8 {
+                    let row = unsafe { (pc[r0 + r].0 as *mut f64).add(c0) };
                     for j in 0..4 {
-                        c_out[(r0 + r - r_start) * n + c0 + j] = acc[r][j];
+                        unsafe { *row.add(j) = acc[r][j] };
+                    }
+                }
+            } else if r1 - r0 == 4 && c1 - c0 == 4 {
+                let mut acc = [[0.0f64; 4]; 4];
+                #[cfg(target_arch = "aarch64")]
+                unsafe {
+                    mm4x4_neon(pa, pb, n, r0, c0, &mut acc);
+                }
+                #[cfg(not(target_arch = "aarch64"))]
+                for k in 0..n {
+                    let bk = pb[k].0;
+                    let b0 = unsafe { *bk.add(c0) };
+                    let b1 = unsafe { *bk.add(c0 + 1) };
+                    let b2 = unsafe { *bk.add(c0 + 2) };
+                    let b3 = unsafe { *bk.add(c0 + 3) };
+                    for r in 0..4 {
+                        let a_rk = unsafe { *pa[r0 + r].0.add(k) };
+                        acc[r][0] += a_rk * b0;
+                        acc[r][1] += a_rk * b1;
+                        acc[r][2] += a_rk * b2;
+                        acc[r][3] += a_rk * b3;
+                    }
+                }
+                for r in 0..4 {
+                    let row = unsafe { (pc[r0 + r].0 as *mut f64).add(c0) };
+                    for j in 0..4 {
+                        unsafe { *row.add(j) = acc[r][j] };
                     }
                 }
             } else {
+                for r in r0..r1 {
+                    let row = unsafe { (pc[r].0 as *mut f64).add(c0) };
+                    for j in 0..c1 - c0 {
+                        unsafe { *row.add(j) = 0.0 };
+                    }
+                }
                 for k in 0..n {
                     let bk = pb[k].0;
                     for r in r0..r1 {
                         let a_rk = unsafe { *pa[r].0.add(k) };
-                        let crow = &mut c_out[(r - r_start) * n + c0..(r - r_start) * n + c1];
-                        for (j, cc) in crow.iter_mut().enumerate() {
+                        let row = unsafe { (pc[r].0 as *mut f64).add(c0) };
+                        for j in 0..c1 - c0 {
                             let bkc = unsafe { *bk.add(c0 + j) };
-                            if CANON {
-                                let p = canon_f64(a_rk * bkc);
-                                *cc = canon_f64(*cc + p);
-                            } else {
-                                *cc += a_rk * bkc;
-                            }
+                            unsafe { *row.add(j) += a_rk * bkc };
                         }
                     }
                 }
@@ -793,64 +807,187 @@ unsafe fn mm8x4_neon(
     }
 }
 
-/// F2: true when any element of A or B is NaN. With no NaN inputs, no
-/// negative NaN can arise (invalid operations produce the positive default
-/// NaN), so the `Value::Float` canonicalization is a no-op and the
-/// micro-kernel can skip it; the result stays bit-identical to the scalar
-/// loop either way.
-fn matmul_has_nan(pa: &[SendPtr], pb: &[SendPtr], n: usize) -> bool {
-    for r in 0..n {
-        let ra = pa[r].0;
-        let rb = pb[r].0;
-        for k in 0..n {
-            if unsafe { *ra.add(k) }.is_nan() || unsafe { *rb.add(k) }.is_nan() {
-                return true;
-            }
+/// I2: 2-wide NEON 4x4 micro-kernel (aarch64) for 4-row blocks (finer
+/// parallel granularity at small n). Same per-cell k order and separate
+/// vmulq + vaddq, so the rounding is identical to the scalar loop.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn mm4x4_neon(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    acc: &mut [[f64; 4]; 4],
+) {
+    use std::arch::aarch64::*;
+    let mut v = [[vdupq_n_f64(0.0); 2]; 4];
+    for r in 0..4 {
+        v[r][0] = vld1q_f64(acc[r].as_ptr());
+        v[r][1] = vld1q_f64(acc[r].as_ptr().add(2));
+    }
+    for k in 0..n {
+        let bk = pb[k].0;
+        let b01 = vld1q_f64(bk.add(c0));
+        let b23 = vld1q_f64(bk.add(c0 + 2));
+        for r in 0..4 {
+            let a = vdupq_n_f64(*pa[r0 + r].0.add(k));
+            v[r][0] = vaddq_f64(v[r][0], vmulq_f64(a, b01));
+            v[r][1] = vaddq_f64(v[r][1], vmulq_f64(a, b23));
         }
     }
-    false
+    for r in 0..4 {
+        vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
+        vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
+    }
 }
 
-/// F2: opt-in thread count for the matmul helper (`HELIX_MATMUL_THREADS=N`,
-/// clamped to 1..=16; default 1 = serial). Parallelism is over rows only.
-fn matmul_threads() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| {
+/// Cached `HELIX_NATIVE_DEBUG` check for the runtime matmul path.
+fn native_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_NATIVE_DEBUG").is_some())
+}
+
+/// I2: thread count for the matmul helper. `HELIX_MATMUL_THREADS=N` is an
+/// explicit override (clamped to 1..=16); otherwise the count is picked
+/// from the problem size: serial below n=64 (dispatch would cost more than
+/// the work), up to 8 threads (the calling thread runs one row block) at
+/// n >= 64. Parallelism is over rows only, so the result is bit-identical
+/// to the serial path at every thread count.
+fn matmul_threads(n: usize) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| {
         std::env::var("HELIX_MATMUL_THREADS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|n| n.clamp(1, 16))
+    });
+    if let Some(t) = env {
+        return t;
+    }
+    if n < 64 {
+        return 1;
+    }
+    static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cores = *CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|c| c.get())
             .unwrap_or(1)
+    });
+    cores.clamp(1, 8)
+}
+
+/// I2: one row-block job for the lock-free matmul pool. The pointers are
+/// valid for the duration of the call: the calling thread waits for
+/// `pending == 0` before returning, so no worker touches a job after the
+/// call's stack data goes away.
+#[derive(Clone, Copy)]
+struct MatmulJob {
+    pa: *const SendPtr,
+    pb: *const SendPtr,
+    n: usize,
+    r_start: usize,
+    r_end: usize,
+    c_start: usize,
+    c_end: usize,
+    pc: *const SendPtr,
+}
+
+struct JobSlots {
+    slots: Vec<std::cell::UnsafeCell<MatmulJob>>,
+}
+unsafe impl Sync for JobSlots {}
+unsafe impl Send for JobSlots {}
+
+const MAX_MATMUL_JOBS: usize = 2048;
+
+fn matmul_jobs() -> &'static JobSlots {
+    static SLOTS: std::sync::OnceLock<JobSlots> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| JobSlots {
+        slots: (0..MAX_MATMUL_JOBS)
+            .map(|_| {
+                std::cell::UnsafeCell::new(MatmulJob {
+                    pa: std::ptr::null(),
+                    pb: std::ptr::null(),
+                    n: 0,
+                    r_start: 0,
+                    r_end: 0,
+                    c_start: 0,
+                    c_end: 0,
+                    pc: std::ptr::null(),
+                })
+            })
+            .collect(),
     })
 }
 
-type PoolJob = Box<dyn FnOnce() + Send>;
-
 struct PoolShared {
-    queue: std::sync::Mutex<std::collections::VecDeque<PoolJob>>,
-    cv: std::sync::Condvar,
+    /// Bumped by the calling thread after publishing a batch of jobs.
+    gen: std::sync::atomic::AtomicU64,
+    /// Number of jobs in the current batch.
+    nblocks: std::sync::atomic::AtomicUsize,
+    /// Threads participating in the current batch (main + workers).
+    threads: std::sync::atomic::AtomicUsize,
+    /// Jobs not yet finished.
     pending: std::sync::atomic::AtomicUsize,
-    done: std::sync::Mutex<()>,
+    /// Workers parked on the condvar (notify only when > 0).
+    parked: std::sync::atomic::AtomicUsize,
+    park_mutex: std::sync::Mutex<()>,
+    park_cv: std::sync::Condvar,
+    done_mutex: std::sync::Mutex<()>,
     done_cv: std::sync::Condvar,
 }
 
+/// I2: spin iterations before a worker parks (or the calling thread sleeps
+/// on the completion condvar). Back-to-back calls keep the workers hot; an
+/// idle pool parks after ~100 us.
+const POOL_SPIN: u32 = 1_000_000;
+
 impl PoolShared {
-    fn worker(&self) {
+    fn finish_one(&self) {
+        if self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+            let _g = self.done_mutex.lock().unwrap();
+            self.done_cv.notify_all();
+        }
+    }
+
+    fn worker(&self, w: usize) {
+        let mut seen = 0u64;
         loop {
-            let job = {
-                let mut q = self.queue.lock().unwrap();
-                loop {
-                    if let Some(j) = q.pop_front() {
-                        break j;
-                    }
-                    q = self.cv.wait(q).unwrap();
+            // Spin briefly for a new batch (back-to-back calls).
+            let mut spins = 0u32;
+            while spins < POOL_SPIN {
+                if self.gen.load(std::sync::atomic::Ordering::Acquire) != seen {
+                    break;
                 }
-            };
-            job();
-            if self.pending.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
-                let _g = self.done.lock().unwrap();
-                self.done_cv.notify_all();
+                std::hint::black_box(0);
+                spins += 1;
             }
+            if self.gen.load(std::sync::atomic::Ordering::Acquire) == seen {
+                self.parked.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                let mut g = self.park_mutex.lock().unwrap();
+                while self.gen.load(std::sync::atomic::Ordering::Acquire) == seen {
+                    g = self.park_cv.wait(g).unwrap();
+                }
+                drop(g);
+                self.parked.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            seen = self.gen.load(std::sync::atomic::Ordering::Acquire);
+            let nb = self.nblocks.load(std::sync::atomic::Ordering::Acquire);
+            let threads = self.threads.load(std::sync::atomic::Ordering::Acquire);
+            let slots = matmul_jobs();
+            let mut i = w;
+            while i < nb {
+                let job = unsafe { *slots.slots[i].get() };
+                let pa = unsafe { std::slice::from_raw_parts(job.pa, job.n) };
+                let pb = unsafe { std::slice::from_raw_parts(job.pb, job.n) };
+                let pc = unsafe { std::slice::from_raw_parts(job.pc, job.n) };
+                matmul_rows(
+                    pa, pb, pc, job.n, job.r_start, job.r_end, job.c_start, job.c_end,
+                );
+                i += threads;
+            }
+            self.finish_one();
         }
     }
 }
@@ -860,79 +997,145 @@ struct MatmulPool {
     workers: usize,
 }
 
-/// F2: lazy persistent worker pool (spawned once on the first threaded
-/// matmul call; the calling thread runs one row block itself).
+/// F2/I2: lazy persistent worker pool (spawned once on the first threaded
+/// matmul call; the calling thread runs its share of the batch).
 fn matmul_pool(threads: usize) -> &'static MatmulPool {
     static POOL: std::sync::OnceLock<MatmulPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let shared = std::sync::Arc::new(PoolShared {
-            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            cv: std::sync::Condvar::new(),
+            gen: std::sync::atomic::AtomicU64::new(0),
+            nblocks: std::sync::atomic::AtomicUsize::new(0),
+            threads: std::sync::atomic::AtomicUsize::new(0),
             pending: std::sync::atomic::AtomicUsize::new(0),
-            done: std::sync::Mutex::new(()),
+            parked: std::sync::atomic::AtomicUsize::new(0),
+            park_mutex: std::sync::Mutex::new(()),
+            park_cv: std::sync::Condvar::new(),
+            done_mutex: std::sync::Mutex::new(()),
             done_cv: std::sync::Condvar::new(),
         });
         let workers = threads.saturating_sub(1);
-        for _ in 0..workers {
+        for w in 1..=workers {
             let s = shared.clone();
-            std::thread::spawn(move || s.worker());
+            std::thread::spawn(move || {
+                #[cfg(target_os = "macos")]
+                unsafe {
+                    // Ask macOS to schedule the worker on a performance core
+                    // (QOS_CLASS_USER_INTERACTIVE = 0x21).
+                    extern "C" {
+                        fn pthread_set_qos_class_self_np(qos_class: u32, priority: i32) -> i32;
+                    }
+                    let rc = pthread_set_qos_class_self_np(0x21, 0);
+                    if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
+                        eprintln!("native: worker qos rc={rc}");
+                    }
+                }
+                s.worker(w);
+            });
         }
         MatmulPool { shared, workers }
     })
 }
 
-/// F2: row-blocked parallel matmul. Rows are split into `threads` blocks;
-/// each block runs the same `matmul_rows` (per-cell k order unchanged), so
-/// the result is bit-identical to the serial path.
-fn matmul_parallel<const CANON: bool>(
+/// F2/I2: row-blocked parallel matmul. Rows are split into blocks of 8
+/// rows (the micro-kernel's row block) and published as a batch; the
+/// calling thread runs blocks 0, threads, 2*threads, ... and worker w runs
+/// blocks w, w+threads, ... (static assignment: no per-block atomics, one
+/// completion decrement per worker). Each block runs the same
+/// `matmul_rows` (per-cell k order unchanged), so the result is
+/// bit-identical to the serial path at every thread count.
+fn matmul_parallel(
     pa: &[SendPtr],
     pb: &[SendPtr],
+    pc: &[SendPtr],
     n: usize,
-    c: &mut [f64],
     threads: usize,
 ) {
     let pool = matmul_pool(threads);
     let threads = (pool.workers + 1).min(threads);
-    if threads <= 1 || n < 128 {
-        matmul_rows::<CANON>(pa, pb, n, 0, n, c);
+    let rblock = 8usize;
+    let cblock = n.max(1);
+    let nr = (n + rblock - 1) / rblock;
+    let nc = 1usize;
+    let nblocks = nr * nc;
+    if threads <= 1 || n < 8 || nblocks <= 1 || nblocks > MAX_MATMUL_JOBS {
+        matmul_rows(pa, pb, pc, n, 0, n, 0, n);
         return;
     }
-    let chunk_rows = (n + threads - 1) / threads;
-    let mut chunks: Vec<(usize, usize, SendPtrMut)> = Vec::with_capacity(threads);
-    for (ti, chunk) in c.chunks_mut(chunk_rows * n).enumerate() {
-        let r_start = ti * chunk_rows;
-        let r_end = (r_start + chunk_rows).min(n);
-        if r_start >= r_end {
-            continue;
+    if native_debug() {
+        eprintln!(
+            "native: matmul n={} threads={} blocks={} (auto-picked or HELIX_MATMUL_THREADS)",
+            n, threads, nblocks
+        );
+    }
+    let slots = matmul_jobs();
+    let mut bi = 0;
+    for ri in 0..nr {
+        let r_start = ri * rblock;
+        let r_end = (r_start + rblock).min(n);
+        for ci in 0..nc {
+            let c_start = ci * cblock;
+            let c_end = (c_start + cblock).min(n);
+            let job = MatmulJob {
+                pa: pa.as_ptr(),
+                pb: pb.as_ptr(),
+                n,
+                r_start,
+                r_end,
+                c_start,
+                c_end,
+                pc: pc.as_ptr(),
+            };
+            unsafe { *slots.slots[bi].get() = job };
+            bi += 1;
         }
-        chunks.push((r_start, r_end, SendPtrMut(chunk.as_mut_ptr())));
     }
-    if chunks.len() <= 1 {
-        matmul_rows::<CANON>(pa, pb, n, 0, n, c);
-        return;
-    }
-    let spa = std::sync::Arc::new(pa.to_vec());
-    let spb = std::sync::Arc::new(pb.to_vec());
-    let nchunks = chunks.len();
+    pool.shared
+        .nblocks
+        .store(nblocks, std::sync::atomic::Ordering::Release);
+    pool.shared
+        .threads
+        .store(threads, std::sync::atomic::Ordering::Release);
     pool.shared
         .pending
-        .store(nchunks - 1, std::sync::atomic::Ordering::Release);
-    for &(r_start, r_end, ptr) in &chunks[1..] {
-        let spa = spa.clone();
-        let spb = spb.clone();
-        let job: PoolJob = Box::new(move || {
-            let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.get(), (r_end - r_start) * n) };
-            matmul_rows::<CANON>(&spa, &spb, n, r_start, r_end, chunk);
-        });
-        pool.shared.queue.lock().unwrap().push_back(job);
+        .store(threads - 1, std::sync::atomic::Ordering::Release);
+    if pool.shared.parked.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        // Hold park_mutex across the gen bump and notify so a worker that
+        // has decided to park cannot sleep after the notify (lost wakeup).
+        let _g = pool.shared.park_mutex.lock().unwrap();
+        pool.shared
+            .gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        pool.shared.park_cv.notify_all();
+    } else {
+        pool.shared
+            .gen
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     }
-    pool.shared.cv.notify_all();
-    let (r_start, r_end, ptr) = chunks[0];
-    let chunk = unsafe { std::slice::from_raw_parts_mut(ptr.get(), (r_end - r_start) * n) };
-    matmul_rows::<CANON>(pa, pb, n, r_start, r_end, chunk);
-    let mut g = pool.shared.done.lock().unwrap();
+    // The calling thread runs blocks 0, threads, 2*threads, ...; worker w
+    // runs blocks w, w+threads, ... (static assignment: no per-block
+    // atomics, one completion decrement per worker).
+    let mut i = 0usize;
+    while i < nblocks {
+        let job = unsafe { *slots.slots[i].get() };
+        matmul_rows(
+            pa, pb, pc, n, job.r_start, job.r_end, job.c_start, job.c_end,
+        );
+        i += threads;
+    }
+    // Wait for the workers: spin briefly (the common case for back-to-back
+    // calls), then sleep on the completion condvar.
+    let mut spins = 0u32;
     while pool.shared.pending.load(std::sync::atomic::Ordering::Acquire) != 0 {
-        g = pool.shared.done_cv.wait(g).unwrap();
+        if spins < POOL_SPIN {
+            std::hint::black_box(0);
+            spins += 1;
+            continue;
+        }
+        let mut g = pool.shared.done_mutex.lock().unwrap();
+        while pool.shared.pending.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            g = pool.shared.done_cv.wait(g).unwrap();
+        }
+        break;
     }
 }
 
@@ -969,8 +1172,8 @@ pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -
     }
     let rows_a = unsafe { std::slice::from_raw_parts(la.ptr, la.len) };
     let rows_b = unsafe { std::slice::from_raw_parts(lb.ptr, lb.len) };
-    let mut pa: Vec<*const f64> = Vec::with_capacity(n);
-    let mut pb: Vec<*const f64> = Vec::with_capacity(n);
+    let mut spa: Vec<SendPtr> = Vec::with_capacity(n);
+    let mut spb: Vec<SendPtr> = Vec::with_capacity(n);
     for r in 0..n {
         let va = rows_a[r].to_bits();
         let vb = rows_b[r].to_bits();
@@ -985,27 +1188,41 @@ pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -
         if aa.borrow.get() < 0 || ab.borrow.get() < 0 || aa.len < n || ab.len < n {
             return 1;
         }
-        pa.push(aa.ptr);
-        pb.push(ab.ptr);
+        spa.push(SendPtr(aa.ptr));
+        spb.push(SendPtr(ab.ptr));
     }
-    let mut c = vec![0.0f64; n * n];
-    let spa: Vec<SendPtr> = pa.iter().map(|p| SendPtr(*p)).collect();
-    let spb: Vec<SendPtr> = pb.iter().map(|p| SendPtr(*p)).collect();
-    let threads = matmul_threads();
-    if matmul_has_nan(&spa, &spb, n) {
-        if threads > 1 {
-            matmul_parallel::<true>(&spa, &spb, n, &mut c, threads);
-        } else {
-            matmul_rows::<true>(&spa, &spb, n, 0, n, &mut c);
-        }
-    } else if threads > 1 {
-        matmul_parallel::<false>(&spa, &spb, n, &mut c, threads);
+    // The kernel writes every cell of every row, so the row buffers need no
+    // zeroing and no intermediate n*n copy.
+    let row_bufs: Vec<Vec<f64>> = (0..n)
+        .map(|_| {
+            let mut v: Vec<f64> = Vec::with_capacity(n);
+            unsafe { v.set_len(n) };
+            v
+        })
+        .collect();
+    let spc: Vec<SendPtr> = row_bufs.iter().map(|r| SendPtr(r.as_ptr())).collect();
+    let threads = matmul_threads(n);
+    if threads > 1 {
+        matmul_parallel(&spa, &spb, &spc, n, threads);
     } else {
-        matmul_rows::<false>(&spa, &spb, n, 0, n, &mut c);
+        if native_debug() {
+            eprintln!("native: matmul n={} serial (below the thread threshold or HELIX_MATMUL_THREADS=1)", n);
+        }
+        matmul_rows(&spa, &spb, &spc, n, 0, n, 0, n);
     }
+    // Canonicalize the output cells like Value::Float: the kernel skips the
+    // per-operation canonicalization (a no-op for non-NaN values), and any
+    // NaN in a cell's computation makes the cell NaN, which maps to +NaN
+    // here exactly as the scalar loop's per-operation canonicalization does.
+    // Rows with no NaN (the common case) skip the per-cell pass.
     let mut rows: Vec<Value> = Vec::with_capacity(n);
-    for r in 0..n {
-        rows.push(Value::array(c[r * n..(r + 1) * n].to_vec()));
+    for mut row in row_bufs {
+        if row.iter().any(|x| x.is_nan()) {
+            for x in row.iter_mut() {
+                *x = canon_f64(*x);
+            }
+        }
+        rows.push(Value::array(row));
     }
     let result = Value::list(rows);
     unsafe {

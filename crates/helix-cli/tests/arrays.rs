@@ -305,26 +305,168 @@ print(C[63][17])
 
 #[test]
 fn threaded_matmul_is_bit_identical_to_serial() {
-    // F2: the opt-in row-blocked threaded matmul (HELIX_MATMUL_THREADS=4)
-    // must produce exactly the serial path's output (per-cell k order is
-    // unchanged; parallelism is over rows only).
+    // F2/I2: the row-blocked threaded matmul must produce exactly the serial
+    // path's output at every thread count (per-cell k order is unchanged;
+    // parallelism is over rows only). At n=128 the default auto-picks
+    // threads; HELIX_MATMUL_THREADS overrides the count.
     let dir = std::env::temp_dir().join(format!("helix-f2-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let file = dir.join("matmul_threads.hx");
     std::fs::write(&file, ARR_MATMUL_128).expect("write");
 
-    let serial = helix().arg("run").arg("--vm").arg(&file).output().expect("serial");
-    assert!(serial.status.success());
-    let threaded = helix()
-        .env("HELIX_MATMUL_THREADS", "4")
+    let eval = helix().arg("run").arg(&file).output().expect("eval");
+    assert!(eval.status.success());
+    let serial = helix()
+        .env("HELIX_MATMUL_THREADS", "1")
         .arg("run")
         .arg("--vm")
         .arg(&file)
         .output()
-        .expect("threaded");
-    assert!(threaded.status.success());
-    assert_eq!(serial.stdout, threaded.stdout, "threaded matmul must be bit-identical to serial");
-    let eval = helix().arg("run").arg(&file).output().expect("eval");
+        .expect("serial");
+    assert!(serial.status.success());
     assert_eq!(serial.stdout, eval.stdout, "serial matmul must match the evaluator");
+    for th in ["2", "4", "8"] {
+        let threaded = helix()
+            .env("HELIX_MATMUL_THREADS", th)
+            .arg("run")
+            .arg("--vm")
+            .arg(&file)
+            .output()
+            .expect("threaded");
+        assert!(threaded.status.success());
+        assert_eq!(
+            serial.stdout, threaded.stdout,
+            "threaded matmul (threads={th}) must be bit-identical to serial"
+        );
+    }
+    // Default (auto-pick) at n=128 is threaded and bit-identical too.
+    let auto = helix().arg("run").arg("--vm").arg(&file).output().expect("auto");
+    assert!(auto.status.success());
+    assert_eq!(serial.stdout, auto.stdout, "auto-picked matmul must be bit-identical to serial");
+    // The debug label reports the auto-picked thread count and the override.
+    let auto_dbg = helix()
+        .env("HELIX_NATIVE_DEBUG", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("auto dbg");
+    let auto_err = String::from_utf8_lossy(&auto_dbg.stderr);
+    let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1).clamp(1, 8);
+    let want = format!("native: matmul n=128 threads={cores} blocks=");
+    assert!(
+        auto_err.contains(&want),
+        "auto-pick label missing (wanted {want:?}):\n{auto_err}"
+    );
+    let serial_dbg = helix()
+        .env("HELIX_NATIVE_DEBUG", "1")
+        .env("HELIX_MATMUL_THREADS", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("serial dbg");
+    let serial_err = String::from_utf8_lossy(&serial_dbg.stderr);
+    assert!(
+        serial_err.contains("native: matmul n=128 serial"),
+        "serial label missing:\n{serial_err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const ARR_MATMUL_NAN: &str = "\
+@requires(n >= 0)
+@requires(len(A) == n and len(B) == n)
+@requires(forall(r, 0, n, len(A[r]) == n and len(B[r]) == n))
+def matmul(A, B, n):
+    result = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            cell = 0.0
+            k = 0
+            while k < n:
+                cell = cell + A[r][k] * B[k][c]
+                k = k + 1
+            row[c] = cell
+            c = c + 1
+        result = result + [row]
+        r = r + 1
+    return result
+
+n = 64
+inf = 1.0e308 * 10.0
+nan = inf - inf
+A = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        if r == 0:
+            row[c] = inf
+        elif (r + c) % 7 == 0:
+            row[c] = nan
+        elif (r + c) % 7 == 1:
+            row[c] = -inf
+        elif (r + c) % 7 == 2:
+            row[c] = 0.0
+        else:
+            row[c] = ((r * n + c) % 11) * 0.5 - 2.0
+        c = c + 1
+    A = A + [row]
+    r = r + 1
+B = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        if c == 0:
+            row[c] = 1.0
+        elif (r * 3 + c) % 5 == 0:
+            row[c] = nan
+        elif (r * 3 + c) % 5 == 1:
+            row[c] = inf
+        elif (r * 3 + c) % 5 == 2:
+            row[c] = -inf
+        elif (r * 3 + c) % 5 == 3:
+            row[c] = 0.0
+        else:
+            row[c] = ((r + c) % 13) * 0.25 - 1.0
+        c = c + 1
+    B = B + [row]
+    r = r + 1
+C = matmul(A, B, n)
+print(C[0][0])
+print(C[0][1])
+print(C[1][0])
+print(C[1][1])
+print(C[63][63])
+";
+
+#[test]
+fn matmul_nan_and_inf_match_evaluator() {
+    // I2: the kernel canonicalizes output cells once instead of per
+    // operation; NaN and inf cells must print exactly like the evaluator's
+    // scalar loop (n=64 exercises the threaded path).
+    let dir = std::env::temp_dir().join(format!("helix-i2-nan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("matmul_nan.hx");
+    std::fs::write(&file, ARR_MATMUL_NAN).expect("write");
+    let eval = helix().arg("run").arg(&file).output().expect("eval");
+    assert!(eval.status.success(), "eval failed: {}", String::from_utf8_lossy(&eval.stderr));
+    let native = helix().arg("run").arg("--vm").arg(&file).output().expect("native");
+    assert!(native.status.success(), "native failed: {}", String::from_utf8_lossy(&native.stderr));
+    assert_eq!(
+        String::from_utf8_lossy(&eval.stdout),
+        String::from_utf8_lossy(&native.stdout),
+        "NaN/inf matmul output must match the evaluator"
+    );
+    let out = String::from_utf8_lossy(&native.stdout);
+    assert!(out.contains("inf"), "expected an inf cell: {out}");
+    assert!(out.contains("nan"), "expected a nan cell: {out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
