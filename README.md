@@ -807,6 +807,23 @@ limit (FMA would halve the ops but change rounding, so it is not used),
 and the remaining gap is the E-core placement of some workers on the
 5P+10E machine plus the result-list allocation (64 row arrays per call).
 
+**J1 — FMA matmul micro-kernel (opt-in, tolerance-gated).**
+`HELIX_MATMUL_FMA=1` selects a fused-multiply-add NEON kernel
+(`vfmaq_f64`, 8x4 and 4x4) that computes `acc + a*b` with one rounding
+instead of two, halving the multiply+add instruction traffic. It is not
+bit-identical to the scalar loop, so it is opt-in and tolerance-gated
+exactly like the vectorized dot: max relative error 2.1e-16 on the
+rounding test inputs (well inside the 1e-12 gate; 1646 of 4096 cells
+differ in the last bits), deterministic across thread counts, and the
+default path keeps the exact no-FMA kernel and stays byte-identical to the
+evaluator. Paired A/B (exact vs FMA, 7 interleaved pairs, per call):
+serial n=16 0.81 → 0.64 µs (1.27×), n=32 3.32 → 2.47 (1.34×), n=64 21.18
+→ 13.72 (1.54×); with the auto-picked threads n=16 0.77 → 0.71 (1.08×),
+n=32 2.19 → 2.02 (1.08×), n=64 8.25 → 7.20 (1.15×). The FMA kernel has
+~1.6× fewer instructions than the no-FMA kernel (the vdup and loads do
+not halve), and the parallel cells are dominated by sync and E-core
+placement, which J2 addresses.
+
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
 wins every softmax cell at n=256/512/1024 (vs Rust, Codon, Julia, Numba,

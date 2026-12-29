@@ -145,8 +145,12 @@ without a label is treated as L0.
     1/2/4/8/auto). The default auto-picks threads at n >= 32 (up to 4 at
     n=32..63, up to 8 at n >= 64, capped by available cores);
     `HELIX_MATMUL_THREADS=N` overrides it and the debug label reports the
-    chosen count. Contract checks stay at the
-    call boundary.
+    chosen count. Contract checks stay at the call boundary. The FMA
+    matmul kernel (`HELIX_MATMUL_FMA=1`) is opt-in and tolerance-only:
+    `vfmaq_f64` rounds once per multiply-add instead of twice, so its
+    output differs from the scalar loop in the last bits (max relative
+    error 2.1e-16 on the rounding test inputs, inside the 1e-12 gate); the
+    default path keeps the exact no-FMA kernel and stays bit-identical.
 14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

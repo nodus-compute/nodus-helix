@@ -687,6 +687,7 @@ fn matmul_rows(
     c_end: usize,
 ) {
     let rb = if matmul_8x4_enabled() { 8 } else { 4 };
+    let fma = matmul_fma_enabled();
     let mut r0 = r_start;
     while r0 < r_end {
         let r1 = (r0 + rb).min(r_end);
@@ -697,7 +698,11 @@ fn matmul_rows(
                 let mut acc = [[0.0f64; 4]; 8];
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
-                    mm8x4_neon(pa, pb, n, r0, c0, &mut acc);
+                    if fma {
+                        mm8x4_neon_fma(pa, pb, n, r0, c0, &mut acc);
+                    } else {
+                        mm8x4_neon(pa, pb, n, r0, c0, &mut acc);
+                    }
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 for k in 0..n {
@@ -708,10 +713,17 @@ fn matmul_rows(
                     let b3 = unsafe { *bk.add(c0 + 3) };
                     for r in 0..8 {
                         let a_rk = unsafe { *pa[r0 + r].0.add(k) };
-                        acc[r][0] += a_rk * b0;
-                        acc[r][1] += a_rk * b1;
-                        acc[r][2] += a_rk * b2;
-                        acc[r][3] += a_rk * b3;
+                        if fma {
+                            acc[r][0] = a_rk.mul_add(b0, acc[r][0]);
+                            acc[r][1] = a_rk.mul_add(b1, acc[r][1]);
+                            acc[r][2] = a_rk.mul_add(b2, acc[r][2]);
+                            acc[r][3] = a_rk.mul_add(b3, acc[r][3]);
+                        } else {
+                            acc[r][0] += a_rk * b0;
+                            acc[r][1] += a_rk * b1;
+                            acc[r][2] += a_rk * b2;
+                            acc[r][3] += a_rk * b3;
+                        }
                     }
                 }
                 for r in 0..8 {
@@ -724,7 +736,11 @@ fn matmul_rows(
                 let mut acc = [[0.0f64; 4]; 4];
                 #[cfg(target_arch = "aarch64")]
                 unsafe {
-                    mm4x4_neon(pa, pb, n, r0, c0, &mut acc);
+                    if fma {
+                        mm4x4_neon_fma(pa, pb, n, r0, c0, &mut acc);
+                    } else {
+                        mm4x4_neon(pa, pb, n, r0, c0, &mut acc);
+                    }
                 }
                 #[cfg(not(target_arch = "aarch64"))]
                 for k in 0..n {
@@ -735,10 +751,17 @@ fn matmul_rows(
                     let b3 = unsafe { *bk.add(c0 + 3) };
                     for r in 0..4 {
                         let a_rk = unsafe { *pa[r0 + r].0.add(k) };
-                        acc[r][0] += a_rk * b0;
-                        acc[r][1] += a_rk * b1;
-                        acc[r][2] += a_rk * b2;
-                        acc[r][3] += a_rk * b3;
+                        if fma {
+                            acc[r][0] = a_rk.mul_add(b0, acc[r][0]);
+                            acc[r][1] = a_rk.mul_add(b1, acc[r][1]);
+                            acc[r][2] = a_rk.mul_add(b2, acc[r][2]);
+                            acc[r][3] = a_rk.mul_add(b3, acc[r][3]);
+                        } else {
+                            acc[r][0] += a_rk * b0;
+                            acc[r][1] += a_rk * b1;
+                            acc[r][2] += a_rk * b2;
+                            acc[r][3] += a_rk * b3;
+                        }
                     }
                 }
                 for r in 0..4 {
@@ -840,6 +863,84 @@ unsafe fn mm4x4_neon(
         vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
         vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
     }
+}
+
+/// J1: 2-wide NEON 8x4 micro-kernel with fused multiply-add (aarch64).
+/// `vfmaq_f64` computes acc + a*b with one rounding instead of two, which
+/// halves the multiply+add instruction traffic but is NOT bit-identical to
+/// the scalar loop; it is opt-in via `HELIX_MATMUL_FMA=1` and
+/// tolerance-gated (max relative error <= 1e-12, like the vectorized dot).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn mm8x4_neon_fma(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    acc: &mut [[f64; 4]; 8],
+) {
+    use std::arch::aarch64::*;
+    let mut v = [[vdupq_n_f64(0.0); 2]; 8];
+    for r in 0..8 {
+        v[r][0] = vld1q_f64(acc[r].as_ptr());
+        v[r][1] = vld1q_f64(acc[r].as_ptr().add(2));
+    }
+    for k in 0..n {
+        let bk = pb[k].0;
+        let b01 = vld1q_f64(bk.add(c0));
+        let b23 = vld1q_f64(bk.add(c0 + 2));
+        for r in 0..8 {
+            let a = vdupq_n_f64(*pa[r0 + r].0.add(k));
+            v[r][0] = vfmaq_f64(v[r][0], a, b01);
+            v[r][1] = vfmaq_f64(v[r][1], a, b23);
+        }
+    }
+    for r in 0..8 {
+        vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
+        vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
+    }
+}
+
+/// J1: 2-wide NEON 4x4 micro-kernel with fused multiply-add (aarch64).
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn mm4x4_neon_fma(
+    pa: &[SendPtr],
+    pb: &[SendPtr],
+    n: usize,
+    r0: usize,
+    c0: usize,
+    acc: &mut [[f64; 4]; 4],
+) {
+    use std::arch::aarch64::*;
+    let mut v = [[vdupq_n_f64(0.0); 2]; 4];
+    for r in 0..4 {
+        v[r][0] = vld1q_f64(acc[r].as_ptr());
+        v[r][1] = vld1q_f64(acc[r].as_ptr().add(2));
+    }
+    for k in 0..n {
+        let bk = pb[k].0;
+        let b01 = vld1q_f64(bk.add(c0));
+        let b23 = vld1q_f64(bk.add(c0 + 2));
+        for r in 0..4 {
+            let a = vdupq_n_f64(*pa[r0 + r].0.add(k));
+            v[r][0] = vfmaq_f64(v[r][0], a, b01);
+            v[r][1] = vfmaq_f64(v[r][1], a, b23);
+        }
+    }
+    for r in 0..4 {
+        vst1q_f64(acc[r].as_mut_ptr(), v[r][0]);
+        vst1q_f64(acc[r].as_mut_ptr().add(2), v[r][1]);
+    }
+}
+
+/// J1 gate: the FMA matmul kernel is opt-in via `HELIX_MATMUL_FMA=1` and
+/// tolerance-only (max relative error <= 1e-12 vs the scalar loop); the
+/// default path keeps the exact no-FMA kernel and stays bit-identical.
+fn matmul_fma_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_MATMUL_FMA").is_some())
 }
 
 /// Cached `HELIX_NATIVE_DEBUG` check for the runtime matmul path.

@@ -374,6 +374,114 @@ fn threaded_matmul_is_bit_identical_to_serial() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const ARR_MATMUL_FMA: &str = "\
+def matmul(A, B, n):
+    result = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            cell = 0.0
+            k = 0
+            while k < n:
+                cell = cell + A[r][k] * B[k][c]
+                k = k + 1
+            row[c] = cell
+            c = c + 1
+        result = result + [row]
+        r = r + 1
+    return result
+
+n = 64
+A = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        row[c] = ((r * n + c) % 7) * 0.1 + 0.3
+        c = c + 1
+    A = A + [row]
+    r = r + 1
+B = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        row[c] = ((r + c) % 5) * 0.1 + 0.7
+        c = c + 1
+    B = B + [row]
+    r = r + 1
+C = matmul(A, B, n)
+r = 0
+while r < n:
+    c = 0
+    while c < n:
+        print(C[r][c])
+        c = c + 1
+    r = r + 1
+";
+
+#[test]
+fn matmul_fma_is_tolerance_gated() {
+    // J1: the FMA micro-kernel is opt-in (HELIX_MATMUL_FMA=1) and
+    // tolerance-only (max relative error <= 1e-12 vs the exact scalar
+    // loop); the default path stays byte-identical to the evaluator.
+    let dir = std::env::temp_dir().join(format!("helix-j1-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("matmul_fma.hx");
+    std::fs::write(&file, ARR_MATMUL_FMA).expect("write");
+
+    let eval = helix().arg("run").arg(&file).output().expect("eval");
+    assert!(eval.status.success());
+    let base = helix().arg("run").arg("--vm").arg(&file).output().expect("base");
+    assert!(base.status.success());
+    assert_eq!(base.stdout, eval.stdout, "default matmul must stay byte-identical to the evaluator");
+    let fma = helix()
+        .env("HELIX_MATMUL_FMA", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("fma");
+    assert!(fma.status.success());
+    let parse = |bytes: &[u8]| -> Vec<f64> {
+        String::from_utf8_lossy(bytes)
+            .lines()
+            .map(|l| l.trim().parse::<f64>().expect("float"))
+            .collect()
+    };
+    let a = parse(&base.stdout);
+    let b = parse(&fma.stdout);
+    assert_eq!(a.len(), 4096);
+    assert_eq!(a.len(), b.len());
+    let mut worst = 0.0f64;
+    let mut differ = 0usize;
+    for (x, y) in a.iter().zip(&b) {
+        if x != y {
+            differ += 1;
+        }
+        let denom = x.abs().max(y.abs()).max(1e-300);
+        worst = worst.max((x - y).abs() / denom);
+    }
+    assert!(worst < 1e-12, "FMA matmul max rel error {worst:.3e}");
+    assert!(differ > 0, "FMA path should differ in the last bits on rounding inputs");
+    // FMA is deterministic across thread counts (per-cell k order unchanged).
+    let fma_t1 = helix()
+        .env("HELIX_MATMUL_FMA", "1")
+        .env("HELIX_MATMUL_THREADS", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("fma t1");
+    assert!(fma_t1.status.success());
+    assert_eq!(fma.stdout, fma_t1.stdout, "FMA matmul must be identical across thread counts");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const ARR_MATMUL_SMALL: &str = "\
 def matmul(A, B, n):
     result = []
