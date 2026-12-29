@@ -253,11 +253,71 @@ impl ArrayCell {
     }
 }
 
+/// J3: per-thread pool of f64 array buffers. The matmul helper builds n row
+/// arrays per call; pooling the row buffers reuses the allocations across
+/// calls (the ArrayCell owns its buffer exclusively, so a dropped array's
+/// buffer is free to reuse). Bounded in count and size so the pool cannot
+/// grow without limit.
+const ARRAY_POOL_MAX_BUFS: usize = 256;
+const ARRAY_POOL_MIN_CAP: usize = 16;
+const ARRAY_POOL_MAX_CAP: usize = 4096;
+
+thread_local! {
+    static ARRAY_BUF_POOL: std::cell::RefCell<Vec<Vec<f64>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// J3 gate: `HELIX_NO_ROW_POOL=1` disables the buffer pool for paired A/B.
+fn row_pool_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("HELIX_NO_ROW_POOL").is_none())
+}
+
+/// J3: take a pooled buffer of length `len` (contents uninitialized; the
+/// caller must write every element before reading) or allocate a fresh one.
+pub fn take_array_buffer(len: usize) -> Vec<f64> {
+    let pooled = if row_pool_enabled() {
+        ARRAY_BUF_POOL
+            .try_with(|p| {
+                let mut pool = p.borrow_mut();
+                if let Some(pos) = pool.iter().position(|v| v.capacity() >= len) {
+                    let mut v = pool.swap_remove(pos);
+                    v.clear();
+                    unsafe { v.set_len(len) };
+                    return Some(v);
+                }
+                None
+            })
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    match pooled {
+        Some(v) => v,
+        None => {
+            let mut v: Vec<f64> = Vec::with_capacity(len);
+            unsafe { v.set_len(len) };
+            v
+        }
+    }
+}
+
 impl Drop for ArrayCell {
     fn drop(&mut self) {
-        unsafe {
-            let v = Vec::from_raw_parts(self.ptr, self.len, self.cap);
-            drop(v);
+        let v = unsafe { Vec::from_raw_parts(self.ptr, self.len, self.cap) };
+        let cap = v.capacity();
+        if row_pool_enabled() && cap >= ARRAY_POOL_MIN_CAP && cap <= ARRAY_POOL_MAX_CAP {
+            let mut slot = Some(v);
+            let _ = ARRAY_BUF_POOL.try_with(|p| {
+                let mut pool = p.borrow_mut();
+                if pool.len() < ARRAY_POOL_MAX_BUFS {
+                    if let Some(v) = slot.take() {
+                        pool.push(v);
+                    }
+                }
+            });
+            // `slot` drops the buffer if it was not pooled.
         }
     }
 }

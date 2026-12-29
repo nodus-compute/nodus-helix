@@ -155,7 +155,10 @@ without a label is treated as L0.
     affinity tag where supported, else QoS USER_INTERACTIVE on the workers
     and the calling thread plus a preemptible real-time time-constraint
     band; `HELIX_NO_PIN=1` disables it and outputs are unchanged at every
-    thread count.
+    thread count. The row-buffer pool (J3) only reuses an array's f64
+    buffer after its last reference is dropped (bounded per-thread pool,
+    16..=4096 elements, at most 256 buffers), so live arrays never alias;
+    `HELIX_NO_ROW_POOL=1` disables it and outputs are unchanged.
 14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

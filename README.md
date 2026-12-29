@@ -846,6 +846,27 @@ FMA, the n=64 auto-pick moved to 4 threads (6.12 µs at 4 vs 6.88 at 8;
 n=128 8 threads 20.4 vs 4 threads 31.3), so the threshold is now n=32..127
 → 4 threads, n >= 128 → 8.
 
+**J3 — row-buffer pooling for the matmul result rows.** The matmul helper
+builds n row arrays per call; each `ArrayCell` owns its f64 buffer
+exclusively and returns it to a bounded per-thread pool on drop (16..=4096
+elements, at most 256 buffers), and the helper takes row buffers from the
+pool instead of allocating fresh ones (`HELIX_NO_ROW_POOL=1` disables it
+for paired A/B). Semantics are unchanged: the pool only reuses memory
+after an array's last reference is dropped, so two live results never
+alias (tested by mutating one result's row and checking the other is
+unchanged), and outputs match the evaluator with and without the pool.
+Paired A/B (pool vs `HELIX_NO_ROW_POOL=1`, 9 interleaved pairs, per call):
+n=16 exact 0.69 vs 0.80 µs (1.16×), FMA 0.62 vs 0.76 (1.23×); n=32 exact
+2.56 vs 4.56 (1.78×), FMA 2.30 vs 3.67 (1.60×); n=64 exact 9.34 vs 10.70
+(1.15×), FMA 6.20 vs 8.20 (1.32×).
+
+**Wave J result vs NumPy BLAS** (15 interleaved pairs, same session,
+per call): n=32 exact 1.91 vs 1.82 µs (1.05× behind), FMA 1.81 vs 1.82
+(parity); n=64 exact 8.25 vs 3.20 µs (2.58× behind), FMA 6.19 vs 3.20
+(1.94× behind — within the 2× target, the 1.5× stretch was not met). The
+default path stays the exact no-FMA kernel (bit-identical); the FMA path
+is opt-in and tolerance-gated.
+
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
 wins every softmax cell at n=256/512/1024 (vs Rust, Codon, Julia, Numba,

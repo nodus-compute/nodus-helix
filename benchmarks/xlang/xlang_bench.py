@@ -32,7 +32,7 @@ def calls_for(tool, kernel, n):
         return {("dot", 256): 1000000, ("dot", 512): 500000, ("dot", 1024): 250000,
                 ("matmul", 16): 40000, ("matmul", 32): 8000, ("matmul", 64): 2000,
                 ("softmax", 256): 40000, ("softmax", 512): 20000, ("softmax", 1024): 10000}[(kernel, n)]
-    if tool in ("helix_array", "helix_array_mt"):
+    if tool in ("helix_array", "helix_array_mt", "helix_array_fma"):
         # F4: larger call counts so the timed-vs-warm CPU-time difference is
         # well above process-startup noise (25-120 ms of kernel work).
         return {("dot", 256): 200000, ("dot", 512): 100000, ("dot", 1024): 50000,
@@ -80,7 +80,9 @@ def helix_cell(tool, kernel, n, pairs=3):
         env = {"HELIX_SIMD_REASSOC": "1", "HELIX_VEC_EXP": "1"}
     elif tool == "helix_array_mt":
         env = {"HELIX_MATMUL_THREADS": "4"}
-    hdir = f"{ROOT}/helix_array" if tool in ("helix_array", "helix_array_vec", "helix_array_mt") else f"{ROOT}/helix_nc"
+    elif tool == "helix_array_fma":
+        env = {"HELIX_MATMUL_FMA": "1"}
+    hdir = f"{ROOT}/helix_array" if tool in ("helix_array", "helix_array_vec", "helix_array_mt", "helix_array_fma") else f"{ROOT}/helix_nc"
     warm_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}_warm.hx"]
     suffix = "_timed_vec" if tool == "helix_array_vec" and kernel in ("dot", "softmax") else "_timed"
     if tool == "helix_vm" and kernel == "softmax" and n == 1024:
@@ -95,7 +97,7 @@ def helix_cell(tool, kernel, n, pairs=3):
     # wall time (like the mt column and the non-Helix columns); single-
     # threaded Helix cells stay child CPU time.
     wall = tool == "helix_array_mt" or (
-        tool in ("helix_array", "helix_array_vec") and kernel == "matmul" and n >= 32
+        tool in ("helix_array", "helix_array_vec", "helix_array_fma") and kernel == "matmul" and n >= 32
     )
     for i in range(pairs):
         if i % 2 == 0:
@@ -136,14 +138,14 @@ def inproc_cell(tool, kernel, n, runs=3):
         best = el if best is None else min(best, el)
     return (best / calls if best is not None else float("nan")), out
 
-TOOLS = ["helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
+TOOLS = ["helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt", "helix_array_fma", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
 ONLY = [k for k in os.environ.get("XLANG_ONLY", "").split(",") if k]
 KERNELS = [k for k in ["dot", "matmul", "softmax"] if not ONLY or k in ONLY]
 results = {}
 for kernel in KERNELS:
     for n in SIZES[kernel]:
         for tool in TOOLS:
-            if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt"):
+            if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt", "helix_array_fma"):
                 us, out = helix_cell(tool, kernel, n)
             else:
                 us, out = inproc_cell(tool, kernel, n)

@@ -418,6 +418,87 @@ fn matmul_pinning_is_scheduling_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const ARR_MATMUL_POOL: &str = "\
+def matmul(A, B, n):
+    result = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            cell = 0.0
+            k = 0
+            while k < n:
+                cell = cell + A[r][k] * B[k][c]
+                k = k + 1
+            row[c] = cell
+            c = c + 1
+        result = result + [row]
+        r = r + 1
+    return result
+
+n = 64
+A = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        row[c] = ((r * n + c) % 7) * 0.5
+        c = c + 1
+    A = A + [row]
+    r = r + 1
+B = []
+r = 0
+while r < n:
+    row = zeros(n)
+    c = 0
+    while c < n:
+        row[c] = ((r + c) % 5) * 0.25
+        c = c + 1
+    B = B + [row]
+    r = r + 1
+C1 = matmul(A, B, n)
+C2 = matmul(A, B, n)
+print(C1[0][0])
+print(C2[0][0])
+C1[0][0] = 99.0
+print(C2[0][0])
+print(C1[0][0])
+";
+
+#[test]
+fn matmul_row_pool_preserves_values_and_aliasing() {
+    // J3: pooled row buffers must not change values and must not alias
+    // between two live results (mutating one result's row leaves the other
+    // unchanged); outputs match the evaluator with and without the pool.
+    let dir = std::env::temp_dir().join(format!("helix-j3-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("matmul_pool.hx");
+    std::fs::write(&file, ARR_MATMUL_POOL).expect("write");
+    let eval = helix().arg("run").arg(&file).output().expect("eval");
+    assert!(eval.status.success());
+    let pooled = helix().arg("run").arg("--vm").arg(&file).output().expect("pooled");
+    assert!(pooled.status.success());
+    assert_eq!(pooled.stdout, eval.stdout, "pooled matmul must match the evaluator");
+    let unpooled = helix()
+        .env("HELIX_NO_ROW_POOL", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("unpooled");
+    assert!(unpooled.status.success());
+    assert_eq!(pooled.stdout, unpooled.stdout, "pool must not change outputs");
+    let out = String::from_utf8_lossy(&pooled.stdout);
+    let lines: Vec<&str> = out.lines().collect();
+    assert_eq!(lines.len(), 4, "unexpected output: {out}");
+    assert_eq!(lines[0], lines[1], "two live results must have equal values");
+    assert_eq!(lines[2], lines[1], "mutating one result must not change the other");
+    assert_eq!(lines[3], "99.0", "mutation must land on the first result");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const ARR_MATMUL_FMA: &str = "\
 def matmul(A, B, n):
     result = []

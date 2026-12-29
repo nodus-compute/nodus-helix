@@ -1423,14 +1423,8 @@ pub extern "C" fn helix_rt_matmul_array(a: u64, b: u64, n: u64, res: *mut u64) -
         spb.push(SendPtr(ab.ptr));
     }
     // The kernel writes every cell of every row, so the row buffers need no
-    // zeroing and no intermediate n*n copy.
-    let row_bufs: Vec<Vec<f64>> = (0..n)
-        .map(|_| {
-            let mut v: Vec<f64> = Vec::with_capacity(n);
-            unsafe { v.set_len(n) };
-            v
-        })
-        .collect();
+    // zeroing and no intermediate n*n copy; J3 reuses pooled row buffers.
+    let row_bufs: Vec<Vec<f64>> = (0..n).map(|_| value::take_array_buffer(n)).collect();
     let spc: Vec<SendPtr> = row_bufs.iter().map(|r| SendPtr(r.as_ptr())).collect();
     let threads = matmul_threads(n);
     if threads > 1 {
