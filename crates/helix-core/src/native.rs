@@ -1495,7 +1495,14 @@ fn pin_worker_to_perf_core() -> &'static str {
 
 #[cfg(not(target_os = "macos"))]
 fn pin_worker_to_perf_core() -> &'static str {
-    "unsupported (not macOS)"
+    static STATUS: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    *STATUS.get_or_init(|| {
+        if std::env::var_os("HELIX_NO_PIN").is_some() {
+            "off (HELIX_NO_PIN)"
+        } else {
+            "unsupported (not macOS)"
+        }
+    })
 }
 
 /// J2: raise the calling thread to the same QoS as the workers so the main
