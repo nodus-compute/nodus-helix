@@ -2,11 +2,9 @@
 
 **Python syntax, accelerator-target performance, compile-time proven contracts.**
 
-[![CI](https://github.com/OWNER/helix/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/helix/actions/workflows/ci.yml)
+[![CI](https://github.com/pvarshh/nodus-helix/actions/workflows/ci.yml/badge.svg)](https://github.com/pvarshh/nodus-helix/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
-
-<!-- Maintainers: replace OWNER/helix in the CI badge URL with the published repository path. -->
 
 ![dot: time per call by language, log scale](benchmarks/xlang/charts/dot.svg)
 ![matmul: time per call by language, log scale](benchmarks/xlang/charts/matmul.svg)
