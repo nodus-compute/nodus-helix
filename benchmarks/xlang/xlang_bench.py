@@ -91,11 +91,11 @@ def helix_cell(tool, kernel, n, pairs=3):
     timed_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}{suffix}.hx"]
     warm_t, timed_t = [], []
     out = None
-    # I2: the default matmul auto-picks threads at n >= 64, so its cell is
+    # I2: the default matmul auto-picks threads at n >= 32, so its cell is
     # wall time (like the mt column and the non-Helix columns); single-
     # threaded Helix cells stay child CPU time.
     wall = tool == "helix_array_mt" or (
-        tool in ("helix_array", "helix_array_vec") and kernel == "matmul" and n >= 64
+        tool in ("helix_array", "helix_array_vec") and kernel == "matmul" and n >= 32
     )
     for i in range(pairs):
         if i % 2 == 0:

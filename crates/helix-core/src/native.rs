@@ -941,9 +941,18 @@ fn matmul_jobs() -> &'static JobSlots {
     })
 }
 
+/// One cache line per worker wake counter (no false sharing between
+/// spinning workers).
+#[repr(align(64))]
+struct WakeWord(std::sync::atomic::AtomicU64);
+
+const MAX_POOL_WORKERS: usize = 15;
+
 struct PoolShared {
-    /// Bumped by the calling thread after publishing a batch of jobs.
-    gen: std::sync::atomic::AtomicU64,
+    /// Per-worker wake counters: the calling thread bumps wake[w] only for
+    /// the workers participating in the batch (w < threads), so idle
+    /// workers stay parked and do not add wakeup overhead at small n.
+    wake: [WakeWord; MAX_POOL_WORKERS + 1],
     /// Number of jobs in the current batch.
     nblocks: std::sync::atomic::AtomicUsize,
     /// Threads participating in the current batch (main + workers).
@@ -972,27 +981,28 @@ impl PoolShared {
     }
 
     fn worker(&self, w: usize) {
+        let wake = &self.wake[w].0;
         let mut seen = 0u64;
         loop {
             // Spin briefly for a new batch (back-to-back calls).
             let mut spins = 0u32;
             while spins < POOL_SPIN {
-                if self.gen.load(std::sync::atomic::Ordering::Acquire) != seen {
+                if wake.load(std::sync::atomic::Ordering::Acquire) != seen {
                     break;
                 }
                 std::hint::black_box(0);
                 spins += 1;
             }
-            if self.gen.load(std::sync::atomic::Ordering::Acquire) == seen {
+            if wake.load(std::sync::atomic::Ordering::Acquire) == seen {
                 self.parked.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 let mut g = self.park_mutex.lock().unwrap();
-                while self.gen.load(std::sync::atomic::Ordering::Acquire) == seen {
+                while wake.load(std::sync::atomic::Ordering::Acquire) == seen {
                     g = self.park_cv.wait(g).unwrap();
                 }
                 drop(g);
                 self.parked.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
             }
-            seen = self.gen.load(std::sync::atomic::Ordering::Acquire);
+            seen = wake.load(std::sync::atomic::Ordering::Acquire);
             let nb = self.nblocks.load(std::sync::atomic::Ordering::Acquire);
             let threads = self.threads.load(std::sync::atomic::Ordering::Acquire);
             let slots = matmul_jobs();
@@ -1018,16 +1028,19 @@ impl PoolShared {
 
 struct MatmulPool {
     shared: std::sync::Arc<PoolShared>,
-    workers: usize,
+    /// Number of workers spawned so far (grows lazily to the largest
+    /// thread count any call has asked for, so a small-n call does not
+    /// carry idle spinning workers).
+    workers: std::sync::Mutex<usize>,
 }
 
-/// F2/I2: lazy persistent worker pool (spawned once on the first threaded
-/// matmul call; the calling thread runs its share of the batch).
+/// F2/I2: lazy persistent worker pool (spawned on demand up to the largest
+/// thread count requested; the calling thread runs its share of the batch).
 fn matmul_pool() -> &'static MatmulPool {
     static POOL: std::sync::OnceLock<MatmulPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let shared = std::sync::Arc::new(PoolShared {
-            gen: std::sync::atomic::AtomicU64::new(0),
+    POOL.get_or_init(|| MatmulPool {
+        shared: std::sync::Arc::new(PoolShared {
+            wake: std::array::from_fn(|_| WakeWord(std::sync::atomic::AtomicU64::new(0))),
             nblocks: std::sync::atomic::AtomicUsize::new(0),
             threads: std::sync::atomic::AtomicUsize::new(0),
             pending: std::sync::atomic::AtomicUsize::new(0),
@@ -1036,28 +1049,32 @@ fn matmul_pool() -> &'static MatmulPool {
             park_cv: std::sync::Condvar::new(),
             done_mutex: std::sync::Mutex::new(()),
             done_cv: std::sync::Condvar::new(),
-        });
-        let workers = matmul_max_threads().saturating_sub(1);
-        for w in 1..=workers {
-            let s = shared.clone();
-            std::thread::spawn(move || {
-                #[cfg(target_os = "macos")]
-                unsafe {
-                    // Ask macOS to schedule the worker on a performance core
-                    // (QOS_CLASS_USER_INTERACTIVE = 0x21).
-                    extern "C" {
-                        fn pthread_set_qos_class_self_np(qos_class: u32, priority: i32) -> i32;
-                    }
-                    let rc = pthread_set_qos_class_self_np(0x21, 0);
-                    if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
-                        eprintln!("native: worker qos rc={rc}");
-                    }
-                }
-                s.worker(w);
-            });
-        }
-        MatmulPool { shared, workers }
+        }),
+        workers: std::sync::Mutex::new(0),
     })
+}
+
+/// Spawn workers up to `want` (clamped to MAX_POOL_WORKERS).
+fn ensure_matmul_workers(pool: &MatmulPool, want: usize) {
+    let want = want.min(MAX_POOL_WORKERS);
+    let mut have = pool.workers.lock().unwrap();
+    while *have < want {
+        *have += 1;
+        let w = *have;
+        let s = pool.shared.clone();
+        std::thread::spawn(move || {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                // Ask macOS to schedule the worker on a performance core
+                // (QOS_CLASS_USER_INTERACTIVE = 0x21).
+                extern "C" {
+                    fn pthread_set_qos_class_self_np(qos_class: u32, priority: i32) -> i32;
+                }
+                let _rc = pthread_set_qos_class_self_np(0x21, 0);
+            }
+            s.worker(w);
+        });
+    }
 }
 
 /// F2/I2: row-blocked parallel matmul. Rows are split into blocks of 8
@@ -1075,7 +1092,8 @@ fn matmul_parallel(
     threads: usize,
 ) {
     let pool = matmul_pool();
-    let threads = (pool.workers + 1).min(threads);
+    ensure_matmul_workers(pool, threads.saturating_sub(1));
+    let threads = (*pool.workers.lock().unwrap() + 1).min(threads);
     let rblock = 8usize;
     let cblock = n.max(1);
     let nr = (n + rblock - 1) / rblock;
@@ -1123,17 +1141,21 @@ fn matmul_parallel(
         .pending
         .store(threads - 1, std::sync::atomic::Ordering::Release);
     if pool.shared.parked.load(std::sync::atomic::Ordering::Acquire) > 0 {
-        // Hold park_mutex across the gen bump and notify so a worker that
+        // Hold park_mutex across the wake bumps and notify so a worker that
         // has decided to park cannot sleep after the notify (lost wakeup).
         let _g = pool.shared.park_mutex.lock().unwrap();
-        pool.shared
-            .gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        for w in 1..threads {
+            pool.shared.wake[w]
+                .0
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         pool.shared.park_cv.notify_all();
     } else {
-        pool.shared
-            .gen
-            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        for w in 1..threads {
+            pool.shared.wake[w]
+                .0
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
     }
     // The calling thread runs blocks 0, threads, 2*threads, ...; worker w
     // runs blocks w, w+threads, ... (static assignment: no per-block
