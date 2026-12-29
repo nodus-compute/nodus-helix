@@ -91,7 +91,12 @@ def helix_cell(tool, kernel, n, pairs=3):
     timed_cmd = [HELIX, "run", "--vm", f"{hdir}/{kernel}_{n}{suffix}.hx"]
     warm_t, timed_t = [], []
     out = None
-    wall = tool == "helix_array_mt"
+    # I2: the default matmul auto-picks threads at n >= 64, so its cell is
+    # wall time (like the mt column and the non-Helix columns); single-
+    # threaded Helix cells stay child CPU time.
+    wall = tool == "helix_array_mt" or (
+        tool in ("helix_array", "helix_array_vec") and kernel == "matmul" and n >= 64
+    )
     for i in range(pairs):
         if i % 2 == 0:
             a, _ = run(warm_cmd, env, wall); b, out = run(timed_cmd, env, wall)
@@ -132,8 +137,10 @@ def inproc_cell(tool, kernel, n, runs=3):
     return (best / calls if best is not None else float("nan")), out
 
 TOOLS = ["helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
+ONLY = [k for k in os.environ.get("XLANG_ONLY", "").split(",") if k]
+KERNELS = [k for k in ["dot", "matmul", "softmax"] if not ONLY or k in ONLY]
 results = {}
-for kernel in ["dot", "matmul", "softmax"]:
+for kernel in KERNELS:
     for n in SIZES[kernel]:
         for tool in TOOLS:
             if tool in ("helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt"):
@@ -145,7 +152,7 @@ for kernel in ["dot", "matmul", "softmax"]:
 
 print("\n=== matrix (us per kernel call) ===")
 print(f"{'kernel':8s} {'n':>5s} " + " ".join(f"{t:>12s}" for t in TOOLS))
-for kernel in ["dot", "matmul", "softmax"]:
+for kernel in KERNELS:
     for n in SIZES[kernel]:
         row = f"{kernel:8s} {n:5d} "
         for tool in TOOLS:

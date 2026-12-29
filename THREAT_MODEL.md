@@ -142,9 +142,10 @@ without a label is treated as L0.
     assignment across a persistent pool; the calling thread runs its
     share), so every cell's k order is unchanged and the result is
     bit-identical to the serial path at every thread count (tested at
-    1/2/4/8/auto). The default auto-picks threads at n >= 64 (up to 8,
-    capped by available cores); `HELIX_MATMUL_THREADS=N` overrides it and
-    the debug label reports the chosen count. Contract checks stay at the
+    1/2/4/8/auto). The default auto-picks threads at n >= 32 (up to 4 at
+    n=32..63, up to 8 at n >= 64, capped by available cores);
+    `HELIX_MATMUL_THREADS=N` overrides it and the debug label reports the
+    chosen count. Contract checks stay at the
     call boundary.
 14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no

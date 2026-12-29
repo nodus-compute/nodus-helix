@@ -850,31 +850,51 @@ fn native_debug() -> bool {
 
 /// I2: thread count for the matmul helper. `HELIX_MATMUL_THREADS=N` is an
 /// explicit override (clamped to 1..=16); otherwise the count is picked
-/// from the problem size: serial below n=64 (dispatch would cost more than
-/// the work), up to 8 threads (the calling thread runs one row block) at
-/// n >= 64. Parallelism is over rows only, so the result is bit-identical
-/// to the serial path at every thread count.
-fn matmul_threads(n: usize) -> usize {
+/// from the problem size: serial below n=32 (dispatch would cost more than
+/// the work), up to 4 threads at n=32..63 (4 row blocks), up to 8 threads
+/// at n >= 64. Parallelism is over rows only, so the result is
+/// bit-identical to the serial path at every thread count.
+fn matmul_env_threads() -> Option<usize> {
     static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    let env = *ENV.get_or_init(|| {
+    *ENV.get_or_init(|| {
         std::env::var("HELIX_MATMUL_THREADS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
             .map(|n| n.clamp(1, 16))
-    });
-    if let Some(t) = env {
-        return t;
-    }
-    if n < 64 {
-        return 1;
-    }
+    })
+}
+
+fn matmul_cores() -> usize {
     static CORES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let cores = *CORES.get_or_init(|| {
+    *CORES.get_or_init(|| {
         std::thread::available_parallelism()
             .map(|c| c.get())
             .unwrap_or(1)
-    });
-    cores.clamp(1, 8)
+    })
+}
+
+/// The pool is sized once for the largest thread count any call can ask
+/// for (the override, or up to 8 cores), so a later larger-n call is not
+/// capped by an earlier small-n call.
+fn matmul_max_threads() -> usize {
+    match matmul_env_threads() {
+        Some(t) => t,
+        None => matmul_cores().clamp(1, 8),
+    }
+}
+
+fn matmul_threads(n: usize) -> usize {
+    if let Some(t) = matmul_env_threads() {
+        return t;
+    }
+    if n < 32 {
+        return 1;
+    }
+    if n < 64 {
+        matmul_cores().clamp(1, 4)
+    } else {
+        matmul_cores().clamp(1, 8)
+    }
 }
 
 /// I2: one row-block job for the lock-free matmul pool. The pointers are
@@ -987,7 +1007,11 @@ impl PoolShared {
                 );
                 i += threads;
             }
-            self.finish_one();
+            // Only the workers participating in this batch (w < threads)
+            // decrement pending; the rest just update `seen`.
+            if w < threads {
+                self.finish_one();
+            }
         }
     }
 }
@@ -999,7 +1023,7 @@ struct MatmulPool {
 
 /// F2/I2: lazy persistent worker pool (spawned once on the first threaded
 /// matmul call; the calling thread runs its share of the batch).
-fn matmul_pool(threads: usize) -> &'static MatmulPool {
+fn matmul_pool() -> &'static MatmulPool {
     static POOL: std::sync::OnceLock<MatmulPool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| {
         let shared = std::sync::Arc::new(PoolShared {
@@ -1013,7 +1037,7 @@ fn matmul_pool(threads: usize) -> &'static MatmulPool {
             done_mutex: std::sync::Mutex::new(()),
             done_cv: std::sync::Condvar::new(),
         });
-        let workers = threads.saturating_sub(1);
+        let workers = matmul_max_threads().saturating_sub(1);
         for w in 1..=workers {
             let s = shared.clone();
             std::thread::spawn(move || {
@@ -1050,7 +1074,7 @@ fn matmul_parallel(
     n: usize,
     threads: usize,
 ) {
-    let pool = matmul_pool(threads);
+    let pool = matmul_pool();
     let threads = (pool.workers + 1).min(threads);
     let rblock = 8usize;
     let cblock = n.max(1);

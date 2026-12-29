@@ -374,6 +374,79 @@ fn threaded_matmul_is_bit_identical_to_serial() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const ARR_MATMUL_SMALL: &str = "\
+def matmul(A, B, n):
+    result = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            cell = 0.0
+            k = 0
+            while k < n:
+                cell = cell + A[r][k] * B[k][c]
+                k = k + 1
+            row[c] = cell
+            c = c + 1
+        result = result + [row]
+        r = r + 1
+    return result
+
+def run(n):
+    A = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            row[c] = ((r * n + c) % 7) * 0.5
+            c = c + 1
+        A = A + [row]
+        r = r + 1
+    B = []
+    r = 0
+    while r < n:
+        row = zeros(n)
+        c = 0
+        while c < n:
+            row[c] = ((r + c) % 5) * 0.25
+            c = c + 1
+        B = B + [row]
+        r = r + 1
+    C = matmul(A, B, n)
+    return C[0][0] + C[n - 1][n - 1]
+
+print(run(16))
+print(run(32))
+print(run(64))
+";
+
+#[test]
+fn matmul_auto_pick_threshold_labels() {
+    // I2: serial below n=32, up to 4 threads at n=32..63, up to 8 at n>=64.
+    let dir = std::env::temp_dir().join(format!("helix-i2-thr-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("matmul_small.hx");
+    std::fs::write(&file, ARR_MATMUL_SMALL).expect("write");
+    let out = helix()
+        .env("HELIX_NATIVE_DEBUG", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("run");
+    assert!(out.status.success(), "run failed: {}", String::from_utf8_lossy(&out.stderr));
+    let err = String::from_utf8_lossy(&out.stderr);
+    let cores = std::thread::available_parallelism().map(|c| c.get()).unwrap_or(1);
+    assert!(err.contains("native: matmul n=16 serial"), "n=16 must stay serial:\n{err}");
+    let want32 = format!("native: matmul n=32 threads={} blocks=4", cores.clamp(1, 4));
+    assert!(err.contains(&want32), "n=32 auto-pick label missing (wanted {want32:?}):\n{err}");
+    let want64 = format!("native: matmul n=64 threads={} blocks=8", cores.clamp(1, 8));
+    assert!(err.contains(&want64), "n=64 auto-pick label missing (wanted {want64:?}):\n{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const ARR_MATMUL_NAN: &str = "\
 @requires(n >= 0)
 @requires(len(A) == n and len(B) == n)
