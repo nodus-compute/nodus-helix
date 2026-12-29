@@ -47,7 +47,7 @@ HELIX_BEST = {
 }
 
 KERNELS = ["dot", "matmul", "softmax"]
-SIZES = {"dot": [256, 512, 1024], "matmul": [16, 32, 64], "softmax": [256, 512, 1024]}
+SIZES = {"dot": [256, 512, 1024], "matmul": [16, 32, 64, 128, 256], "softmax": [256, 512, 1024]}
 
 ACCENT = "#d9480f"      # Helix highlight
 ACCENT_SOFT = "#f08c00"  # Helix default array

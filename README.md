@@ -597,17 +597,16 @@ path. See the methodology paragraph below for how each cell is measured.*
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
-macOS 27.2). Versions: Helix this repo at K1 (Wave K1, release build,
+macOS 27.2). Versions: Helix this repo at K3 (Wave K3, release build,
 rustc 1.103.0-nightly), CPython 3.9.6, NumPy 2.0.2, Numba 0.60.0, Codon
 0.20.9, Julia 1.13.5, Rust 1.103.0-nightly (`rustc -O`). Every kernel is
 single-threaded except NumPy's `A @ B`, which calls Accelerate's BLAS and
 may use multiple threads, and Helix's array matmul at n >= 32 (I2/J2
-auto-pick). The dot and softmax rows are from the H session (their code
-paths are unchanged by Waves I/J/K); the matmul rows are one K1 session
-run (3 interleaved pairs, all columns, K1 binary) with the corrected
-one-call warm files (see methodology; the machine is shared, so the
-parallel cells vary by ~20–30% between runs). Wave K3 publishes a full
-matrix rerun (median of 3 sessions) with the regenerated charts.
+auto-pick). The whole matrix (all kernels, all sizes, all columns) is the
+median of three full same-session runs with the K3 binary
+(`13596a3`), 3 interleaved pairs per cell, with the corrected one-call
+warm files (the machine is shared, so the parallel cells vary by ~20–30%
+between runs; the median of three sessions is the published cell).
 
 **Methodology.** CPU time, not wall time, for single-threaded cells.
 Non-Helix tools time the kernel loop in-process with a monotonic clock
@@ -646,17 +645,17 @@ array/fma/mt matmul cells at n=16..64 differ slightly from the J table.
 
 | kernel | n | Helix native | Helix VM | Helix array | Helix array+vec | Helix array mt | Helix array fma | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| dot | 256 | 1.45 µs | 6.86 µs | 1.50 µs | 0.076 µs | 1.51 µs | — | 10.08 µs | 0.30 µs | 0.079 µs | 0.093 µs | 0.158 µs | 0.080 µs | 0.34 µs |
-| dot | 512 | 2.87 µs | 12.95 µs | 2.86 µs | 0.138 µs | 2.86 µs | — | 19.93 µs | 0.40 µs | 0.181 µs | 0.226 µs | 0.243 µs | 0.182 µs | 0.35 µs |
-| dot | 1024 | 5.39 µs | 25.32 µs | 5.66 µs | 0.255 µs | 5.67 µs | — | 40.73 µs | 0.67 µs | 0.427 µs | 0.510 µs | 0.389 µs | 0.438 µs | 0.60 µs |
-| matmul | 16 | 46.86 µs | 144.99 µs | 0.668 µs | 0.661 µs | 0.884 µs | 0.575 µs | 196.31 µs | 1.55 µs | 2.40 µs | 2.10 µs | 0.644 µs | 2.19 µs | 1.58 µs |
-| matmul | 32 | 342.37 µs | 1096.72 µs | 1.863 µs | 1.860 µs | 1.935 µs | 1.577 µs | 1461.39 µs | 8.80 µs | 16.28 µs | 12.52 µs | 2.54 µs | 15.50 µs | 1.80 µs |
-| matmul | 64 | 2656.3 µs | 8662.7 µs | 7.439 µs | 7.100 µs | 7.422 µs | 5.368 µs | 11901.2 µs | 66.53 µs | 126.95 µs | 102.58 µs | 27.57 µs | 119.07 µs | 3.21 µs |
-| matmul | 128 | 21111 µs | 68848 µs | 34.67 µs | 34.92 µs | 44.17 µs | 22.78 µs | 97923 µs | 746.88 µs | 1237.2 µs | 941.61 µs | 51.67 µs | 1073.4 µs | 12.79 µs |
-| matmul | 256 | 171311 µs | 554546 µs | 233.44 µs | 233.61 µs | 340.71 µs | 142.65 µs | 823138 µs | 10165 µs | 11159 µs | 9817 µs | 214.26 µs | 10882 µs | 85.69 µs |
-| softmax | 256 | 8.13 µs | 35.35 µs | 2.07 µs | 0.934 µs | 2.11 µs | — | 35.58 µs | 2.79 µs | 2.71 µs | 2.17 µs | 1.21 µs | 1.02 µs | 2.07 µs |
-| softmax | 512 | 15.86 µs | 68.99 µs | 4.08 µs | 1.83 µs | 4.00 µs | — | 75.70 µs | 5.38 µs | 5.31 µs | 3.94 µs | 2.27 µs | 2.18 µs | 2.88 µs |
-| softmax | 1024 | 32.96 µs | 138.49 µs | 8.19 µs | 3.63 µs | 8.23 µs | — | 160.25 µs | 10.61 µs | 10.50 µs | 7.65 µs | 4.16 µs | 4.17 µs | 3.99 µs |
+| dot | 256 | 1.44 µs | 6.45 µs | 1.48 µs | 0.072 µs | 1.49 µs | — | 9.42 µs | 0.276 µs | 0.073 µs | 0.089 µs | 0.140 µs | 0.073 µs | 0.318 µs |
+| dot | 512 | 2.87 µs | 12.66 µs | 3.01 µs | 0.132 µs | 2.96 µs | — | 19.65 µs | 0.405 µs | 0.178 µs | 0.225 µs | 0.234 µs | 0.182 µs | 0.343 µs |
+| dot | 1024 | 5.71 µs | 24.92 µs | 6.06 µs | 0.247 µs | 5.94 µs | — | 38.95 µs | 0.665 µs | 0.425 µs | 0.502 µs | 0.369 µs | 0.429 µs | 0.600 µs |
+| matmul | 16 | 48.67 µs | 149.22 µs | 0.692 µs | 0.679 µs | 0.871 µs | 0.593 µs | 197.33 µs | 1.55 µs | 2.49 µs | 2.16 µs | 0.620 µs | 2.23 µs | 1.56 µs |
+| matmul | 32 | 357.73 µs | 1121.97 µs | 1.88 µs | 1.86 µs | 1.92 µs | 1.70 µs | 1540.18 µs | 8.90 µs | 16.57 µs | 12.15 µs | 2.63 µs | 15.91 µs | 1.77 µs |
+| matmul | 64 | 2775.60 µs | 8870.30 µs | 7.09 µs | 7.22 µs | 7.13 µs | 5.36 µs | 11910 µs | 68.48 µs | 127.50 µs | 103.13 µs | 27.74 µs | 124.88 µs | 3.19 µs |
+| matmul | 128 | 22090 µs | 70340 µs | 34.90 µs | 35.09 µs | 44.69 µs | 22.84 µs | 98342 µs | 766.12 µs | 1259.98 µs | 956.39 µs | 51.18 µs | 1091.32 µs | 12.70 µs |
+| matmul | 256 | 172989 µs | 562240 µs | 234.18 µs | 235.74 µs | 342.07 µs | 145.89 µs | 808484 µs | 10260 µs | 11278 µs | 9857.11 µs | 222.20 µs | 10982 µs | 84.07 µs |
+| softmax | 256 | 8.07 µs | 35.49 µs | 1.97 µs | 0.932 µs | 2.03 µs | — | 35.50 µs | 2.70 µs | 2.65 µs | 2.14 µs | 1.12 µs | 1.02 µs | 2.06 µs |
+| softmax | 512 | 15.63 µs | 69.54 µs | 3.96 µs | 1.82 µs | 4.02 µs | — | 76.40 µs | 5.31 µs | 5.14 µs | 3.73 µs | 2.15 µs | 1.99 µs | 2.70 µs |
+| softmax | 1024 | 31.48 µs | 137.29 µs | 7.98 µs | 3.60 µs | 7.89 µs | — | 154.65 µs | 10.57 µs | 10.26 µs | 7.22 µs | 4.05 µs | 4.01 µs | 3.91 µs |
 
 Columns: `Helix native` = `helix run --vm` over lists (H: driver loop and
 eligible calls native-to-native); `Helix VM` = `HELIX_NO_NATIVE=1`;
@@ -921,15 +920,15 @@ scalar loop at n=7/13/14/16/128/256 (core test: covers the 1/2/3-column
 scalar tails and full 4-column blocks on rounding inputs), and the FMA
 path is deterministic across thread counts and within the 1e-12 gate at
 n=16/128/256 (CLI test: covers the 8×4, 8×2 and scalar column tails).
-Against NumPy's BLAS in the K1 matrix (single session, 3 pairs): n=128
-FMA 22.78 vs 12.79 µs (1.78× behind — within 2×), n=256 FMA 142.65 vs
-85.69 µs (1.66× behind — within 2×); the default exact path is 34.67 vs
-12.79 (2.71× behind) and 233.44 vs 85.69 (2.72× behind) — the exact path
-cannot use FMA without changing rounding, so it stays 2.7× behind. Helix
+Against NumPy's BLAS in the K3 matrix (median of 3 sessions): n=128 FMA
+22.84 vs 12.70 µs (1.80× behind — within 2×), n=256 FMA 145.89 vs
+84.07 µs (1.74× behind — within 2×); the default exact path is 34.90 vs
+12.70 (2.75× behind) and 234.18 vs 84.07 (2.79× behind) — the exact path
+cannot use FMA without changing rounding, so it stays 2.8× behind. Helix
 wins every n=128/256 matmul cell against the scalar implementations (next
-best Julia broadcast 51.67 / 214.26 µs; Rust 1073 / 10882 µs; CPython
-97923 / 823138 µs). The `Helix array mt` column (4 threads) is 44.17 /
-340.71 µs vs the 8-thread auto-pick 34.67 / 233.44 µs (8 threads is 1.27×
+best Julia broadcast 51.18 / 222.20 µs; Rust 1091 / 10982 µs; CPython
+98342 / 808484 µs). The `Helix array mt` column (4 threads) is 44.69 /
+342.07 µs vs the 8-thread auto-pick 34.90 / 234.18 µs (8 threads is 1.28×
 / 1.46× faster at n=128/256, which justifies the n >= 128 auto-pick to
 8). Two harness corrections shipped with K1: the F4 warm files for the
 Helix array matmul cells accidentally ran 101 kernel calls instead of the
@@ -985,6 +984,32 @@ is slower than the array helper (scale n=1024: 0.745 vs 0.244 µs)
 because of the input float pre-scan and the list allocation; the win over
 the scalar list loop is the claim.
 
+**K3 — full matrix rerun and regenerated charts.** The table above is a
+full rerun of every kernel, every size (matmul now n=16..256), and every
+column with the K3 binary: median of three complete same-session runs, 3
+interleaved pairs per cell, fixed one-call warm files, scalar list matmul
+cells at n >= 128 with `--max-steps 1000000000` (methodology above). The
+four static SVGs in `benchmarks/xlang/charts/` are regenerated from the
+updated table by `generate_charts.py` (`matmul.svg` now has five panels,
+`speedup_vs_cpython.svg` 11 categories), so the charts and the table carry
+the same numbers. Stated plainly, with the best variant per kernel
+(`array+vec` for dot/softmax, `array fma` for matmul): Helix wins or ties
+every cell against the compiled tier (Rust, Codon, Julia loops, Julia
+broadcast, Numba, NumPy) **except matmul at n=64/128/256**, where NumPy's
+multithreaded Accelerate BLAS is 1.68×/1.80×/1.74× faster than the FMA
+path (and 2.22×/2.75×/2.79× faster than the default exact path); at n=32
+the FMA path is 1.04× ahead of NumPy (1.70 vs 1.77 µs) and the exact path
+is 1.06× behind (1.88 vs 1.77 µs). Win/tie margins vs the best compiled
+cell: dot 0.99×/0.74×/0.67× (Helix/best-compiled), softmax
+0.91×/0.91×/0.92×, matmul n=16 0.96× (vs Julia broadcast) and n=32 0.96×
+(vs NumPy). On the default exact path the honest losses are larger: dot
+1.48/3.01/6.06 µs is 16–20× behind the compiled tier (the scalar loop);
+matmul is 1.12× behind Julia broadcast at n=16, 1.06× behind NumPy at
+n=32, and 2.22×/2.75×/2.79× behind NumPy at n=64/128/256; softmax is
+1.92×/1.99×/2.04× behind Rust. Helix's scalar list columns (`native`,
+`VM`) remain 4–5× ahead of CPython on matmul and far behind the compiled
+tier, as expected for a bytecode/boxed-list path.
+
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
 wins every softmax cell at n=256/512/1024 (vs Rust, Codon, Julia, Numba,
@@ -994,14 +1019,14 @@ dot cells at n=256/512/1024 with the opt-in vectorized array path
 (`Helix array+vec`, tolerance-gated: 0.076/0.138/0.255 µs vs Rust
 0.080/0.182/0.438 µs — a tie at n=256 and 1.3–1.5× ahead at n=512/1024).
 Honest losses that remain: the default scalar dot paths (lists and arrays:
-1.45/2.87/5.39 µs and 1.50/2.86/5.66 µs) are 12–18× behind
-Rust/Codon/Julia at all three sizes — the scalar loop, not the call
-boundary (now 0.009 µs, H3); matmul against NumPy's multithreaded BLAS is
-1.03×/2.32×/2.71×/2.72× behind at n=32/64/128/256 on the default exact
-path (outside 2× from n=64), and with the opt-in tolerance-gated FMA
-kernel (J1/K1) Helix is 1.14× ahead at n=32 and 1.67×/1.78×/1.66× behind
-at n=64/128/256 (within 2× at all three; the 1.5× stretch was not met);
-Helix is 1.04× behind Julia's broadcast at n=16 on the exact path (FMA
+1.44/2.87/5.71 µs and 1.48/3.01/6.06 µs) are 13–20× behind Rust/Codon/Julia
+at all three sizes — the scalar loop, not the call boundary (now 0.009 µs,
+H3); matmul against NumPy's multithreaded BLAS is 1.06×/2.22×/2.75×/2.79×
+behind at n=32/64/128/256 on the default exact path (outside 2× from n=64),
+and with the opt-in tolerance-gated FMA kernel (J1/K1) Helix is 2.63×
+ahead at n=16, 1.04× ahead at n=32, and 1.68×/1.80×/1.74× behind at
+n=64/128/256 (within 2× at all three; the 1.5× stretch was not met);
+Helix is 1.12× behind Julia's broadcast at n=16 on the exact path (FMA
 wins at n=16) and wins vs Julia broadcast at n=32..256; and no language
 beats hand-tuned BLAS/cuBLAS on its home turf — that is never claimed.
 

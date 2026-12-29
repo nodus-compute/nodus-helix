@@ -39,24 +39,24 @@
 <text x="502.7" y="392" text-anchor="middle" font-size="11" fill="#868e96">100</text>
 <line x1="132" y1="376" x2="534" y2="376" stroke="#adb5bd" stroke-width="1"/>
 <text x="333.0" y="410" text-anchor="middle" font-size="11" fill="#868e96">µs per call (log scale)</text>
-<circle cx="224.1" cy="136.1" r="7.5" fill="#d9480f" stroke="#ffffff" stroke-width="1.5"/>
-<text x="235.1" y="140.1" font-size="12" font-weight="700" fill="#d9480f">Helix (array+vec) 0.076 µs</text>
-<circle cx="339.8" cy="164.3" r="5" fill="#ffffff" stroke="#f08c00" stroke-width="2.5"/>
-<text x="350.8" y="168.3" font-size="11" font-weight="600" fill="#f08c00">Helix (array) 1.50 µs</text>
-<circle cx="225.6" cy="192.6" r="4.5" fill="#868e96"/>
-<text x="236.6" y="196.6" font-size="11" font-weight="400" fill="#868e96">Codon 0.079 µs</text>
-<circle cx="226.1" cy="220.8" r="4.5" fill="#868e96"/>
-<text x="237.1" y="224.8" font-size="11" font-weight="400" fill="#868e96">Rust 0.080 µs</text>
-<circle cx="231.9" cy="249.0" r="4.5" fill="#868e96"/>
-<text x="242.9" y="253.0" font-size="11" font-weight="400" fill="#868e96">Julia (loops) 0.093 µs</text>
-<circle cx="252.5" cy="277.2" r="4.5" fill="#868e96"/>
-<text x="263.5" y="281.2" font-size="11" font-weight="400" fill="#868e96">Julia (broadcast) 0.158 µs</text>
-<circle cx="282.2" cy="305.4" r="4.5" fill="#868e96"/>
-<text x="293.2" y="309.4" font-size="11" font-weight="400" fill="#868e96">NumPy 0.340 µs</text>
-<circle cx="277.4" cy="333.7" r="4.5" fill="#868e96"/>
-<text x="288.4" y="337.7" font-size="11" font-weight="400" fill="#868e96">Numba 0.300 µs</text>
-<circle cx="413.7" cy="361.9" r="4.5" fill="#868e96"/>
-<text x="424.7" y="365.9" font-size="11" font-weight="400" fill="#868e96">CPython 10.1 µs</text>
+<circle cx="222.0" cy="136.1" r="7.5" fill="#d9480f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="233.0" y="140.1" font-size="12" font-weight="700" fill="#d9480f">Helix (array+vec) 0.072 µs</text>
+<circle cx="339.3" cy="164.3" r="5" fill="#ffffff" stroke="#f08c00" stroke-width="2.5"/>
+<text x="350.3" y="168.3" font-size="11" font-weight="600" fill="#f08c00">Helix (array) 1.48 µs</text>
+<circle cx="222.5" cy="192.6" r="4.5" fill="#868e96"/>
+<text x="233.5" y="196.6" font-size="11" font-weight="400" fill="#868e96">Codon 0.073 µs</text>
+<circle cx="222.5" cy="220.8" r="4.5" fill="#868e96"/>
+<text x="233.5" y="224.8" font-size="11" font-weight="400" fill="#868e96">Rust 0.073 µs</text>
+<circle cx="230.2" cy="249.0" r="4.5" fill="#868e96"/>
+<text x="241.2" y="253.0" font-size="11" font-weight="400" fill="#868e96">Julia (loops) 0.089 µs</text>
+<circle cx="247.8" cy="277.2" r="4.5" fill="#868e96"/>
+<text x="258.8" y="281.2" font-size="11" font-weight="400" fill="#868e96">Julia (broadcast) 0.140 µs</text>
+<circle cx="279.6" cy="305.4" r="4.5" fill="#868e96"/>
+<text x="290.6" y="309.4" font-size="11" font-weight="400" fill="#868e96">NumPy 0.318 µs</text>
+<circle cx="274.1" cy="333.7" r="4.5" fill="#868e96"/>
+<text x="285.1" y="337.7" font-size="11" font-weight="400" fill="#868e96">Numba 0.276 µs</text>
+<circle cx="411.1" cy="361.9" r="4.5" fill="#868e96"/>
+<text x="422.1" y="365.9" font-size="11" font-weight="400" fill="#868e96">CPython 9.42 µs</text>
 <text x="789.0" y="110" text-anchor="middle" font-size="15" font-weight="700" fill="#212529">n = 512</text>
 <line x1="628.3" y1="122" x2="628.3" y2="376" stroke="#e9ecef" stroke-width="1"/>
 <line x1="663.8" y1="122" x2="663.8" y2="376" stroke="#e9ecef" stroke-width="1"/>
@@ -79,24 +79,24 @@
 <text x="958.7" y="392" text-anchor="middle" font-size="11" fill="#868e96">100</text>
 <line x1="588" y1="376" x2="990" y2="376" stroke="#adb5bd" stroke-width="1"/>
 <text x="789.0" y="410" text-anchor="middle" font-size="11" fill="#868e96">µs per call (log scale)</text>
-<circle cx="703.2" cy="136.1" r="7.5" fill="#d9480f" stroke="#ffffff" stroke-width="1.5"/>
-<text x="714.2" y="140.1" font-size="12" font-weight="700" fill="#d9480f">Helix (array+vec) 0.138 µs</text>
-<circle cx="820.8" cy="164.3" r="5" fill="#ffffff" stroke="#f08c00" stroke-width="2.5"/>
-<text x="831.8" y="168.3" font-size="11" font-weight="600" fill="#f08c00">Helix (array) 2.86 µs</text>
-<circle cx="713.8" cy="192.6" r="4.5" fill="#868e96"/>
-<text x="724.8" y="196.6" font-size="11" font-weight="400" fill="#868e96">Codon 0.181 µs</text>
+<circle cx="701.5" cy="136.1" r="7.5" fill="#d9480f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="712.5" y="140.1" font-size="12" font-weight="700" fill="#d9480f">Helix (array+vec) 0.132 µs</text>
+<circle cx="822.8" cy="164.3" r="5" fill="#ffffff" stroke="#f08c00" stroke-width="2.5"/>
+<text x="833.8" y="168.3" font-size="11" font-weight="600" fill="#f08c00">Helix (array) 3.01 µs</text>
+<circle cx="713.1" cy="192.6" r="4.5" fill="#868e96"/>
+<text x="724.1" y="196.6" font-size="11" font-weight="400" fill="#868e96">Codon 0.178 µs</text>
 <circle cx="714.0" cy="220.8" r="4.5" fill="#868e96"/>
 <text x="725.0" y="224.8" font-size="11" font-weight="400" fill="#868e96">Rust 0.182 µs</text>
-<circle cx="722.4" cy="249.0" r="4.5" fill="#868e96"/>
-<text x="733.4" y="253.0" font-size="11" font-weight="400" fill="#868e96">Julia (loops) 0.226 µs</text>
-<circle cx="725.2" cy="277.2" r="4.5" fill="#868e96"/>
-<text x="736.2" y="281.2" font-size="11" font-weight="400" fill="#868e96">Julia (broadcast) 0.243 µs</text>
-<circle cx="739.3" cy="305.4" r="4.5" fill="#868e96"/>
-<text x="750.3" y="309.4" font-size="11" font-weight="400" fill="#868e96">NumPy 0.350 µs</text>
-<circle cx="744.5" cy="333.7" r="4.5" fill="#868e96"/>
-<text x="755.5" y="337.7" font-size="11" font-weight="400" fill="#868e96">Numba 0.400 µs</text>
-<circle cx="896.2" cy="361.9" r="4.5" fill="#868e96"/>
-<text x="885.2" y="365.9" text-anchor="end" font-size="11" font-weight="400" fill="#868e96">CPython 19.9 µs</text>
+<circle cx="722.2" cy="249.0" r="4.5" fill="#868e96"/>
+<text x="733.2" y="253.0" font-size="11" font-weight="400" fill="#868e96">Julia (loops) 0.225 µs</text>
+<circle cx="723.7" cy="277.2" r="4.5" fill="#868e96"/>
+<text x="734.7" y="281.2" font-size="11" font-weight="400" fill="#868e96">Julia (broadcast) 0.234 µs</text>
+<circle cx="738.6" cy="305.4" r="4.5" fill="#868e96"/>
+<text x="749.6" y="309.4" font-size="11" font-weight="400" fill="#868e96">NumPy 0.343 µs</text>
+<circle cx="745.0" cy="333.7" r="4.5" fill="#868e96"/>
+<text x="756.0" y="337.7" font-size="11" font-weight="400" fill="#868e96">Numba 0.405 µs</text>
+<circle cx="895.6" cy="361.9" r="4.5" fill="#868e96"/>
+<text x="884.6" y="365.9" text-anchor="end" font-size="11" font-weight="400" fill="#868e96">CPython 19.6 µs</text>
 <text x="1245.0" y="110" text-anchor="middle" font-size="15" font-weight="700" fill="#212529">n = 1024</text>
 <line x1="1084.3" y1="122" x2="1084.3" y2="376" stroke="#e9ecef" stroke-width="1"/>
 <line x1="1119.8" y1="122" x2="1119.8" y2="376" stroke="#e9ecef" stroke-width="1"/>
@@ -119,22 +119,22 @@
 <text x="1414.7" y="392" text-anchor="middle" font-size="11" fill="#868e96">100</text>
 <line x1="1044" y1="376" x2="1446" y2="376" stroke="#adb5bd" stroke-width="1"/>
 <text x="1245.0" y="410" text-anchor="middle" font-size="11" fill="#868e96">µs per call (log scale)</text>
-<circle cx="1183.1" cy="136.1" r="7.5" fill="#d9480f" stroke="#ffffff" stroke-width="1.5"/>
-<text x="1194.1" y="140.1" font-size="12" font-weight="700" fill="#d9480f">Helix (array+vec) 0.255 µs</text>
-<circle cx="1303.3" cy="164.3" r="5" fill="#ffffff" stroke="#f08c00" stroke-width="2.5"/>
-<text x="1314.3" y="168.3" font-size="11" font-weight="600" fill="#f08c00">Helix (array) 5.66 µs</text>
-<circle cx="1203.1" cy="192.6" r="4.5" fill="#868e96"/>
-<text x="1214.1" y="196.6" font-size="11" font-weight="400" fill="#868e96">Codon 0.427 µs</text>
-<circle cx="1204.0" cy="220.8" r="4.5" fill="#868e96"/>
-<text x="1215.0" y="224.8" font-size="11" font-weight="400" fill="#868e96">Rust 0.438 µs</text>
-<circle cx="1209.9" cy="249.0" r="4.5" fill="#868e96"/>
-<text x="1220.9" y="253.0" font-size="11" font-weight="400" fill="#868e96">Julia (loops) 0.510 µs</text>
-<circle cx="1199.4" cy="277.2" r="4.5" fill="#868e96"/>
-<text x="1210.4" y="281.2" font-size="11" font-weight="400" fill="#868e96">Julia (broadcast) 0.389 µs</text>
+<circle cx="1181.8" cy="136.1" r="7.5" fill="#d9480f" stroke="#ffffff" stroke-width="1.5"/>
+<text x="1192.8" y="140.1" font-size="12" font-weight="700" fill="#d9480f">Helix (array+vec) 0.247 µs</text>
+<circle cx="1306.0" cy="164.3" r="5" fill="#ffffff" stroke="#f08c00" stroke-width="2.5"/>
+<text x="1317.0" y="168.3" font-size="11" font-weight="600" fill="#f08c00">Helix (array) 6.06 µs</text>
+<circle cx="1202.9" cy="192.6" r="4.5" fill="#868e96"/>
+<text x="1213.9" y="196.6" font-size="11" font-weight="400" fill="#868e96">Codon 0.425 µs</text>
+<circle cx="1203.2" cy="220.8" r="4.5" fill="#868e96"/>
+<text x="1214.2" y="224.8" font-size="11" font-weight="400" fill="#868e96">Rust 0.429 µs</text>
+<circle cx="1209.3" cy="249.0" r="4.5" fill="#868e96"/>
+<text x="1220.3" y="253.0" font-size="11" font-weight="400" fill="#868e96">Julia (loops) 0.502 µs</text>
+<circle cx="1197.4" cy="277.2" r="4.5" fill="#868e96"/>
+<text x="1208.4" y="281.2" font-size="11" font-weight="400" fill="#868e96">Julia (broadcast) 0.369 µs</text>
 <circle cx="1216.2" cy="305.4" r="4.5" fill="#868e96"/>
 <text x="1227.2" y="309.4" font-size="11" font-weight="400" fill="#868e96">NumPy 0.600 µs</text>
-<circle cx="1220.5" cy="333.7" r="4.5" fill="#868e96"/>
-<text x="1231.5" y="337.7" font-size="11" font-weight="400" fill="#868e96">Numba 0.670 µs</text>
-<circle cx="1379.9" cy="361.9" r="4.5" fill="#868e96"/>
-<text x="1368.9" y="365.9" text-anchor="end" font-size="11" font-weight="400" fill="#868e96">CPython 40.7 µs</text>
+<circle cx="1220.2" cy="333.7" r="4.5" fill="#868e96"/>
+<text x="1231.2" y="337.7" font-size="11" font-weight="400" fill="#868e96">Numba 0.665 µs</text>
+<circle cx="1378.2" cy="361.9" r="4.5" fill="#868e96"/>
+<text x="1367.2" y="365.9" text-anchor="end" font-size="11" font-weight="400" fill="#868e96">CPython 39.0 µs</text>
 </svg>
