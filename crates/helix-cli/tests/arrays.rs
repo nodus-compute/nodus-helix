@@ -374,6 +374,50 @@ fn threaded_matmul_is_bit_identical_to_serial() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn matmul_pinning_is_scheduling_only() {
+    // J2: performance-core preference is scheduling only — outputs are
+    // unchanged with and without it, and the debug label reports the
+    // pinning status (or that it is off via HELIX_NO_PIN).
+    let dir = std::env::temp_dir().join(format!("helix-j2-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let file = dir.join("matmul_pin.hx");
+    std::fs::write(&file, ARR_MATMUL_SMALL).expect("write");
+    let pinned = helix().arg("run").arg("--vm").arg(&file).output().expect("pinned");
+    assert!(pinned.status.success());
+    let unpinned = helix()
+        .env("HELIX_NO_PIN", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("unpinned");
+    assert!(unpinned.status.success());
+    assert_eq!(pinned.stdout, unpinned.stdout, "pinning must not change outputs");
+    let dbg = helix()
+        .env("HELIX_NATIVE_DEBUG", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("dbg");
+    let err = String::from_utf8_lossy(&dbg.stderr);
+    assert!(err.contains("native: matmul worker pinning:"), "pinning label missing:\n{err}");
+    #[cfg(target_os = "macos")]
+    assert!(err.contains("affinity_rc=") && err.contains("qos_rc="), "pinning status missing:\n{err}");
+    let dbg_off = helix()
+        .env("HELIX_NATIVE_DEBUG", "1")
+        .env("HELIX_NO_PIN", "1")
+        .arg("run")
+        .arg("--vm")
+        .arg(&file)
+        .output()
+        .expect("dbg off");
+    let err_off = String::from_utf8_lossy(&dbg_off.stderr);
+    assert!(err_off.contains("off (HELIX_NO_PIN)"), "HELIX_NO_PIN label missing:\n{err_off}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const ARR_MATMUL_FMA: &str = "\
 def matmul(A, B, n):
     result = []
@@ -550,7 +594,7 @@ fn matmul_auto_pick_threshold_labels() {
     assert!(err.contains("native: matmul n=16 serial"), "n=16 must stay serial:\n{err}");
     let want32 = format!("native: matmul n=32 threads={} blocks=4", cores.clamp(1, 4));
     assert!(err.contains(&want32), "n=32 auto-pick label missing (wanted {want32:?}):\n{err}");
-    let want64 = format!("native: matmul n=64 threads={} blocks=8", cores.clamp(1, 8));
+    let want64 = format!("native: matmul n=64 threads={} blocks=8", cores.clamp(1, 4));
     assert!(err.contains(&want64), "n=64 auto-pick label missing (wanted {want64:?}):\n{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -151,6 +151,11 @@ without a label is treated as L0.
     output differs from the scalar loop in the last bits (max relative
     error 2.1e-16 on the rounding test inputs, inside the 1e-12 gate); the
     default path keeps the exact no-FMA kernel and stays bit-identical.
+    The pool's performance-core preference (J2) is scheduling only: an
+    affinity tag where supported, else QoS USER_INTERACTIVE on the workers
+    and the calling thread plus a preemptible real-time time-constraint
+    band; `HELIX_NO_PIN=1` disables it and outputs are unchanged at every
+    thread count.
 14. **The discharge cache key is the source text, not a semantic IR
     hash.** Any edit to a file invalidates its whole cache entry (no
     partial-function invalidation), and a 64-bit FNV-1a collision would

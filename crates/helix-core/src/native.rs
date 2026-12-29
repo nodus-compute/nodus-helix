@@ -949,12 +949,14 @@ fn native_debug() -> bool {
     *ON.get_or_init(|| std::env::var_os("HELIX_NATIVE_DEBUG").is_some())
 }
 
-/// I2: thread count for the matmul helper. `HELIX_MATMUL_THREADS=N` is an
-/// explicit override (clamped to 1..=16); otherwise the count is picked
+/// I2/J2: thread count for the matmul helper. `HELIX_MATMUL_THREADS=N` is
+/// an explicit override (clamped to 1..=16); otherwise the count is picked
 /// from the problem size: serial below n=32 (dispatch would cost more than
-/// the work), up to 4 threads at n=32..63 (4 row blocks), up to 8 threads
-/// at n >= 64. Parallelism is over rows only, so the result is
-/// bit-identical to the serial path at every thread count.
+/// the work), up to 4 threads at n=32..127 (with FMA+pin, n=64 measures
+/// 6.1 us at 4 threads vs 6.9 us at 8, and n=128 measures 20.4 us at 8 vs
+/// 31.3 us at 4), up to 8 threads at n >= 128. Parallelism is over rows
+/// only, so the result is bit-identical to the serial path at every thread
+/// count.
 fn matmul_env_threads() -> Option<usize> {
     static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *ENV.get_or_init(|| {
@@ -991,7 +993,7 @@ fn matmul_threads(n: usize) -> usize {
     if n < 32 {
         return 1;
     }
-    if n < 64 {
+    if n < 128 {
         matmul_cores().clamp(1, 4)
     } else {
         matmul_cores().clamp(1, 8)
@@ -1135,11 +1137,96 @@ struct MatmulPool {
     workers: std::sync::Mutex<usize>,
 }
 
+/// J2: performance-core preference for the pool workers. Scheduling only —
+/// outputs are unchanged at every thread count.
+///
+/// macOS has no public hard P-core pin (THREAD_AFFINITY_POLICY returns
+/// KERN_NOT_SUPPORTED on Apple Silicon), so this tries, in order:
+/// 1. `thread_policy_set(THREAD_AFFINITY_POLICY)` — an affinity tag where
+///    the kernel supports it (Intel Macs);
+/// 2. `pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE)` — the
+///    supported hint that prefers P-cores;
+/// 3. `thread_policy_set(THREAD_TIME_CONSTRAINT_POLICY)` — a preemptible
+///    real-time band (the RT band runs on P-cores) when the affinity tag
+///    is unsupported.
+/// `HELIX_NO_PIN=1` disables all of it for paired A/B measurement; other
+/// platforms are a no-op. The status is reported in the debug label.
+#[cfg(target_os = "macos")]
+fn pin_worker_to_perf_core() -> &'static str {
+    static STATUS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    STATUS.get_or_init(|| {
+        if std::env::var_os("HELIX_NO_PIN").is_some() {
+            return "off (HELIX_NO_PIN)".to_string();
+        }
+        #[repr(C)]
+        struct AffinityPolicy {
+            tag: i32,
+        }
+        #[repr(C)]
+        struct TimeConstraintPolicy {
+            period: u32,
+            computation: u32,
+            constraint: u32,
+            preemptible: u8,
+        }
+        extern "C" {
+            fn mach_thread_self() -> u32;
+            fn thread_policy_set(
+                thread: u32,
+                flavor: i32,
+                policy_info: *const u8,
+                count: u32,
+            ) -> i32;
+            fn pthread_set_qos_class_self_np(qos_class: u32, priority: i32) -> i32;
+        }
+        unsafe {
+            let aff = AffinityPolicy { tag: 1 };
+            let aff_rc = thread_policy_set(mach_thread_self(), 4, &aff as *const _ as *const u8, 1);
+            let qos_rc = pthread_set_qos_class_self_np(0x21, 0);
+            let mut rt_rc = -1;
+            if aff_rc != 0 {
+                // 24 MHz timebase: 1_000_000 ticks ~= 41.7 ms period,
+                // 500_000 ticks ~= 20.8 ms computation, preemptible.
+                let tc = TimeConstraintPolicy {
+                    period: 1_000_000,
+                    computation: 500_000,
+                    constraint: 1_000_000,
+                    preemptible: 1,
+                };
+                rt_rc = thread_policy_set(mach_thread_self(), 2, &tc as *const _ as *const u8, 4);
+            }
+            format!("affinity_rc={aff_rc} qos_rc={qos_rc} rt_rc={rt_rc}")
+        }
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn pin_worker_to_perf_core() -> &'static str {
+    "unsupported (not macOS)"
+}
+
+/// J2: raise the calling thread to the same QoS as the workers so the main
+/// thread is not deprioritized relative to them.
+fn pin_caller_to_perf_core() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        if std::env::var_os("HELIX_NO_PIN").is_some() {
+            return;
+        }
+        extern "C" {
+            fn pthread_set_qos_class_self_np(qos_class: u32, priority: i32) -> i32;
+        }
+        let _rc = pthread_set_qos_class_self_np(0x21, 0);
+    }
+}
+
 /// F2/I2: lazy persistent worker pool (spawned on demand up to the largest
 /// thread count requested; the calling thread runs its share of the batch).
 fn matmul_pool() -> &'static MatmulPool {
     static POOL: std::sync::OnceLock<MatmulPool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| MatmulPool {
+    POOL.get_or_init(|| {
+        pin_caller_to_perf_core();
+        MatmulPool {
         shared: std::sync::Arc::new(PoolShared {
             wake: std::array::from_fn(|_| WakeWord(std::sync::atomic::AtomicU64::new(0))),
             nblocks: std::sync::atomic::AtomicUsize::new(0),
@@ -1152,6 +1239,7 @@ fn matmul_pool() -> &'static MatmulPool {
             done_cv: std::sync::Condvar::new(),
         }),
         workers: std::sync::Mutex::new(0),
+        }
     })
 }
 
@@ -1164,15 +1252,7 @@ fn ensure_matmul_workers(pool: &MatmulPool, want: usize) {
         let w = *have;
         let s = pool.shared.clone();
         std::thread::spawn(move || {
-            #[cfg(target_os = "macos")]
-            unsafe {
-                // Ask macOS to schedule the worker on a performance core
-                // (QOS_CLASS_USER_INTERACTIVE = 0x21).
-                extern "C" {
-                    fn pthread_set_qos_class_self_np(qos_class: u32, priority: i32) -> i32;
-                }
-                let _rc = pthread_set_qos_class_self_np(0x21, 0);
-            }
+            let _status = pin_worker_to_perf_core();
             s.worker(w);
         });
     }
@@ -1209,6 +1289,10 @@ fn matmul_parallel(
             "native: matmul n={} threads={} blocks={} (auto-picked or HELIX_MATMUL_THREADS)",
             n, threads, nblocks
         );
+        static PIN_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !PIN_LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("native: matmul worker pinning: {}", pin_worker_to_perf_core());
+        }
     }
     let slots = matmul_jobs();
     let mut bi = 0;

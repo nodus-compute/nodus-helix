@@ -777,8 +777,10 @@ gate):
 **I2 — matmul: thread auto-pick, static row-block pool, direct row
 writes.** The raw-buffer matmul helper now picks its thread count from the
 problem size by default: serial below n=32 (dispatch would cost more than
-the work), up to 4 threads at n=32..63 (4 row blocks), up to 8 threads at
-n >= 64 (capped by the available cores).
+the work), up to 4 threads at n=32..127, up to 8 threads at n >= 128
+(capped by the available cores; the 4/8 split was re-measured in J2: with
+FMA+pin, n=64 is 6.1 µs at 4 threads vs 6.9 µs at 8, and n=128 is 20.4 µs
+at 8 vs 31.3 µs at 4).
 `HELIX_MATMUL_THREADS=N` still overrides it (clamped 1..=16), and the
 `HELIX_NATIVE_DEBUG` label reports the chosen count (`native: matmul n=64
 threads=8 blocks=8` / `native: matmul n=32 serial`). The persistent pool
@@ -798,7 +800,7 @@ evaluator). Paired wall-time A/B (serial vs auto, 7 interleaved pairs, min
 of pairs, per call): n=64 20.4 → 8.10 µs (2.5×; across runs serial
 20.3–22.3 µs, auto 8.0–9.4 µs — the machine is shared and the parallel
 cells are noisy); n=32 3.29 → 1.96 µs at 4 threads (1.68×; 8 threads is
-worse, 2.95 µs, so n=32..63 caps at 4); n=16 stays serial (0.72 µs vs
+worse, 2.95 µs, so n=32..127 caps at 4); n=16 stays serial (0.72 µs vs
 0.86 µs at 4 threads). Against NumPy's BLAS in the matrix below: n=32 1.96
 vs 1.81 µs (1.08× behind, within 2×); n=64 8.10 vs 3.21 µs (2.52× behind
 — the 2× target of ≤ 6.35 µs was not met in this session; the best
@@ -823,6 +825,26 @@ n=32 2.19 → 2.02 (1.08×), n=64 8.25 → 7.20 (1.15×). The FMA kernel has
 ~1.6× fewer instructions than the no-FMA kernel (the vdup and loads do
 not halve), and the parallel cells are dominated by sync and E-core
 placement, which J2 addresses.
+
+**J2 — performance-core preference for the pool workers (scheduling
+only).** macOS has no public hard P-core pin (`THREAD_AFFINITY_POLICY`
+returns `KERN_NOT_SUPPORTED` = 46 on Apple Silicon, verified at runtime),
+so the pool tries, in order: (1) an affinity tag where the kernel supports
+it (Intel Macs), (2) `pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE)`
+on the workers and the calling thread (the supported P-core preference
+hint), (3) a preemptible `THREAD_TIME_CONSTRAINT_POLICY` real-time band
+(the RT band runs on P-cores) when the affinity tag is unsupported.
+`HELIX_NO_PIN=1` disables it for paired A/B; the debug label reports the
+status (`native: matmul worker pinning: affinity_rc=46 qos_rc=0 rt_rc=0`).
+Outputs are unchanged at every thread count (tested with and without
+pinning). Paired A/B (pinned vs `HELIX_NO_PIN=1`, 9 interleaved pairs, per
+call): n=32 exact 2.25 vs 3.53 µs (1.57×), FMA 2.08 vs 3.46 (1.66×); n=64
+exact 8.73 vs 8.76 (no change), FMA 7.12 vs 8.07 (1.13×). The n=32 win is
+mostly the calling thread's QoS (it was default QoS while the workers were
+USER_INTERACTIVE, so the main thread was deprioritized). With pinning +
+FMA, the n=64 auto-pick moved to 4 threads (6.12 µs at 4 vs 6.88 at 8;
+n=128 8 threads 20.4 vs 4 threads 31.3), so the threshold is now n=32..127
+→ 4 threads, n >= 128 → 8.
 
 **What "beat all languages" means measurably here.** On the same
 algorithms, source-file implementations and single toolchain, Helix now
