@@ -585,14 +585,15 @@ variants on the D5 raw-buffer helpers:
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
-macOS 27.2). Versions: Helix this repo at I (Wave I, release build, rustc
+macOS 27.2). Versions: Helix this repo at J (Wave J, release build, rustc
 1.103.0-nightly), CPython 3.9.6, NumPy 2.0.2, Numba 0.60.0, Codon 0.20.9,
 Julia 1.13.5, Rust 1.103.0-nightly (`rustc -O`). Every kernel is
 single-threaded except NumPy's `A @ B`, which calls Accelerate's BLAS and
-may use multiple threads, and Helix's array matmul at n >= 32 (I2
+may use multiple threads, and Helix's array matmul at n >= 32 (I2/J2
 auto-pick). The dot and softmax rows are from the H session (their code
-paths are unchanged by Wave I); the matmul row was re-measured in one
-session with the I binary (7f0c649) for all columns.
+paths are unchanged by Waves I/J); the matmul row is the median of three
+same-session runs with the J binary (496fadb) for all columns (the machine
+is shared, so the parallel cells vary by ~20–30% between runs).
 
 **Methodology.** CPU time, not wall time, for single-threaded cells.
 Non-Helix tools time the kernel loop in-process with a monotonic clock
@@ -616,30 +617,33 @@ at n=32 and 8 at n=64); `Helix array+vec` is the array kernel with
 vectorized dot loop and softmax vector exp — its dot and softmax results
 differ in the last bits; matmul is unaffected by those flags and uses the
 same auto-pick); `Helix array mt` is `HELIX_MATMUL_THREADS=4` (row-blocked
-threaded matmul, wall-time cell; at n=32 it matches the auto-pick's 4
-threads, at n=64 the auto-pick uses 8).
+threaded matmul, wall-time cell); `Helix array fma` is the array kernel
+with `HELIX_MATMUL_FMA=1` (the opt-in tolerance-gated FMA micro-kernel,
+J1; its matmul results differ in the last bits, max rel error 2.1e-16).
 
-| kernel | n | Helix native | Helix VM | Helix array | Helix array+vec | Helix array mt | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
-|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| dot | 256 | 1.45 µs | 6.86 µs | 1.50 µs | 0.076 µs | 1.51 µs | 10.08 µs | 0.30 µs | 0.079 µs | 0.093 µs | 0.158 µs | 0.080 µs | 0.34 µs |
-| dot | 512 | 2.87 µs | 12.95 µs | 2.86 µs | 0.138 µs | 2.86 µs | 19.93 µs | 0.40 µs | 0.181 µs | 0.226 µs | 0.243 µs | 0.182 µs | 0.35 µs |
-| dot | 1024 | 5.39 µs | 25.32 µs | 5.66 µs | 0.255 µs | 5.67 µs | 40.73 µs | 0.67 µs | 0.427 µs | 0.510 µs | 0.389 µs | 0.438 µs | 0.60 µs |
-| matmul | 16 | 49.94 µs | 151.71 µs | 0.736 µs | 0.819 µs | 0.994 µs | 203.25 µs | 1.59 µs | 2.54 µs | 2.10 µs | 0.650 µs | 2.26 µs | 1.59 µs |
-| matmul | 32 | 362.41 µs | 1138.20 µs | 1.961 µs | 1.991 µs | 2.082 µs | 1579.28 µs | 9.18 µs | 16.90 µs | 12.60 µs | 2.68 µs | 16.20 µs | 1.81 µs |
-| matmul | 64 | 2771.8 µs | 8934.0 µs | 8.099 µs | 8.002 µs | 7.791 µs | 12588.9 µs | 70.69 µs | 130.35 µs | 103.39 µs | 27.87 µs | 124.85 µs | 3.21 µs |
-| softmax | 256 | 8.13 µs | 35.35 µs | 2.07 µs | 0.934 µs | 2.11 µs | 35.58 µs | 2.79 µs | 2.71 µs | 2.17 µs | 1.21 µs | 1.02 µs | 2.07 µs |
-| softmax | 512 | 15.86 µs | 68.99 µs | 4.08 µs | 1.83 µs | 4.00 µs | 75.70 µs | 5.38 µs | 5.31 µs | 3.94 µs | 2.27 µs | 2.18 µs | 2.88 µs |
-| softmax | 1024 | 32.96 µs | 138.49 µs | 8.19 µs | 3.63 µs | 8.23 µs | 160.25 µs | 10.61 µs | 10.50 µs | 7.65 µs | 4.16 µs | 4.17 µs | 3.99 µs |
+| kernel | n | Helix native | Helix VM | Helix array | Helix array+vec | Helix array mt | Helix array fma | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| dot | 256 | 1.45 µs | 6.86 µs | 1.50 µs | 0.076 µs | 1.51 µs | — | 10.08 µs | 0.30 µs | 0.079 µs | 0.093 µs | 0.158 µs | 0.080 µs | 0.34 µs |
+| dot | 512 | 2.87 µs | 12.95 µs | 2.86 µs | 0.138 µs | 2.86 µs | — | 19.93 µs | 0.40 µs | 0.181 µs | 0.226 µs | 0.243 µs | 0.182 µs | 0.35 µs |
+| dot | 1024 | 5.39 µs | 25.32 µs | 5.66 µs | 0.255 µs | 5.67 µs | — | 40.73 µs | 0.67 µs | 0.427 µs | 0.510 µs | 0.389 µs | 0.438 µs | 0.60 µs |
+| matmul | 16 | 50.56 µs | 158.59 µs | 0.716 µs | 0.664 µs | 0.957 µs | 0.606 µs | 206.56 µs | 1.69 µs | 2.72 µs | 2.42 µs | 0.684 µs | 2.36 µs | 1.63 µs |
+| matmul | 32 | 374.41 µs | 1181.63 µs | 2.119 µs | 1.921 µs | 1.920 µs | 1.792 µs | 1622.99 µs | 9.54 µs | 17.90 µs | 13.64 µs | 2.84 µs | 16.85 µs | 1.86 µs |
+| matmul | 64 | 2929.5 µs | 9331.0 µs | 7.952 µs | 7.987 µs | 7.944 µs | 6.226 µs | 13019.9 µs | 71.88 µs | 139.40 µs | 112.23 µs | 30.96 µs | 129.79 µs | 3.15 µs |
+| softmax | 256 | 8.13 µs | 35.35 µs | 2.07 µs | 0.934 µs | 2.11 µs | — | 35.58 µs | 2.79 µs | 2.71 µs | 2.17 µs | 1.21 µs | 1.02 µs | 2.07 µs |
+| softmax | 512 | 15.86 µs | 68.99 µs | 4.08 µs | 1.83 µs | 4.00 µs | — | 75.70 µs | 5.38 µs | 5.31 µs | 3.94 µs | 2.27 µs | 2.18 µs | 2.88 µs |
+| softmax | 1024 | 32.96 µs | 138.49 µs | 8.19 µs | 3.63 µs | 8.23 µs | — | 160.25 µs | 10.61 µs | 10.50 µs | 7.65 µs | 4.16 µs | 4.17 µs | 3.99 µs |
 
 Columns: `Helix native` = `helix run --vm` over lists (H: driver loop and
 eligible calls native-to-native); `Helix VM` = `HELIX_NO_NATIVE=1`;
 `Helix array` = dense arrays with the D5 raw-buffer helpers (8×4 NEON
-micro-kernel for matmul; serial at n=16, auto-picked 4 threads at n=32 and
-8 at n=64); `Helix array+vec` = `HELIX_SIMD_REASSOC=1 HELIX_VEC_EXP=1`
+micro-kernel for matmul; serial at n=16, auto-picked 4 threads at
+n=32..127 and 8 at n >= 128); `Helix array+vec` = `HELIX_SIMD_REASSOC=1 HELIX_VEC_EXP=1`
 (the opt-in tolerance-gated vectorized dot loop and softmax vector exp);
 `Helix array mt` = `HELIX_MATMUL_THREADS=4` (row-blocked threaded matmul,
-wall-time cell like the non-Helix columns; at n=32 it matches the
-auto-pick's 4 threads, at n=64 the auto-pick uses 8). The Helix
+wall-time cell like the non-Helix columns); `Helix array fma` = the array
+kernel with `HELIX_MATMUL_FMA=1` (the opt-in tolerance-gated FMA
+micro-kernel, J1; matmul only, so the dot/softmax cells are `—`; its
+matmul results differ in the last bits, max rel error 2.1e-16). The Helix
 array cells use larger call counts (25–120 ms of kernel work per timed
 run) so the timed-vs-warm CPU-time difference is well above process
 startup noise; the `Helix array+vec` cells use 5× the calls of the other
@@ -824,7 +828,9 @@ serial n=16 0.81 → 0.64 µs (1.27×), n=32 3.32 → 2.47 (1.34×), n=64 21.18
 n=32 2.19 → 2.02 (1.08×), n=64 8.25 → 7.20 (1.15×). The FMA kernel has
 ~1.6× fewer instructions than the no-FMA kernel (the vdup and loads do
 not halve), and the parallel cells are dominated by sync and E-core
-placement, which J2 addresses.
+placement, which J2 addresses. In the final J matrix (with J2 pinning and
+J3 pooling), the FMA column is 0.606/1.792/6.226 µs vs the exact array
+0.716/2.119/7.952 µs at n=16/32/64.
 
 **J2 — performance-core preference for the pool workers (scheduling
 only).** macOS has no public hard P-core pin (`THREAD_AFFINITY_POLICY`
@@ -878,11 +884,13 @@ vectorized array path (`Helix array+vec`, tolerance-gated: 0.076/0.138/
 at n=512/1024). Honest losses that remain: the default scalar dot paths
 (lists and arrays: 1.45/2.87/5.39 µs and 1.50/2.86/5.66 µs) are 12–18×
 behind Rust/Codon/Julia at all three sizes — the scalar loop, not the call
-boundary (now 0.009 µs, H3); matmul at n=32/64 is 1.08×/2.52× behind
-NumPy's multithreaded BLAS (n=32 within 2×, n=64 outside) and 1.13×
-behind Julia's broadcast at n=16 (Helix wins vs Julia broadcast at n=32
-and n=64); and no language beats hand-tuned BLAS/cuBLAS on its home turf
-— that is never claimed.
+boundary (now 0.009 µs, H3); matmul at n=32/64 is 1.14×/2.53× behind
+NumPy's multithreaded BLAS on the default exact path (n=32 within 2×,
+n=64 outside), and with the opt-in tolerance-gated FMA kernel (J1) n=32
+is 1.04× ahead of NumPy and n=64 is 1.98× behind (within 2×; the 1.5×
+stretch was not met); Helix is 1.13× behind Julia's broadcast at n=16 and
+wins vs Julia broadcast at n=32 and n=64; and no language beats hand-tuned
+BLAS/cuBLAS on its home turf — that is never claimed.
 
 **Verification story, one line each.** Helix: contracts checked at
 runtime, Z3 discharge with VERIFIED/CHECKED/UNSUPPORTED labels and
