@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: build + full test suite (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            z3_header: /opt/homebrew/include/z3.h
+          - os: ubuntu-latest
+            z3_header: /usr/include/z3.h
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Z3 (macOS)
+        if: runner.os == 'macOS'
+        run: brew install z3
+
+      - name: Install Z3 and libclang (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libz3-dev libclang-dev clang
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build (release, workspace)
+        env:
+          Z3_SYS_Z3_HEADER: ${{ matrix.z3_header }}
+        run: cargo build --release --workspace
+
+      - name: Test (release, full workspace suite; no GPU steps)
+        env:
+          Z3_SYS_Z3_HEADER: ${{ matrix.z3_header }}
+        run: cargo test --release --workspace

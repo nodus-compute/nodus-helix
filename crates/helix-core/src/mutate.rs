@@ -53,34 +53,26 @@ pub struct Mutation {
 // ---------------------------------------------------------------------------
 
 fn find_while_mut(stmts: &mut [Stmt]) -> Option<&mut Stmt> {
-    for i in 0..stmts.len() {
-        if matches!(stmts[i], Stmt::While { .. }) {
-            return Some(&mut stmts[i]);
-        }
+    if let Some(i) = stmts.iter().position(|s| matches!(s, Stmt::While { .. })) {
+        return Some(&mut stmts[i]);
     }
-    for i in 0..stmts.len() {
-        let nested = match &mut stmts[i] {
-            Stmt::If { arms, else_body, .. } => {
-                let mut found = None;
-                for arm in arms.iter_mut() {
-                    if found.is_none() {
-                        found = find_while_mut(&mut arm.body);
-                    }
-                }
+    stmts.iter_mut().find_map(|stmt| match stmt {
+        Stmt::If { arms, else_body, .. } => {
+            let mut found = None;
+            for arm in arms.iter_mut() {
                 if found.is_none() {
-                    if let Some(body) = else_body {
-                        found = find_while_mut(body);
-                    }
+                    found = find_while_mut(&mut arm.body);
                 }
-                found
             }
-            _ => None,
-        };
-        if nested.is_some() {
-            return nested;
+            if found.is_none() {
+                if let Some(body) = else_body {
+                    found = find_while_mut(body);
+                }
+            }
+            found
         }
-    }
-    None
+        _ => None,
+    })
 }
 
 /// Visit every expression inside a statement list, in evaluation order,
@@ -187,14 +179,14 @@ fn walk_expr_mut(expr: &mut Expr, f: &mut impl FnMut(&mut Expr) -> bool) -> bool
 /// Visit the `index`-th `while` loop in statement order (pre-order), where
 /// index 0 is the first. Returns its condition and body for mutation.
 fn nth_while_mut<'a>(stmts: &'a mut [Stmt], n: &mut usize) -> Option<&'a mut Stmt> {
-    for i in 0..stmts.len() {
-        if matches!(stmts[i], Stmt::While { .. }) {
+    for stmt in stmts.iter_mut() {
+        if matches!(stmt, Stmt::While { .. }) {
             if *n == 0 {
-                return Some(&mut stmts[i]);
+                return Some(stmt);
             }
             *n -= 1;
         }
-        let nested = match &mut stmts[i] {
+        let nested = match stmt {
             Stmt::If { arms, else_body, .. } => {
                 let mut found = None;
                 for arm in arms.iter_mut() {
@@ -550,21 +542,13 @@ fn find_assign_mut(
 /// `if` condition (relu's `xs[i] < 0.0` → `xs[i] > 0.0`).
 pub fn flip_cmp_in_first_if(kernel: &mut FunctionDef, from: BinOp, to: BinOp) -> Result<(), String> {
     fn find_if_mut(stmts: &mut [Stmt]) -> Option<&mut Stmt> {
-        for i in 0..stmts.len() {
-            if matches!(stmts[i], Stmt::If { .. }) {
-                return Some(&mut stmts[i]);
-            }
+        if let Some(i) = stmts.iter().position(|s| matches!(s, Stmt::If { .. })) {
+            return Some(&mut stmts[i]);
         }
-        for i in 0..stmts.len() {
-            let nested = match &mut stmts[i] {
-                Stmt::While { body, .. } => find_if_mut(body),
-                _ => None,
-            };
-            if nested.is_some() {
-                return nested;
-            }
-        }
-        None
+        stmts.iter_mut().find_map(|stmt| match stmt {
+            Stmt::While { body, .. } => find_if_mut(body),
+            _ => None,
+        })
     }
     let cond = match find_if_mut(&mut kernel.body) {
         Some(Stmt::If { arms, .. }) => &mut arms[0].cond,
@@ -624,14 +608,14 @@ pub fn bump_first_plus_one(kernel: &mut FunctionDef) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 fn nth_if_mut<'a>(stmts: &'a mut [Stmt], n: &mut usize) -> Option<&'a mut Stmt> {
-    for i in 0..stmts.len() {
-        if matches!(stmts[i], Stmt::If { .. }) {
+    for stmt in stmts.iter_mut() {
+        if matches!(stmt, Stmt::If { .. }) {
             if *n == 0 {
-                return Some(&mut stmts[i]);
+                return Some(stmt);
             }
             *n -= 1;
         }
-        let nested = match &mut stmts[i] {
+        let nested = match stmt {
             Stmt::If { arms, else_body, .. } => {
                 let mut found = None;
                 for arm in arms.iter_mut() {

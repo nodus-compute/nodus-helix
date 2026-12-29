@@ -1,8 +1,23 @@
 # Helix
 
-**Helix** is a small Python-shaped kernel DSL whose functions carry `@requires` / `@ensures` contracts, and **verification is the compiler's default behavior**: every `helix run`, `helix bench`, and `helix build` runs the Z3 discharge pass at compile time, prints the per-clause rung report, and compiles the runtime check **out** of every clause the solver proved (the proof replaces the check); clauses it could not prove keep their runtime check. Every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) that are kept bit-for-bit in agreement by differential testing, and a bug-injection harness that proves the contracts catch the classic kernel bugs.
+**Python syntax, accelerator-target performance, compile-time proven contracts.**
 
-This is **stage 1** of the Nodus roadmap (see the design study): the evaluator is the executable specification, the VM is its compiled twin, and contracts are the verification floor. Static discharge (Z3), a machine-checked VM refinement, and codegen are explicitly *later stages* — see [What this is not](#what-this-is-not).
+[![CI](https://github.com/OWNER/helix/actions/workflows/ci.yml/badge.svg)](https://github.com/OWNER/helix/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Rust 1.100+](https://img.shields.io/badge/rust-1.100%2B-orange.svg)](https://www.rust-lang.org)
+
+<!-- Maintainers: replace OWNER/helix in the CI badge URL with the published repository path. -->
+
+![dot: time per call by language, log scale](benchmarks/xlang/charts/dot.svg)
+![matmul: time per call by language, log scale](benchmarks/xlang/charts/matmul.svg)
+![softmax: time per call by language, log scale](benchmarks/xlang/charts/softmax.svg)
+![speedup vs CPython per kernel and size, log scale](benchmarks/xlang/charts/speedup_vs_cpython.svg)
+
+*Charts: the same numbers as the matrix table in [How Helix compares](#how-helix-compares) (generated from it by `benchmarks/xlang/charts/generate_charts.py`), time per call on a log scale (lower is better) and speedup vs CPython (higher is better, 1× = parity). Helix is highlighted: the best variant (opt-in `array+vec` for dot/softmax, opt-in `array fma` for matmul) and the default exact `array` path.*
+
+**Helix** is a small Python-shaped kernel DSL whose functions carry `@requires` / `@ensures` contracts, and **verification is the compiler's default behavior**: every `helix run`, `helix bench`, and `helix build` runs the Z3 discharge pass at compile time, prints the per-clause rung report, and compiles the runtime check **out** of every clause the solver proved (the proof replaces the check); clauses it could not prove keep their runtime check. Every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) kept bit-for-bit in agreement by differential testing, a Cranelift native path with raw-buffer array helpers (exact elementwise loops, threaded matmul; tolerance-gated where it reassociates or uses FMA), and a bug-injection harness that proves the contracts catch the classic kernel bugs.
+
+The trust base, the enumerated known holes, and the never-claim list are in [THREAT_MODEL.md](THREAT_MODEL.md); the bytecode reference is in [docs/bytecode.md](docs/bytecode.md); topic docs are indexed in [docs/README.md](docs/README.md). What Helix is *not* is listed at the bottom of this file.
 
 ```helix
 @requires(len(a) == n and len(b) == n and n >= 0)
@@ -30,7 +45,25 @@ note: failing clause: ensures #1 of function 'dot'
 
 ---
 
+## Contents
+
+[Quick start](#quick-start) · [The language in five minutes](#the-language-in-five-minutes) · [Contracts](#contracts) · [The bug-injection harness](#the-bug-injection-harness) · [Benchmarks](#benchmarks) · [How Helix compares](#how-helix-compares) · [Static discharge](#static-discharge-verified--checked--unsupported) · [Two backends, one semantics](#two-backends-one-semantics) · [MLIR emission](#mlir-emission-declared-boundary) · [Triton emission](#triton-emission-declared-boundary-n2) · [Grammar](#grammar) · [Toolchain](#toolchain) · [Semantics notes](#semantics-notes) · [Documentation](#documentation) · [Repository layout](#repository-layout) · [What this is not](#what-this-is-not) · [License](#license)
+
+---
+
 ## Quick start
+
+Requirements: a Rust toolchain (stable, 1.100+), `cargo`, and Z3's development files plus `libclang` for bindgen:
+
+```console
+# macOS (Homebrew Z3 is picked up by .cargo/config.toml)
+$ brew install z3
+
+# Ubuntu / Debian
+$ sudo apt-get install -y libz3-dev libclang-dev clang
+```
+
+Build and run:
 
 ```console
 $ cargo build --release
@@ -39,7 +72,37 @@ $ ./target/release/helix run examples/dot.hx          # tree-walking evaluator
 $ ./target/release/helix run --vm examples/dot.hx     # bytecode compiler + stack VM
 70.0
 $ ./target/release/helix dis examples/dot.hx          # documented bytecode listing
-$ cargo test                                           # 78 tests, incl. the bug-injection harness
+$ cargo test --release --workspace                    # 210 tests, incl. the differential corpus and the bug-injection harness
+```
+
+First program — save as `hello.hx` and run `./target/release/helix run hello.hx`:
+
+```helix
+def scale(xs, n):
+    out = [0.0] * n
+    i = 0
+    while i < n:
+        out[i] = xs[i] * 2.0
+        i = i + 1
+    return out
+
+print(scale([1.0, -2.0, 3.0], 3))   # [2.0, -4.0, 6.0]
+```
+
+First contract — add the mathematical definition of the function; `helix run` checks it at every call and prints the rung report on stderr:
+
+```helix
+@requires(len(xs) == n and n >= 0)
+@ensures(len(result) == n and forall(i, 0, n, result[i] == xs[i] * 2.0))
+def scale(xs, n):
+    out = [0.0] * n
+    i = 0
+    while i < n:
+        out[i] = xs[i] * 2.0
+        i = i + 1
+    return out
+
+print(scale([1.0, -2.0, 3.0], 3))   # [2.0, -4.0, 6.0]
 ```
 
 The CLI: `helix run [--vm] <file.hx>`, `helix build <file.hx> [-o out]` (writes a native executable), `helix verify <file.hx>`, `helix check [--json] <file.hx>`, `helix emit <file.hx>`, `helix bench`, `helix dis <file.hx>`, `helix --help`. `run`, `bench`, and `build` run the Z3 discharge pass at compile time and print the per-clause rung report to stderr; `verify` is the single human-facing verification report for a file; `check` is the explicit per-clause report tool. `bash demo.sh` walks every rung end to end—runtime, VM agreement, Z3 labels, the mutation harness, the Lean theorems, and the MLIR boundary. Exit codes: 0 ok, 1 runtime error (including contract violations), 2 syntax error, 64 usage error.
@@ -583,17 +646,11 @@ variants on the D5 raw-buffer helpers:
 
 ## How Helix compares
 
-![dot: time per call by language, log scale](benchmarks/xlang/charts/dot.svg)
-![matmul: time per call by language, log scale](benchmarks/xlang/charts/matmul.svg)
-![softmax: time per call by language, log scale](benchmarks/xlang/charts/softmax.svg)
-![speedup vs CPython per kernel and size, log scale](benchmarks/xlang/charts/speedup_vs_cpython.svg)
-
-*Charts: the same numbers as the matrix table below (generated from it by
-`benchmarks/xlang/charts/generate_charts.py`), time per call on a log
-scale (lower is better) and speedup vs CPython (higher is better, 1× =
-parity). Helix is highlighted: the best variant (opt-in `array+vec` for
-dot/softmax, opt-in `array fma` for matmul) and the default exact `array`
-path. See the methodology paragraph below for how each cell is measured.*
+The four charts at the top of this README plot the same numbers as the
+matrix table below (they are generated from it by
+`benchmarks/xlang/charts/generate_charts.py`); the table is the precise
+reference, and the methodology paragraph explains how each cell is
+measured.
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
@@ -1094,11 +1151,13 @@ Read the table as the ladder it is: length and shape properties verify; definiti
 * **Compiler + VM** (`compile.rs`, `vm.rs`): lowers the same AST to bytecode for a stack machine. Contracts compile into their own chunks — `requires` chunks run in a prologue, `ensures` chunks run at every `Ret` — using the same slot layout in both backends (params, `$result`, `old:param` snapshots, binder temporaries).
 * **Native codegen** (`native.rs`, P3 + N1): eligible functions (the arithmetic kernel subset, including calls to eligible callees defined earlier with no contracts, and self-recursion) are compiled with cranelift and called at the contract-checked boundary, speculatively — any slow path bails out to the VM, so semantics are exactly the VM's. See the P3 and N1 sections under Benchmarks.
 
-Agreement is not accidental: both backends call the **same** value module (`value.rs`) for arithmetic, comparison, indexing, formatting, and error construction, carry **the same spans**, and run **the same limits**. `cargo test --test vm_differential` runs a 65-program corpus — every feature, every error kind, every contract mechanism — and asserts evaluator and VM produce identical stdout and byte-identical error renderings. The example kernels and all 90 caught mutants are differential-tested the same way.
+Agreement is not accidental: both backends call the **same** value module (`value.rs`) for arithmetic, comparison, indexing, formatting, and error construction, carry **the same spans**, and run **the same limits**. `cargo test --release -p helix-core --test vm_differential` runs the 116-program differential corpus — every feature, every error kind, every contract mechanism — and asserts evaluator and VM produce identical stdout and byte-identical error renderings (and the same with the compile-time elision plans). The example kernels and all caught mutants are differential-tested the same way.
 
 ### Bytecode
 
-46 opcodes; the full listing format comes from `helix dis`. A sketch of the set:
+47 opcodes; the full reference (operands, stack effects, superinstruction
+shapes, disassembly format) is in [docs/bytecode.md](docs/bytecode.md), and
+`helix dis` prints a module's listing. A sketch of the set:
 
 ```text
 constants/names   Const(idx) Null LoadLocal(s) StoreLocal(s) LoadName(n) StoreName(n)
@@ -1106,7 +1165,7 @@ data              MakeList(n) GetIndex SetIndex Pop
 arithmetic        Add Sub Mul Div FloorDiv Mod Neg
 comparison        Eq Ne Lt Le Gt Ge Not
 control           Jump(t) JumpIfFalsePop(t) JumpIfFalseOrPop(t) JumpIfTrueOrPop(t) JumpIfTruePop(t)
-checks            BoolCheck(ctx) AssertInt FailName(msg) FailType(msg)
+checks            BoolCheck(ctx) AssertInt AssertList FailName(msg) FailType(msg)
 calls             MakeFunc(name) Call(name, argc) CallBuiltin(id, argc) Ret
 superinstructions IncLocal IncLocalJump OpLocal GetIndexLL GetIndexSL SetIndexLL
                   AxpyStep MatmulStep CmpLocalJump
@@ -1264,17 +1323,43 @@ help: Helix has no truthiness; compare explicitly, e.g. `x != 0`
 * **Errors** all carry `error[tag]: message`, a `--> file:line:col` location, the source line with a caret excerpt, and a plain-English `help:` suggestion where one exists (G5): syntax, name, type, zero-division, index-out-of-bounds, overflow, contract-violation, recursion-limit, step-budget. Name errors suggest the closest defined name (`did you mean 'total'?`); the evaluator and the VM render identical text, including the help line. A run that exceeds `max_call_depth` (64) or the step budget aborts with those errors; the same limits apply to both backends. The step budget exists so a runaway loop fails fast in tests, not as a semantic feature; the two backends count steps differently, so the step-budget caret marks the expression/instruction where the budget tripped (the tag and message are identical).
 * **`old(x)` cost**: taking snapshots deep-copies list parameters once per call when the function has any `ensures` clause. For a kernel DSL at toy scale this is fine; a later stage can snapshot lazily.
 
+## Documentation
+
+* [docs/README.md](docs/README.md) — documentation index.
+* [docs/arrays.md](docs/arrays.md) — dense typed arrays (`zeros(n)`), raw-buffer
+  helpers, contracts and bounds discharge for arrays.
+* [docs/list-comprehensions.md](docs/list-comprehensions.md) — grammar,
+  semantics, normative desugaring, scoping, and differential coverage.
+* [docs/bytecode.md](docs/bytecode.md) — bytecode reference: chunk layout,
+  the 47 opcodes and fused superinstructions, disassembly format, and
+  semantics guarantees.
+* [THREAT_MODEL.md](THREAT_MODEL.md) — label vocabulary (L0–L4), what is
+  proven / checked / trusted per component, known holes, never-claim list.
+* [CONTRIBUTING.md](CONTRIBUTING.md) — build, test, corpus, mutation harness,
+  honesty-gate rule, PR conventions.
+* [LICENSE](LICENSE) — MIT.
+
 ## Repository layout
 
 ```text
 crates/helix-core/    lexer, parser, ast, values, errors, evaluator,
-                      bytecode compiler, VM, disassembler, mutators
-crates/helix-check/   Z3 static discharge: VERIFIED / CHECKED / UNSUPPORTED
-crates/helix-cli/     the `helix` binary (run, run --vm, check, bench, dis)
+                      bytecode compiler, VM, disassembler, mutators,
+                      native codegen, raw-buffer helpers, emitters
+crates/helix-check/   Z3 static discharge: VERIFIED / CHECKED / UNSUPPORTED,
+                      bounds / overflow / list-freshness reports and plans
+crates/helix-cli/     the `helix` binary (run, build, verify, check, emit,
+                      bench, dis, fmt, repl, lsp) and its tests
 examples/             dot, matmul, softmax, bsearch, relu, under_contracted
-tests/                lexer_parser, values, eval_contracts, vm_differential,
-                      mutation_harness, plus the checker's corpus/mutant
-                      agreement gates in crates/helix-check/tests/
+benchmarks/           cross-language matrix (`xlang/`), charts, Python benches
+docs/                 arrays, list comprehensions, bytecode reference, index
+gpu/                  Triton emission differential (GPU box, not CI)
+proofs/lean/          Lean 4 refinement + bounds-elision soundness theorems
+tools/                cross-tool mutant export
+demo.sh               walks every rung end to end
+.github/workflows/    CI (macOS + Ubuntu: build + full test suite)
+LICENSE               MIT
+CONTRIBUTING.md       contribution guide and honesty-gate rule
+THREAT_MODEL.md       trust base, known holes, never-claim list
 ```
 
 ## What this is not
@@ -1290,3 +1375,6 @@ Out of scope by design, listed here so nobody has to guess:
 
 The verification boundary is declared honestly: Helix checks contracts when programs run (L1), statically discharges the fragment Z3 can settle at compile time and elides the proven, total checks (L2), machine-checks the refinement (loop-free + bounded loops) and the bounds-elision soundness statement for the modeled fragment in Lean (L3), and declares the emitter trust boundary in writing (L4). The full trust base, hole list, and the **never-claim list** live in THREAT_MODEL.md—the never-claims, in short: never say "verified" without a rung label; never claim Python compatibility beyond the documented subset; never claim GPU/throughput leadership; never imply proofs exist where only runtime checks run; never claim the emitted backend is verified.
 
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright (c) 2026 Pranav Varshney.
