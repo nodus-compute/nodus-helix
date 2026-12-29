@@ -583,6 +583,18 @@ variants on the D5 raw-buffer helpers:
 
 ## How Helix compares
 
+![dot: time per call by language, log scale](benchmarks/xlang/charts/dot.svg)
+![matmul: time per call by language, log scale](benchmarks/xlang/charts/matmul.svg)
+![softmax: time per call by language, log scale](benchmarks/xlang/charts/softmax.svg)
+![speedup vs CPython per kernel and size, log scale](benchmarks/xlang/charts/speedup_vs_cpython.svg)
+
+*Charts: the same numbers as the matrix table below (generated from it by
+`benchmarks/xlang/charts/generate_charts.py`), time per call on a log
+scale (lower is better) and speedup vs CPython (higher is better, 1× =
+parity). Helix is highlighted: the best variant (opt-in `array+vec` for
+dot/softmax, opt-in `array fma` for matmul) and the default exact `array`
+path. See the methodology paragraph below for how each cell is measured.*
+
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
 macOS 27.2). Versions: Helix this repo at J (Wave J, release build, rustc
