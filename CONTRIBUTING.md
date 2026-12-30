@@ -5,6 +5,45 @@ compile-time contract discharge; the project's most valuable asset is
 honesty in its labels, so contributions are judged first on whether they
 keep the evidence and the claims in step.
 
+## The four rules
+
+Every pull request and every commit that changes behavior, performance, or a
+claim answers these four, in this order. A pull request missing any of them is
+not reviewed.
+
+| # | Section | What it must contain | Not accepted |
+|---|---|---|---|
+| 1 | **What changed** | The files, functions, or behavior you changed. One change per pull request. | "Various fixes", unrelated edits bundled together |
+| 2 | **Why** | The bug, limitation, or measurement that made the change necessary. Link the issue if there is one. | "Cleanup", "should be faster" |
+| 3 | **Result** | What is different now, stated as before and after. Include losses and regressions. | Expected or estimated outcomes |
+| 4 | **Proof** | Evidence anyone can check, from the commit under review. | "Works on my machine", results from an older commit |
+
+What counts as proof:
+
+| Change | Proof required |
+|---|---|
+| Bug fix | A test that fails without the fix and passes with it, plus a green CI run |
+| Language feature or fast path | Corpus programs on both the accept and reject boundary, plus a green CI run |
+| Performance | Paired A/B numbers from real runs, with machine, build, pair count, and the command |
+| Verification label or optimization plan | Green honesty gates and a byte-identical corpus |
+| Docs only | The source for any claim or number (file, test, or run link) |
+
+Example:
+
+```markdown
+## What changed
+`IncLocalJump` fuses `i = i + 1` with the loop back-edge (`compile.rs`).
+
+## Why
+Profiling showed two dispatches per iteration that always run together.
+
+## Result
+scaled-dot VM: 441 -> 406 us (1.09x). Other kernels unchanged.
+
+## Proof
+CI run: <link>. 6 interleaved A/B pairs, 300 runs per cell, <machine>, release build.
+```
+
 ## Build and test
 
 Requirements: a Rust toolchain (stable, tested on 1.100+), `cargo`, and
@@ -69,24 +108,20 @@ honesty gates that refuse an elision the same compile did not prove:
 **Rule: any change to a label, a plan, or an optimization must keep the
 honesty gates green and the corpus byte-identical on the default paths.**
 If a label would outrun its evidence, change the label or the evidence,
-not the gate. Compile-log labels and README/THREAT_MODEL claims must
+not the gate. Compile-log labels and README, `docs/`, and THREAT_MODEL claims must
 match what the code actually does; update `THREAT_MODEL.md` when a trust
 boundary or a known hole changes.
 
-## Pull requests
+## Pull request checklist
 
-* One focused change per PR; keep the workspace suite green
-  (`cargo test --release --workspace`) and the charts test green.
-* If you change the benchmark matrix in `README.md`, regenerate the
-  charts with `python3 benchmarks/xlang/charts/generate_charts.py` and
-  commit the updated SVGs; the charts are generated from the table.
-* Benchmark numbers must come from actual runs on the stated machine;
-  never tune, extrapolate, or hand-edit a measured cell. State the
-  measurement conditions (sessions, pairs, machine) and any loss plainly.
-* Do not weaken or delete an existing test to make a change pass. Add
-  tests for the new behavior, including its bail/error paths.
-* Keep scratch files out of commits; do not commit secrets or
-  machine-specific paths outside `.cargo/config.toml`'s documented
-  Homebrew defaults.
-* Commit messages should say what changed, why, and what was measured
-  (the existing history is the template).
+* Fill in all four sections of the pull request template.
+* CI is green on macOS and Ubuntu for the latest commit.
+* No existing test is weakened or deleted to make a change pass. New behavior
+  has tests, including its bail and error paths.
+* If you change the benchmark matrix in `README.md`, regenerate the charts with
+  `python3 benchmarks/xlang/charts/generate_charts.py` and commit the SVGs.
+* Benchmark numbers come from actual runs on the stated machine. Never tune,
+  extrapolate, or hand-edit a measured cell.
+* No scratch files, secrets, or machine-specific paths (other than the
+  documented Homebrew defaults in `.cargo/config.toml`).
+* Commit messages say what changed, why, and what was measured.

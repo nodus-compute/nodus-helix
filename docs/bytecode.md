@@ -166,7 +166,7 @@ code:
 The function header carries the verification status when the disassembler
 is given one (`[VERIFIED 2/2 (elided)]`, `[unchecked (no contracts)]`,
 etc.). `helix build`/`helix run` print the same information as a compile
-log; see the README's "Static discharge" section.
+log; see [verification.md](verification.md).
 
 ## Semantics guarantees
 
