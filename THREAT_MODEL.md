@@ -275,6 +275,31 @@ without a label is treated as L0.
     cases) is the guard. `HELIX_NO_ARRAY_HELPERS=1` disables the list
     helper too (paired A/B and scalar fallback).
 
+20. **Typed counted-loop lowering (Wave N) is speculative, like the rest
+    of the native path.** A counted loop over `f64`/`i64`/`bool` slots is
+    compiled to unboxed registers with raw pointer element access when
+    its entry guards hold (slot types, container tags and borrow flags);
+    every guard failure — a non-double scalar, an int list element, a
+    bounds miss at a non-hoisted site, a zero double divisor, an i64
+    overflow, an out-of-range int at exit, an `exp` overflow / `sqrt`
+    domain error — bails to the VM, which re-runs the function and
+    produces the exact result, error text and span. The bail is
+    unobservable only because eligible functions never mutate a container
+    that existed before the call (hole 17's eligibility check and the K2
+    freshness analysis); a bug there would be a wrong-answer bug, and the
+    141-program differential corpus (evaluator vs VM, native on; plus the
+    `typed_loops` CLI tests running evaluator / typed native / boxed
+    native / VM four ways) is the guard. The only proof-based elision is
+    the same-compile Z3 bounds plan (`proto.bounds_elided`, checked by
+    `assert_bounds_backed`); sites the plan does not cover are checked at
+    loop entry (induction or invariant index) or per access (loop-varying
+    index on a varying base), and the compile log reports the three counts.
+    Two deliberate limits: the step budget is not ticked per iteration in
+    a lowered loop (same as the whole-loop helpers; counted loops
+    terminate), and list element access requires float elements (int
+    lists bail to the VM's coercion). `HELIX_NO_TYPED_LOOPS=1` disables
+    the lowering for paired A/B and the boxed-loop comparison.
+
 ## What a checked build guarantees — and does not
 
 **Guarantees** (each with its rung):

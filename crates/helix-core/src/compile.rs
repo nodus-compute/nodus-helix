@@ -237,6 +237,10 @@ pub struct FnProto {
     /// the freshness analysis proved to be a fresh, unshared local list:
     /// the native compiler may run the raw-buffer helper over list storage.
     pub list_ew_elided: Vec<Span>,
+    /// N1: the function body AST, used by the native compiler's typed
+    /// counted-loop lowering (slot types and loop structure are read from
+    /// the AST; spans tie bound checks to the same-compile discharge plan).
+    pub body_ast: Rc<Vec<crate::ast::Stmt>>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -439,6 +443,7 @@ fn compile_function(
         bounds_elided,
         overflow_elided,
         list_ew_elided,
+        body_ast: Rc::new(func.body.clone()),
     }
 }
 

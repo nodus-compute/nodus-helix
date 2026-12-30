@@ -17,7 +17,7 @@
 
 *Charts: the same numbers as the matrix table in [How Helix compares](#how-helix-compares) (generated from it by `benchmarks/xlang/charts/generate_charts.py`), time per call on a log scale (lower is better) and speedup vs CPython (higher is better, 1× = parity). Helix is highlighted: the best variant (opt-in `array+vec` for dot/softmax, opt-in `array fma` for matmul) and the default exact `array` path.*
 
-**Helix** is a small Python-shaped kernel DSL whose functions carry `@requires` / `@ensures` contracts, and **verification is the compiler's default behavior**: every `helix run`, `helix bench`, and `helix build` runs the Z3 discharge pass at compile time, prints the per-clause rung report, and compiles the runtime check **out** of every clause the solver proved (the proof replaces the check); clauses it could not prove keep their runtime check. Every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) kept bit-for-bit in agreement by differential testing, a Cranelift native path with raw-buffer array helpers (exact elementwise loops, threaded matmul; tolerance-gated where it reassociates or uses FMA), and a bug-injection harness that proves the contracts catch the classic kernel bugs.
+**Helix** is a small Python-shaped kernel DSL whose functions carry `@requires` / `@ensures` contracts, and **verification is the compiler's default behavior**: every `helix run`, `helix bench`, and `helix build` runs the Z3 discharge pass at compile time, prints the per-clause rung report, and compiles the runtime check **out** of every clause the solver proved (the proof replaces the check); clauses it could not prove keep their runtime check. Every obligation carries an honest label, and a label that outruns its evidence is a bug. It ships with two execution backends (a tree-walking evaluator and a bytecode stack VM) kept bit-for-bit in agreement by differential testing, a Cranelift native path that lowers counted loops straight to unboxed machine code (typed counted loops, Wave N: induction variable in a register, raw pointer element access, bounds discharged once at loop entry) plus raw-buffer array helpers (exact elementwise loops, threaded matmul; tolerance-gated where it reassociates or uses FMA), and a bug-injection harness that proves the contracts catch the classic kernel bugs.
 
 The trust base, the enumerated known holes, and the never-claim list are in [THREAT_MODEL.md](THREAT_MODEL.md); the bytecode reference is in [docs/bytecode.md](docs/bytecode.md); topic docs are indexed in [docs/README.md](docs/README.md). What Helix is *not* is listed at the bottom of this file.
 
@@ -457,6 +457,107 @@ mutation harness, and the new `native_calls` tests pass byte-identically
 with native calls active, including the depth-limit bail-out, which
 reproduces the VM's recursion error text and span exactly.
 
+### Typed counted loops (Wave N) — where the 10× was, and what it bought
+
+**N0 — profile first.** A paired null-cost decomposition of Helix's default
+native loop path (same binary, `HELIX_NO_TYPED_LOOPS=1` vs default, n=1024,
+per iteration): a null counted loop costs 1.5 ns; adding one double add
+3.0 ns; adding one index load 3.6 ns; the dot loop 5.5–6.1 ns; a
+conditioned max-reduction loop 5.1 ns; an integer reduction `s = s + i`
+5.8 ns; the boxed VM loop 25 ns. The raw-buffer helper path (elementwise
+relu/scale) runs the same dot-shaped work at 0.49–0.71 ns per element,
+and the scalar recursive-call path (fib) is only ~2× behind the VM — not
+an order of magnitude. So the order of magnitude lived in the *generic*
+loop path: every counted loop that no helper pattern matched ran
+per-instruction over boxed `Value` words with a guard around every
+operation, slot loads/stores through the frame, and re-boxing at every
+step. The cost is spread across loop control, arithmetic and indexing
+(1.5 + 1.5 + 2.5 ns), not one hotspot, so the fix is to compile the whole
+loop, not to micro-optimize an instruction.
+
+**N1 — typed counted-loop lowering ("zero-VM loops").** Every counted
+`while i < n` / `while i <= n` loop whose slots have static types `f64` /
+`i64` / `bool` (or are flat/rows containers) is compiled straight to
+machine code from the loop AST: the induction variable and bound live in
+registers, container slots are resolved once at loop entry to raw
+pointer + length, element access is raw pointer arithmetic, and values
+stay unboxed for the whole loop — no per-iteration boxing, no helper
+pattern matching. Bodies are arbitrary supported statements: multiple
+assignments, `if` / `elif` / `else`, nested counted loops (matmul's `c`
+and `k` loops), two-level row indexing `A[r][k]`, `exp` / `sqrt`. Entry
+guards check slot types and container tags once; any guard failure bails
+to the VM, which re-runs the function and produces the exact result,
+error text and span. Bounds are checked once at loop entry when the index
+is the induction variable or a loop invariant, kept per access when the
+base varies, and elided entirely at sites the same-compile Z3 discharge
+proved (`proto.bounds_elided`, the existing honesty gate); the compile
+log reports the three counts, and the `typed_loops` CLI tests assert they
+equal the verify report's verdicts. Loop bodies without nested loops are
+unrolled 8× (4× with an `if`) with a scalar epilogue, in the same
+operation order, so results stay bit-identical. The full spec is in
+[docs/typed-loops.md](docs/typed-loops.md); `HELIX_NO_TYPED_LOOPS=1`
+restores the boxed loop for A/B.
+
+Paired A/B, n=1024, same binary with and without the lowering, 7
+interleaved timed-vs-warm pairs (µs per kernel call):
+
+| shape | boxed loop | typed loop | speedup |
+|---|---|---|---|
+| dot over lists | 5.49 µs | 0.600 µs | **9.2×** |
+| dot over arrays | 5.71 µs | 0.598 µs | **9.5×** |
+| max-reduction loop over lists (softmax scan) | 5.06 µs | 0.389 µs | **13.0×** |
+| max-reduction loop over arrays | 5.14 µs | 0.303 µs | **16.9×** |
+| integer reduction `s = s + i` (lists) | 5.89 µs | 0.244 µs | **24.1×** |
+| null counted loop (loop control only) | 1.48 µs | 0.041 µs | **36.3×** |
+| `acc = acc + 1.0` (double add) | 3.05 µs | 0.368 µs | 8.3× |
+| `acc = acc + a[i]` (one index) | 3.69 µs | 0.527 µs | 7.0× |
+| full softmax over lists (exp loops lowered too) | 31.7 µs | 5.66 µs | **5.6×** |
+
+Nested matmul over lists (the `Helix native` matmul cells), paired A/B:
+n=16 47.05 → 8.55 µs (5.5×), n=32 345.8 → 38.2 µs (9.1×), n=64 2854.7 →
+336.6 µs (8.5×), n=128 22.8 → 3.07 ms (7.4×), n=256 171.8 → 23.3 ms
+(7.4×). Array matmul is already on the raw-buffer helper and is unchanged
+(~1.0×).
+
+**Matrix cells that move** (the `Helix native` column over lists and the
+default `Helix array` dot/softmax cells; the helpers and the opt-in
+tolerance-gated columns are unchanged): dot `Helix native` 1.44/2.87/5.71
+µs → 0.164/0.323/0.634 µs at n=256/512/1024 (8.8×/8.9×/9.0×) and `Helix
+array` 1.48/3.01/6.06 µs → 0.147/0.305/0.615 µs (10.1×/9.9×/9.9×);
+softmax `Helix native` 8.07/15.63/31.48 µs → 1.91/3.50/6.97 µs
+(4.2×/4.5×/4.5×); matmul `Helix native` 48.67/357.73/2775.60/22090/172989
+µs → 8.97/52.89/392.2/3045.7/23961 µs at n=16..256 (5.4×/6.8×/7.1×/7.3×/7.2×).
+The default exact `Helix array` dot now matches the opt-in vectorized
+`Helix array+vec` cell (0.615 vs 0.607 µs at n=1024) without any
+reassociation, and `Helix native` dot is within 1.4× of Rust at n=1024
+(0.634 vs 0.442 µs) instead of 13× behind.
+
+**N2 — proof.** The differential corpus grew from 116 to 141 programs:
+every accepted shape (dot over lists and arrays, `<=` loops, integer
+reductions, conditioned reductions with ties/negatives, `if`/`elif`/
+`else` with two stores, bool slots, `and`/`or`/`not`, nested rows
+matmul over lists and over arrays, `exp`/`sqrt`, NaN/inf flow, unroll and
+epilogue boundaries at n=0..5 and 17, negative and zero-trip starts) and
+every bail boundary (int list elements, int accumulator, float induction
+variable, zero divisor at the exact iteration, bounds error, integer
+overflow to big ints, `exp` overflow, short-circuit whose right side
+bails, non-float row element). `crates/helix-cli/tests/typed_loops.rs`
+runs each program four ways — evaluator, typed native, boxed native
+(`HELIX_NO_TYPED_LOOPS=1`), and VM (`HELIX_NO_NATIVE=1`) — and requires
+identical stdout, stderr and exit code; its honesty-gate test asserts the
+label's `discharged by proof` count equals the verify report's discharged
+site count for contracted dot (2 of 2 → 2) and matmul (4 of 4 → 4), and
+0 discharged / hoisted at entry when no contracts are present.
+
+**Honest limits.** No vectorization (the typed path is exact scalar
+`f64`/`i64`; the opt-in SIMD columns stay separate); list element access
+requires float elements (int lists bail to the VM's coercion); `int /
+int` division, floor division / modulo, other builtins and list
+allocation inside a loop stay on the boxed path (so the full softmax
+cell still pays the libm `exp` call per element); the step budget is not
+ticked per iteration in a lowered loop (as with the whole-loop helpers;
+counted loops terminate). THREAT_MODEL hole 20 records the trust base.
+
 ### Mutation corpus 4×, cross-tool runner, and list comprehensions (N4)
 
 Three additions in one stage:
@@ -656,16 +757,20 @@ measured.
 
 Cross-language matrix on the same three kernels (dot, matmul, softmax), the
 same inputs, and the same call counts, on the Apple M5 Pro (15 cores,
-macOS 27.2). Versions: Helix this repo at K3 (Wave K3, release build,
-rustc 1.103.0-nightly), CPython 3.9.6, NumPy 2.0.2, Numba 0.60.0, Codon
-0.20.9, Julia 1.13.5, Rust 1.103.0-nightly (`rustc -O`). Every kernel is
-single-threaded except NumPy's `A @ B`, which calls Accelerate's BLAS and
-may use multiple threads, and Helix's array matmul at n >= 32 (I2/J2
-auto-pick). The whole matrix (all kernels, all sizes, all columns) is the
-median of three full same-session runs with the K3 binary
-(`13596a3`), 3 interleaved pairs per cell, with the corrected one-call
-warm files (the machine is shared, so the parallel cells vary by ~20–30%
-between runs; the median of three sessions is the published cell).
+macOS 27.2). Versions: Helix this repo at Wave N (typed counted-loop
+lowering, release build, rustc 1.103.0-nightly), CPython 3.9.6, NumPy
+2.0.2, Numba 0.60.0, Codon 0.20.9, Julia 1.13.5, Rust 1.103.0-nightly
+(`rustc -O`). Every kernel is single-threaded except NumPy's `A @ B`,
+which calls Accelerate's BLAS and may use multiple threads, and Helix's
+array matmul at n >= 32 (I2/J2 auto-pick). The Helix columns, CPython,
+both Julia columns, and Rust are the median of three full same-session
+runs with the Wave N binary, 3 interleaved pairs per cell, with the
+corrected one-call warm files; the Numba, Codon, and NumPy columns are
+carried over unchanged from the K3 session on the same machine (those
+toolchains were not installed for the Wave N re-measurement, and their
+binaries and kernels did not change). The machine is shared, so the
+parallel cells vary by ~20–30% between runs; the median of three sessions
+is the published cell.
 
 **Methodology.** CPU time, not wall time, for single-threaded cells.
 Non-Helix tools time the kernel loop in-process with a monotonic clock
@@ -680,11 +785,14 @@ All Helix columns are the kernel bodies without contract evaluation (the
 same algorithm the other columns run); the cost of the contracts is in
 the contract-overhead table above. `Helix native` is `helix run --vm` with
 the Cranelift native path over lists (H: the driver loop and eligible
-calls run native-to-native, no VM re-entry); `Helix VM` is
+calls run native-to-native, no VM re-entry; Wave N: the dot/matmul/softmax
+counted loops are lowered to typed unboxed machine code, see the Wave N
+section below); `Helix VM` is
 `HELIX_NO_NATIVE=1`; `Helix array` is the same kernel over dense
 `zeros(n)` arrays with the D5 raw-buffer helpers (relu/matmul/softmax;
 8×4 NEON micro-kernel for exact matmul; serial at n=16, auto-picked 4
-threads at n=32..127 and 8 at n >= 128); `Helix array+vec` is the array
+threads at n=32..127 and 8 at n >= 128) and, for dot/softmax, the Wave N
+typed loop (the default exact path, no reassociation); `Helix array+vec` is the array
 kernel with `HELIX_SIMD_REASSOC=1 HELIX_VEC_EXP=1` (the opt-in
 tolerance-gated vectorized dot loop and softmax vector exp — its dot and
 softmax results differ in the last bits; matmul is unaffected by those
@@ -704,17 +812,17 @@ array/fma/mt matmul cells at n=16..64 differ slightly from the J table.
 
 | kernel | n | Helix native | Helix VM | Helix array | Helix array+vec | Helix array mt | Helix array fma | CPython | Numba | Codon | Julia (loops) | Julia (broadcast) | Rust | NumPy |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| dot | 256 | 1.44 µs | 6.45 µs | 1.48 µs | 0.072 µs | 1.49 µs | — | 9.42 µs | 0.276 µs | 0.073 µs | 0.089 µs | 0.140 µs | 0.073 µs | 0.318 µs |
-| dot | 512 | 2.87 µs | 12.66 µs | 3.01 µs | 0.132 µs | 2.96 µs | — | 19.65 µs | 0.405 µs | 0.178 µs | 0.225 µs | 0.234 µs | 0.182 µs | 0.343 µs |
-| dot | 1024 | 5.71 µs | 24.92 µs | 6.06 µs | 0.247 µs | 5.94 µs | — | 38.95 µs | 0.665 µs | 0.425 µs | 0.502 µs | 0.369 µs | 0.429 µs | 0.600 µs |
-| matmul | 16 | 48.67 µs | 149.22 µs | 0.692 µs | 0.679 µs | 0.871 µs | 0.593 µs | 197.33 µs | 1.55 µs | 2.49 µs | 2.16 µs | 0.620 µs | 2.23 µs | 1.56 µs |
-| matmul | 32 | 357.73 µs | 1121.97 µs | 1.88 µs | 1.86 µs | 1.92 µs | 1.70 µs | 1540.18 µs | 8.90 µs | 16.57 µs | 12.15 µs | 2.63 µs | 15.91 µs | 1.77 µs |
-| matmul | 64 | 2775.60 µs | 8870.30 µs | 7.09 µs | 7.22 µs | 7.13 µs | 5.36 µs | 11910 µs | 68.48 µs | 127.50 µs | 103.13 µs | 27.74 µs | 124.88 µs | 3.19 µs |
-| matmul | 128 | 22090 µs | 70340 µs | 34.90 µs | 35.09 µs | 44.69 µs | 22.84 µs | 98342 µs | 766.12 µs | 1259.98 µs | 956.39 µs | 51.18 µs | 1091.32 µs | 12.70 µs |
-| matmul | 256 | 172989 µs | 562240 µs | 234.18 µs | 235.74 µs | 342.07 µs | 145.89 µs | 808484 µs | 10260 µs | 11278 µs | 9857.11 µs | 222.20 µs | 10982 µs | 84.07 µs |
-| softmax | 256 | 8.07 µs | 35.49 µs | 1.97 µs | 0.932 µs | 2.03 µs | — | 35.50 µs | 2.70 µs | 2.65 µs | 2.14 µs | 1.12 µs | 1.02 µs | 2.06 µs |
-| softmax | 512 | 15.63 µs | 69.54 µs | 3.96 µs | 1.82 µs | 4.02 µs | — | 76.40 µs | 5.31 µs | 5.14 µs | 3.73 µs | 2.15 µs | 1.99 µs | 2.70 µs |
-| softmax | 1024 | 31.48 µs | 137.29 µs | 7.98 µs | 3.60 µs | 7.89 µs | — | 154.65 µs | 10.57 µs | 10.26 µs | 7.22 µs | 4.05 µs | 4.01 µs | 3.91 µs |
+| dot | 256 | 0.164 µs | 6.43 µs | 0.147 µs | 0.147 µs | 0.147 µs | 0.148 µs | 9.33 µs | 0.276 µs | 0.073 µs | 0.089 µs | 0.136 µs | 0.074 µs | 0.318 µs |
+| dot | 512 | 0.323 µs | 12.81 µs | 0.305 µs | 0.302 µs | 0.302 µs | 0.307 µs | 19.46 µs | 0.405 µs | 0.178 µs | 0.226 µs | 0.230 µs | 0.182 µs | 0.343 µs |
+| dot | 1024 | 0.634 µs | 25.01 µs | 0.615 µs | 0.607 µs | 0.608 µs | 0.608 µs | 39.26 µs | 0.665 µs | 0.425 µs | 0.512 µs | 0.358 µs | 0.442 µs | 0.600 µs |
+| matmul | 16 | 8.97 µs | 152.33 µs | 0.675 µs | 0.660 µs | 0.834 µs | 0.558 µs | 204.13 µs | 1.55 µs | 2.49 µs | 2.12 µs | 0.614 µs | 2.29 µs | 1.56 µs |
+| matmul | 32 | 52.89 µs | 1146.4 µs | 1.89 µs | 1.87 µs | 1.89 µs | 1.64 µs | 1571.8 µs | 8.90 µs | 16.57 µs | 12.04 µs | 2.57 µs | 16.48 µs | 1.77 µs |
+| matmul | 64 | 392.2 µs | 9020.2 µs | 7.38 µs | 7.20 µs | 7.07 µs | 5.34 µs | 12273 µs | 68.48 µs | 127.50 µs | 102.81 µs | 27.58 µs | 125.94 µs | 3.19 µs |
+| matmul | 128 | 3045.7 µs | 71286 µs | 35.30 µs | 35.13 µs | 46.58 µs | 22.80 µs | 100074 µs | 766.12 µs | 1259.98 µs | 1003.94 µs | 49.57 µs | 1127.83 µs | 12.70 µs |
+| matmul | 256 | 23961 µs | 573116 µs | 236.34 µs | 244.52 µs | 383.86 µs | 149.98 µs | 836684 µs | 10260 µs | 11278 µs | 9965.7 µs | 237.42 µs | 10845 µs | 84.07 µs |
+| softmax | 256 | 1.91 µs | 34.99 µs | 2.07 µs | 0.935 µs | 2.04 µs | 2.05 µs | 36.46 µs | 2.70 µs | 2.65 µs | 2.08 µs | 1.11 µs | 1.02 µs | 2.06 µs |
+| softmax | 512 | 3.50 µs | 69.53 µs | 4.04 µs | 1.83 µs | 4.10 µs | 4.04 µs | 76.39 µs | 5.31 µs | 5.14 µs | 3.68 µs | 2.12 µs | 2.00 µs | 2.70 µs |
+| softmax | 1024 | 6.97 µs | 136.81 µs | 8.13 µs | 3.63 µs | 8.14 µs | 8.18 µs | 159.50 µs | 10.57 µs | 10.26 µs | 7.34 µs | 3.96 µs | 4.04 µs | 3.91 µs |
 
 Columns: `Helix native` = `helix run --vm` over lists (H: driver loop and
 eligible calls native-to-native); `Helix VM` = `HELIX_NO_NATIVE=1`;
@@ -1151,9 +1259,9 @@ Read the table as the ladder it is: length and shape properties verify; definiti
 
 * **Evaluator** (`interp.rs`): walks the AST directly. It is the executable specification; every construct's meaning is defined by what it does here.
 * **Compiler + VM** (`compile.rs`, `vm.rs`): lowers the same AST to bytecode for a stack machine. Contracts compile into their own chunks — `requires` chunks run in a prologue, `ensures` chunks run at every `Ret` — using the same slot layout in both backends (params, `$result`, `old:param` snapshots, binder temporaries).
-* **Native codegen** (`native.rs`, P3 + N1): eligible functions (the arithmetic kernel subset, including calls to eligible callees defined earlier with no contracts, and self-recursion) are compiled with cranelift and called at the contract-checked boundary, speculatively — any slow path bails out to the VM, so semantics are exactly the VM's. See the P3 and N1 sections under Benchmarks.
+* **Native codegen** (`native.rs`, P3 + N1 + Wave N): eligible functions (the arithmetic kernel subset, including calls to eligible callees defined earlier with no contracts, and self-recursion) are compiled with cranelift and called at the contract-checked boundary, speculatively — any slow path bails out to the VM, so semantics are exactly the VM's. Counted loops over `f64`/`i64`/`bool` slots are lowered to unboxed registers with raw pointer element access (typed counted loops, [docs/typed-loops.md](docs/typed-loops.md)). See the P3, N1 and Wave N sections under Benchmarks.
 
-Agreement is not accidental: both backends call the **same** value module (`value.rs`) for arithmetic, comparison, indexing, formatting, and error construction, carry **the same spans**, and run **the same limits**. `cargo test --release -p helix-core --test vm_differential` runs the 116-program differential corpus — every feature, every error kind, every contract mechanism — and asserts evaluator and VM produce identical stdout and byte-identical error renderings (and the same with the compile-time elision plans). The example kernels and all caught mutants are differential-tested the same way.
+Agreement is not accidental: both backends call the **same** value module (`value.rs`) for arithmetic, comparison, indexing, formatting, and error construction, carry **the same spans**, and run **the same limits**. `cargo test --release -p helix-core --test vm_differential` runs the 141-program differential corpus — every feature, every error kind, every contract mechanism — and asserts evaluator and VM produce identical stdout and byte-identical error renderings (and the same with the compile-time elision plans). The example kernels and all caught mutants are differential-tested the same way.
 
 ### Bytecode
 

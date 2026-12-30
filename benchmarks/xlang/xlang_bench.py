@@ -150,6 +150,11 @@ def inproc_cell(tool, kernel, n, runs=3):
     return (best / calls if best is not None else float("nan")), out
 
 TOOLS = ["helix_native", "helix_vm", "helix_array", "helix_array_vec", "helix_array_mt", "helix_array_fma", "cpython", "numba", "codon", "julia", "julia_bc", "rust", "numpy"]
+# XLANG_TOOLS selects a subset of columns (for re-measuring the columns
+# whose binaries changed, on a machine without every toolchain installed).
+TOOL_FILTER = [t for t in os.environ.get("XLANG_TOOLS", "").split(",") if t]
+if TOOL_FILTER:
+    TOOLS = [t for t in TOOLS if t in TOOL_FILTER]
 ONLY = [k for k in os.environ.get("XLANG_ONLY", "").split(",") if k]
 KERNELS = [k for k in ["dot", "matmul", "softmax"] if not ONLY or k in ONLY]
 results = {}

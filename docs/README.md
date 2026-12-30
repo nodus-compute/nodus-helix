@@ -9,6 +9,10 @@ Topic documents:
   representation, array semantics across the evaluator / VM / native path,
   contracts and bounds discharge for arrays, and the raw-buffer kernel
   helpers (relu, blocked matmul, softmax).
+* [Typed counted loops](typed-loops.md) — the Wave N zero-VM loop
+  lowering: the typed fragment, entry guards and bail-out, the bounds
+  policy tied to the same-compile discharge verdicts, unrolling, labels
+  and switches.
 * [List comprehensions](list-comprehensions.md) — the grammar, semantics,
   normative desugaring, scoping rules, and differential coverage of
   `[expr for x in iter if cond]`.

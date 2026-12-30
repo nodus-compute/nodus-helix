@@ -41,6 +41,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::mem::ManuallyDrop;
 
+mod typed_loops;
+
 /// Per-call context shared by native functions: the native call depth and
 /// its limit (the VM's `max_call_depth`). A call that would exceed the limit
 /// bails out to the VM, which raises the exact recursion error.
@@ -107,6 +109,38 @@ pub extern "C" fn helix_rt_clone(b: u64) -> u64 {
 #[no_mangle]
 pub extern "C" fn helix_rt_drop(b: u64) {
     unsafe { value::bits_drop(b) }
+}
+
+/// Debug hook: called at the start of every native fallback block; prints
+/// the bailing function's site id when HELIX_NATIVE_DEBUG is set.
+#[no_mangle]
+pub extern "C" fn helix_rt_bail(site: u64) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var("HELIX_NATIVE_DEBUG").is_ok()) {
+        eprintln!("native: bail to VM at site {site}");
+    }
+}
+
+/// N1: typed-loop math builtins over raw f64 bits. The results are the
+/// same `f64::exp` / `f64::sqrt` the VM's builtin calls, and an overflow /
+/// domain error returns `RT_ERR` so the typed loop bails to the VM, which
+/// raises the exact error text.
+#[no_mangle]
+pub extern "C" fn helix_rt_exp(bits: u64) -> u64 {
+    let r = f64::from_bits(bits).exp();
+    if r.is_infinite() {
+        return RT_ERR;
+    }
+    r.to_bits()
+}
+
+#[no_mangle]
+pub extern "C" fn helix_rt_sqrt(bits: u64) -> u64 {
+    let x = f64::from_bits(bits);
+    if x < 0.0 {
+        return RT_ERR;
+    }
+    x.sqrt().to_bits()
 }
 
 fn binop_from_u64(op: u64) -> Option<crate::ast::BinOp> {
@@ -2210,6 +2244,9 @@ fn compile_main(
     jit_builder.symbol("helix_rt_ew_list", helix_rt_ew_list as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
     jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
+    jit_builder.symbol("helix_rt_exp", helix_rt_exp as *const u8);
+    jit_builder.symbol("helix_rt_sqrt", helix_rt_sqrt as *const u8);
+    jit_builder.symbol("helix_rt_bail", helix_rt_bail as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
         if let Some(nf) = nf {
             jit_builder.symbol(&format!("helix_callee_{callee_idx}"), *nf as *const u8);
@@ -2250,6 +2287,9 @@ fn compile_main(
         ew_list: declare("helix_rt_ew_list", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
         softmax_array: declare("helix_rt_softmax_array", 3, true)?,
+        exp: declare("helix_rt_exp", 1, true)?,
+        sqrt: declare("helix_rt_sqrt", 1, true)?,
+        bail: declare("helix_rt_bail", 1, false)?,
     };
 
     let func_id = module.declare_function("helix_main", Linkage::Export, &sig).ok()?;
@@ -2355,6 +2395,13 @@ fn compile_main(
         state_ptr,
         globals_ptr,
         stmt_resume: &chunk.stmt_resume,
+        body_ast: &[],
+        slot_names: &[],
+        typed_loops: 0,
+        typed_bounds_discharged: 0,
+        typed_bounds_hoisted: 0,
+        typed_bounds_checked: 0,
+        dead_until: 0,
     };
     e.emit_all();
 
@@ -2767,6 +2814,9 @@ struct Helpers {
     ew_list: FuncId,
     matmul_array: FuncId,
     softmax_array: FuncId,
+    exp: FuncId,
+    sqrt: FuncId,
+    bail: FuncId,
 }
 
 #[derive(Clone, Copy)]
@@ -2820,6 +2870,17 @@ struct Emit<'a, 'b, 'c> {
     globals_ptr: CValue,
     /// Module chunk: per-instruction statement-start ip.
     stmt_resume: &'b [u32],
+    /// N1: the function body AST and slot names (typed counted-loop
+    /// lowering reads loop structure and slot types from the AST).
+    body_ast: &'b [crate::ast::Stmt],
+    slot_names: &'b [String],
+    typed_loops: usize,
+    typed_bounds_discharged: usize,
+    typed_bounds_hoisted: usize,
+    typed_bounds_checked: usize,
+    /// N1: instructions before this index belong to an already-lowered
+    /// counted loop (emitted inline at its header) and are dead bytecode.
+    dead_until: usize,
 }
 
 fn compile_into(
@@ -2873,6 +2934,9 @@ fn compile_into(
     jit_builder.symbol("helix_rt_ew_list", helix_rt_ew_list as *const u8);
     jit_builder.symbol("helix_rt_matmul_array", helix_rt_matmul_array as *const u8);
     jit_builder.symbol("helix_rt_softmax_array", helix_rt_softmax_array as *const u8);
+    jit_builder.symbol("helix_rt_exp", helix_rt_exp as *const u8);
+    jit_builder.symbol("helix_rt_sqrt", helix_rt_sqrt as *const u8);
+    jit_builder.symbol("helix_rt_bail", helix_rt_bail as *const u8);
     for (_, callee_idx, nf) in &callee_specs {
         if let Some(nf) = nf {
             jit_builder.symbol(&format!("helix_callee_{callee_idx}"), *nf as *const u8);
@@ -2913,6 +2977,9 @@ fn compile_into(
         ew_list: declare("helix_rt_ew_list", 8, true)?,
         matmul_array: declare("helix_rt_matmul_array", 4, true)?,
         softmax_array: declare("helix_rt_softmax_array", 3, true)?,
+        exp: declare("helix_rt_exp", 1, true)?,
+        sqrt: declare("helix_rt_sqrt", 1, true)?,
+        bail: declare("helix_rt_bail", 1, false)?,
     };
 
     let func_id = module.declare_function("helix_native", Linkage::Export, &sig).ok()?;
@@ -3025,6 +3092,13 @@ fn compile_into(
         state_ptr: zero,
         globals_ptr: zero,
         stmt_resume: &[],
+        body_ast: &proto.body_ast,
+        slot_names: &chunk.slot_names,
+        typed_loops: 0,
+        typed_bounds_discharged: 0,
+        typed_bounds_hoisted: 0,
+        typed_bounds_checked: 0,
+        dead_until: 0,
     };
     e.emit_all();
     if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
@@ -3032,10 +3106,24 @@ fn compile_into(
             "native: {} bounds guards elided = {}",
             proto.name, e.bounds_elided_count
         );
+        if e.typed_loops > 0 {
+            eprintln!(
+                "native: {} counted loops lowered = {} (bounds: {} discharged by proof, {} hoisted at entry, {} per-access)",
+                proto.name,
+                e.typed_loops,
+                e.typed_bounds_discharged,
+                e.typed_bounds_hoisted,
+                e.typed_bounds_checked
+            );
+        }
     }
 
     // Fallback block: drop every owned value and return FALLBACK.
     e.b.switch_to_block(fallback);
+    {
+        let site = e.b.ins().iconst(types::I64, 1);
+        e.call_void(e.helpers.bail, &[site]);
+    }
     e.drop_all();
     let fb = e.b.ins().iconst(types::I64, FALLBACK as i64);
     e.b.ins().return_(&[fb]);
@@ -3064,6 +3152,9 @@ fn compile_into(
     if let Err(e) = module.define_function(func_id, &mut ctx) {
         if std::env::var("HELIX_NATIVE_DEBUG").is_ok() {
             eprintln!("native: define_function failed: {e:?}");
+            if std::env::var("HELIX_NATIVE_IR").is_ok() {
+                eprintln!("{}", ctx.func.display());
+            }
         }
         return None;
     }
@@ -3241,6 +3332,10 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
         for i in 0..code_len {
             let ins = self.chunk.code[i];
             self.b.switch_to_block(self.blocks[i]);
+            if i < self.dead_until {
+                self.b.ins().jump(self.fallback, &[]);
+                continue;
+            }
             if self.is_main {
                 // Record the statement-start ip so a bail-out resumes the
                 // VM at the start of the current statement.
@@ -3458,6 +3553,13 @@ impl<'a, 'b, 'c> Emit<'a, 'b, 'c> {
                             return;
                         }
                     }
+                }
+                // N1: typed counted-loop lowering (induction variable in a
+                // register, raw pointer element access, bounds discharged
+                // once at loop entry). Anything outside the typed fragment
+                // falls through to the generic boxed loop below.
+                if self.try_lower_counted_loop(i, target as usize) {
+                    return;
                 }
                 let binop = match op {
                     0 => 8u8,

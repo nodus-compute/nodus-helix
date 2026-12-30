@@ -182,4 +182,67 @@ pub const CORPUS: &[&str] = &[
     "@requires(len(a) == n and len(b) == n and n >= 0 and n <= 10)\n@requires(forall(i, 0, n, a[i] >= 0 and a[i] <= 100000000 and b[i] >= 0 and b[i] <= 100000000))\ndef dot_int(a, b, n):\n    acc = 0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = [100000000, 1]\nys = [100000000, 1]\nprint(dot_int(xs, ys, 2))\n",
     // D5: the same kernels on lists stay on the scalar path (no helper).
     "def relu(xs, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        if xs[i] > 0.0:\n            out[i] = xs[i]\n        else:\n            out[i] = 0.0\n        i = i + 1\n    return out\n\nprint(relu([1.0, -2.0, 3.0], 3))\n",
+
+    // N1: typed counted-loop lowering (zero-VM loops). The corpus covers
+    // every shape the lowering accepts and every bail boundary: each
+    // program is run evaluator-vs-VM(native) and must stay byte-identical.
+    // Dot over lists without contracts: bounds hoisted once at loop entry;
+    // n = 0..5 and 17 cover the skip path, the 8x unrolled main loop, and
+    // the scalar epilogue (remainder 0..7).
+    "def dot(a, b, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 17.0]\nys = [0.5] * 17\nprint(dot(xs, ys, 0))\nprint(dot(xs, ys, 1))\nprint(dot(xs, ys, 2))\nprint(dot(xs, ys, 3))\nprint(dot(xs, ys, 4))\nprint(dot(xs, ys, 5))\nprint(dot(xs, ys, 17))\n",
+    // Dot over arrays, same shapes.
+    "def dot(a, b, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nxs = zeros(17)\nys = zeros(17)\ni = 0\nwhile i < 17:\n    xs[i] = i * 0.5\n    ys[i] = 1.0 / (i + 1.0)\n    i = i + 1\nprint(dot(xs, ys, 0))\nprint(dot(xs, ys, 3))\nprint(dot(xs, ys, 8))\nprint(dot(xs, ys, 17))\n",
+    // Integer scalar reduction (i64 typed path): s = s + i.
+    "def tri(n):\n    s = 0\n    i = 0\n    while i < n:\n        s = s + i\n        i = i + 1\n    return s\n\nprint(tri(-3))\nprint(tri(0))\nprint(tri(1))\nprint(tri(9))\nprint(tri(100))\n",
+    // Conditioned reduction (softmax max scan): ties, negatives, n = 1.
+    "def maxc(a, n):\n    m = a[0]\n    i = 1\n    while i < n:\n        if a[i] > m:\n            m = a[i]\n        i = i + 1\n    return m\n\nprint(maxc([3.0, 9.0, 2.0, 7.0], 4))\nprint(maxc([-5.0, -2.0, -9.0], 3))\nprint(maxc([4.0, 4.0, 4.0], 3))\nprint(maxc([8.0], 1))\n",
+    // If/else with two stores (clamp) over lists: both arms write.
+    "def clamp(xs, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        x = xs[i]\n        if x < 0.0:\n            out[i] = 0.0\n        else:\n            out[i] = x\n        i = i + 1\n    return out\n\nprint(clamp([-2.0, 3.0, -0.5, 7.0, 0.0], 5))\nprint(clamp([1.0, 2.0], 0))\nprint(clamp([-1.0], 1))\n",
+    // elif chain inside a typed loop.
+    "def bucket(xs, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        x = xs[i]\n        if x < 0.0:\n            out[i] = -1.0\n        elif x == 0.0:\n            out[i] = 0.0\n        else:\n            out[i] = 1.0\n        i = i + 1\n    return out\n\nprint(bucket([-3.0, 0.0, 5.0, -0.1, 0.1], 5))\n",
+    // `while i <= n` (Le) loop: no unrolling, scalar body.
+    "def incl(a, n):\n    s = 0.0\n    i = 0\n    while i <= n:\n        s = s + a[i]\n        i = i + 1\n    return s\n\nprint(incl([1.0, 2.0, 3.0, 4.0], 3))\nprint(incl([1.0, 2.0], 0))\n",
+    // Bool-valued slot in a typed loop, and `and`/`or`/`not` conditions.
+    "def any_neg(a, n):\n    found = False\n    i = 0\n    while i < n:\n        if a[i] < 0.0 and not found:\n            found = True\n        i = i + 1\n    return found\n\nprint(any_neg([1.0, -2.0, 3.0], 3))\nprint(any_neg([1.0, 2.0], 2))\n",
+    // Nested counted loops over rows (matmul over lists), with the r-loop
+    // left generic (it allocates a row per iteration).
+    "def matmul(A, B, n):\n    result = []\n    r = 0\n    while r < n:\n        row = [0.0] * n\n        c = 0\n        while c < n:\n            cell = 0.0\n            k = 0\n            while k < n:\n                cell = cell + A[r][k] * B[k][c]\n                k = k + 1\n            row[c] = cell\n            c = c + 1\n        result = result + [row]\n        r = r + 1\n    return result\n\nA = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]]\nB = [[9.0, 8.0, 7.0], [6.0, 5.0, 4.0], [3.0, 2.0, 1.0]]\nprint(matmul(A, B, 3))\nprint(matmul(A, B, 1))\n",
+    // Nested counted loops over arrays (matmul over rows of arrays).
+    "def matmul(A, B, n):\n    result = []\n    r = 0\n    while r < n:\n        row = zeros(n)\n        c = 0\n        while c < n:\n            cell = 0.0\n            k = 0\n            while k < n:\n                cell = cell + A[r][k] * B[k][c]\n                k = k + 1\n            row[c] = cell\n            c = c + 1\n        result = result + [row]\n        r = r + 1\n    return result\n\nn = 4\nA = []\nr = 0\nwhile r < n:\n    row = zeros(n)\n    c = 0\n    while c < n:\n        row[c] = (r * n + c) * 0.5\n        c = c + 1\n    A = A + [row]\n    r = r + 1\nB = []\nr = 0\nwhile r < n:\n    row = zeros(n)\n    c = 0\n    while c < n:\n        row[c] = (r + c) * 0.25\n        c = c + 1\n    B = B + [row]\n    r = r + 1\nprint(matmul(A, B, n))\n",
+    // Math builtins in typed loops: exp / sqrt, including an overflow bail
+    // that must reproduce the VM's exact "math range error in exp()".
+    "def softmax(xs, n):\n    m = xs[0]\n    i = 1\n    while i < n:\n        if xs[i] > m:\n            m = xs[i]\n        i = i + 1\n    s = 0.0\n    i = 0\n    while i < n:\n        s = s + exp(xs[i] - m)\n        i = i + 1\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = exp(xs[i] - m) / s\n        i = i + 1\n    return out\n\nprint(softmax([1.0, 2.0, -1.0, 0.5], 4))\nprint(softmax([-1.4, 0.3, 1.7, 0.1, -0.6], 5))\n",
+    "def roots(xs, n):\n    out = [0.0] * n\n    i = 0\n    while i < n:\n        out[i] = sqrt(xs[i])\n        i = i + 1\n    return out\n\nprint(roots([0.0, 4.0, 2.25], 3))\nprint(roots([1.0, -4.0], 2))\n",
+    "def exps(xs, n):\n    s = 0.0\n    i = 0\n    while i < n:\n        s = s + exp(xs[i])\n        i = i + 1\n    return s\n\nprint(exps([1.0, 2.0], 2))\nprint(exps([1000.0], 1))\n",
+    // N1 bail boundaries: the entry guards / per-access guards fail and the
+    // VM re-runs the function with exact semantics.
+    // (a) int list elements in a float loop: the float check bails.
+    "def dot(a, b, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nprint(dot([1, 2, 3], [4, 5, 6], 3))\n",
+    // (b) int accumulator in a float loop: the double guard bails.
+    "def total(a, n):\n    acc = 0\n    i = 0\n    while i < n:\n        acc = acc + a[i]\n        i = i + 1\n    return acc\n\nprint(total([1.0, 2.5, 3.0], 3))\nprint(total([1, 2, 3], 3))\n",
+    // (c) float induction variable: the int guard bails.
+    "def upto(n):\n    s = 0.0\n    i = 0.0\n    while i < n:\n        s = s + i\n        i = i + 1\n    return s\n\nprint(upto(4))\nprint(upto(2.5))\n",
+    // (d) division by zero inside a typed loop: bail at the exact iteration.
+    "def inv(a, n):\n    s = 0.0\n    i = 0\n    while i < n:\n        s = s + 1.0 / a[i]\n        i = i + 1\n    return s\n\nprint(inv([2.0, 4.0], 2))\nprint(inv([2.0, 0.0], 2))\n",
+    // (e) bounds error: n past the end of the container.
+    "def dot(a, b, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + a[i] * b[i]\n        i = i + 1\n    return acc\n\nprint(dot([1.0, 2.0], [1.0, 1.0], 3))\n",
+    // (f) integer overflow inside a typed loop: the overflow guard bails
+    // and the VM's arbitrary-precision ints give the exact big value.
+    "def grow(n):\n    s = 0\n    i = 0\n    while i < n:\n        s = s + 4611686018427387904\n        i = i + 1\n    return s\n\nprint(grow(0))\nprint(grow(1))\nprint(grow(2))\nprint(grow(5))\n",
+    // (g) negative induction start / loop that runs zero times.
+    "def from(a, n, start):\n    acc = 0.0\n    i = start\n    while i < n:\n        acc = acc + a[i]\n        i = i + 1\n    return acc\n\nprint(from([1.0, 2.0, 3.0], 3, 1))\nprint(from([1.0, 2.0, 3.0], 3, 3))\nprint(from([1.0, 2.0, 3.0], 3, 9))\nprint(from([1.0, 2.0, 3.0], 3, 0))\n",
+    // (h) non-float element in a nested rows loop (bails to the VM).
+    "def rows_sum(A, n, r):\n    s = 0.0\n    i = 0\n    while i < n:\n        s = s + A[r][i]\n        i = i + 1\n    return s\n\nprint(rows_sum([[1.0, 2.0], [3.0, 4.0]], 2, 1))\nprint(rows_sum([[1, 2], [3, 4]], 2, 0))\n",
+    // (i) NaN and infinity flow through a typed loop with canonicalized
+    // results (bit-identical to the VM's canonicalization).
+    "def total(a, n):\n    acc = 0.0\n    i = 0\n    while i < n:\n        acc = acc + a[i]\n        i = i + 1\n    return acc\n\ninf = 1.0e308 * 10.0\nnan = inf - inf\nprint(total([1.0, inf], 2))\nprint(total([1.0, nan, 2.0], 3))\nprint(total([nan, -inf, 0.0], 3))\n",
+    // (j) `and`/`or` short-circuit whose right side would bail (div by zero)
+    // stays exact: the bail re-runs the function in the VM.
+    "def guarded(a, n):\n    s = 0.0\n    i = 0\n    while i < n:\n        if a[i] != 0.0 and 1.0 / a[i] > 0.5:\n            s = s + 1.0\n        i = i + 1\n    return s\n\nprint(guarded([2.0, 0.0, 0.5, 4.0], 4))\n",
+    // (k) a loop that is NOT lowered: the induction variable is written
+    // inside the body, and the body allocates a list.
+    "def step2(n):\n    s = 0\n    i = 0\n    while i < n:\n        if i < 4:\n            i = i + 2\n        else:\n            i = i + 1\n        s = s + i\n    return s\n\nprint(step2(10))\n",
+    // (l) comparisons and equality on doubles inside a typed loop
+    // (including NaN: all comparisons false, != true).
+    "def count_eq(a, n, x):\n    c = 0\n    i = 0\n    while i < n:\n        if a[i] == x:\n            c = c + 1\n        i = i + 1\n    return c\n\nnan = 1.0e308 * 10.0 - 1.0e308 * 10.0\nprint(count_eq([1.0, 2.0, 1.0, nan], 4, 1.0))\nprint(count_eq([nan, nan], 2, nan))\n",
 ];
