@@ -1,10 +1,15 @@
 # Helix documentation
 
-Start with the top-level [README](../README.md) for the language tour,
-verification story, benchmarks, and the cross-language matrix.
+Start with the top-level [README](../README.md) for the language tour and
+the cross-language matrix.
 
 Topic documents:
 
+* [Grammar and semantics](language.md) — EBNF, numeric edge cases, evaluation order.
+* [Verification](verification.md) — rungs, discharge, elision.
+* [Backends and emitters](backends.md) — evaluator, VM, native, MLIR, Triton.
+* [Performance notes](performance.md) — benchmarks and optimization history.
+* [Toolchain](toolchain.md) — `fmt`, `repl`, `lsp`, error rendering.
 * [Dense typed arrays](arrays.md) — `zeros(n)`, the raw `f64` buffer
   representation, array semantics across the evaluator / VM / native path,
   contracts and bounds discharge for arrays, and the raw-buffer kernel
