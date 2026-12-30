@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="nodus-helix" width="1200" />
+</p>
+
 # Helix
 
 **Python syntax, accelerator-target performance, compile-time proven contracts.**
