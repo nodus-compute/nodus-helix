@@ -24,6 +24,8 @@ Topic documents:
 * [Bytecode reference](bytecode.md) — the chunk layout, the full
   instruction set (including the fused superinstructions), the
   disassembly format, and the semantics guarantees.
+* [Remote runs on Nodus](remote.md) — `helix run --on nodus`: the local
+  gate, the sandbox lifecycle, setup, timings and the live workflow.
 * [Threat model](../THREAT_MODEL.md) — the label vocabulary (L0–L4), what
   is proven / checked / trusted per component, the enumerated known holes,
   and the never-claim list.

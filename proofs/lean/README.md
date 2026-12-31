@@ -85,3 +85,26 @@ both.
 
 Build: `lake build` (or `lake env lean Refinement.lean` for a fast
 single-file check).
+
+## N1–N3 — remote-run control flow (`RemoteGate.lean`)
+
+A model of the `helix run --on nodus` driver (`crates/helix-cli/src/remote.rs`):
+the order of Nodus API calls and the kill bookkeeping. Proved, with no `sorry`:
+
+* `gate_refusal_sends_nothing` / `gate_refusal_never_creates` — N1: when
+  the local gate refuses, the driver makes no API call, so no sandbox is
+  created or billed.
+* `created_then_killed`, `kill_is_last`, `at_most_one_kill`,
+  `failed_create_ends` — N2: whichever step fails and wherever a Ctrl-C
+  lands, a created sandbox gets exactly one kill and nothing after it,
+  unless `--keep` was given without a Ctrl-C.
+* `shared_kill_once` — N3: any interleaving of kill attempts by the worker
+  thread, the Ctrl-C path and the panic path sends exactly one
+  `sandbox.kill` once the sandbox ID is known.
+
+Scope (declared): a separate model, not extracted from the Rust;
+[docs/remote.md](../../docs/remote.md) maps each definition to the Rust it
+models. HTTP, SDK retries, the runner script, SIGKILL of the client and a
+kill the API rejects are outside it. `#print axioms` on each theorem
+lists only `propext` (plus `Classical.choice` and `Quot.sound` for
+`at_most_one_kill`).

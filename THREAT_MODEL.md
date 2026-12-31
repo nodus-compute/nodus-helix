@@ -32,6 +32,7 @@ without a label is treated as L0.
 | Z3 static discharge (`helix check`) | L2 | VERIFIED ⟸ an actual Z3 unsat for the negated obligation; CHECKED and UNSUPPORTED carry their reasons; bounded-model-checking labels are marked `VERIFIED(bounded)` |
 | Lean refinement (`proofs/lean`) | L3 | `vm_refines_eval_bounded`: compiled bytecode run with any budget ≥ its length halts in exactly the evaluator's state — for the **loop-free fragment only** (skip/assign/seq/ite over i64, one comparison per condition). `mutant_breaks_refinement` shows an injected `.add → .sub` bug is caught. **Loops, floats, lists, calls, and the module glue are NOT covered** — stated in the proof header, the proofs README, and here. |
 | MLIR emitter (`helix emit`) | L4 | emitted text is MLIR that `mlir-opt` parses and verifies; the boundary (what is emitted, what is refused, and the overflow-semantics divergence) is declared in the module docs, the CLI usage, and every emitted file's header. The emitter is **not verified**; it is differential-adjacent only in that it consumes the same AST and scope rule as the two checked backends. |
+| `helix run --on nodus` (feature `nodus`, `remote.rs`) | L1 + L3 model | the local discharge, honesty gates and remote gate run before any network call; the sandbox's helix re-derives the verification manifest and refuses to run on a mismatch; `RemoteGate.lean` proves, for a model of the driver's call order, that a gate refusal sends no API call and that every created sandbox gets exactly one kill (unless `--keep`). The Rust is **not** extracted from or checked against the model; the correspondence is by inspection (docs/remote.md). Live runs are workflow evidence, not proof. |
 | Trusted base | — | **trusted, not checked**: rustc and the LLVM backend, the `mlir-opt` binary, Z3 itself, the Lean 4 kernel and elaborator, libc and the OS, and any hardware the code ultimately runs on. A sound hole in any of these invalidates the corresponding rung. |
 
 ## Known holes (enumerated, not hidden)
@@ -299,6 +300,22 @@ without a label is treated as L0.
     terminate), and list element access requires float elements (int
     lists bail to the VM's coercion). `HELIX_NO_TYPED_LOOPS=1` disables
     the lowering for paired A/B and the boxed-loop comparison.
+
+21. **The remote gate is a hint filter, not a proof of safety.** `helix
+    run --on nodus` refuses to create a sandbox when a call site's
+    `requires` clause has a Z3 counterexample. By hole 4 that model can be
+    spurious, so a correct program can be refused (`--allow-checked-calls`
+    overrides). The gate also passes programs whose contracts fail only at
+    run time (CHECKED with "unknown", UNSUPPORTED, or ensures clauses);
+    those run remotely with their runtime checks and report the violation
+    from the sandbox, after the sandbox was billed. The remote helix
+    trusts the Nodus sandbox, the template snapshot built by `helix nodus
+    prepare` (helix from git at a chosen revision, Ubuntu's Z3), and the
+    Nodus API; the manifest check catches a different verification
+    result, not a compromised sandbox. The kill-always guarantee does not
+    survive SIGKILL of the client or a kill request the API rejects; the
+    sandbox's own `timeout_seconds` (the run timeout plus 120 s) is the
+    backstop.
 
 ## What a checked build guarantees — and does not
 

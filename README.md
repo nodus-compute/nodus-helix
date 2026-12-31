@@ -320,6 +320,7 @@ Pass-by-pass optimization history, `helix bench` tables, and remaining losses: [
 | [Dense typed arrays](docs/arrays.md) | `zeros(n)` and raw-buffer kernels |
 | [List comprehensions](docs/list-comprehensions.md) | Grammar and desugaring |
 | [Bytecode reference](docs/bytecode.md) | Instruction set |
+| [Remote runs on Nodus](docs/remote.md) | `helix run --on nodus` (cargo feature `nodus`) |
 | [Threat model](THREAT_MODEL.md) | What is proven, checked, or trusted |
 
 ## Repository layout
@@ -331,7 +332,8 @@ crates/helix-core/    lexer, parser, ast, values, errors, evaluator,
 crates/helix-check/   Z3 static discharge: VERIFIED / CHECKED / UNSUPPORTED,
                       bounds / overflow / list-freshness reports and plans
 crates/helix-cli/     the `helix` binary (run, build, verify, check, emit,
-                      bench, dis, fmt, repl, lsp) and its tests
+                      bench, dis, fmt, repl, lsp; `run --on nodus` behind
+                      the `nodus` feature) and its tests
 examples/             dot, matmul, softmax, bsearch, relu, under_contracted
 benchmarks/           cross-language matrix (`xlang/`), charts, Python benches
 docs/                 language, verification, backends, performance, toolchain

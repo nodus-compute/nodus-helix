@@ -13,11 +13,17 @@
 //! replaces the check). CHECKED and UNSUPPORTED clauses keep their runtime
 //! checks.
 //!
+//!   helix run --on nodus file.hx
+//!                            check locally, then run in a Nodus Compute
+//!                            sandbox (cargo feature `nodus`; docs/remote.md)
+//!
 //! Exit codes: 0 success, 1 runtime error (incl. contract violations),
-//! 2 syntax error, 64 usage error.
+//! 2 syntax error, 64 usage error, 130 interrupted (`--on nodus`).
 
 mod bench;
 mod lsp;
+#[cfg(feature = "nodus")]
+mod remote;
 mod repl;
 
 use helix_core::emit::EmitError;
@@ -67,6 +73,14 @@ fn main() -> ExitCode {
             eprintln!("helix fmt: {file} is not formatted");
             ExitCode::from(1)
         }
+        Err(CliError::Nodus { code, message, retryable }) => {
+            eprintln!("error[nodus-{code}]: {message}");
+            if retryable {
+                eprintln!("note: the Nodus API marked this retryable; the SDK already retried, so try again shortly");
+            }
+            ExitCode::FAILURE
+        }
+        Err(CliError::Exit(code)) => ExitCode::from(code),
     }
 }
 
@@ -82,6 +96,11 @@ enum CliError {
     Emit(String),
     Io(String),
     Unformatted(String),
+    /// A Nodus API or remote-run failure, printed as `error[nodus-<code>]`.
+    Nodus { code: String, message: String, retryable: bool },
+    /// Already reported on stderr; exit with this status.
+    #[cfg_attr(not(feature = "nodus"), allow(dead_code))]
+    Exit(u8),
 }
 
 const USAGE: &str = "usage:
@@ -90,6 +109,15 @@ const USAGE: &str = "usage:
                                 runs the Z3 discharge pass at compile time;
                                 --max-steps raises the 50M-step safety net
                                 (default 50000000)
+  helix run --on nodus [--template ID] [--keep] [--timeout SECS]
+            [--allow-checked-calls] [--vm] [--max-steps N] <file.hx>
+                                check contracts locally, then run in a Nodus
+                                Compute sandbox (needs the `nodus` cargo
+                                feature and NODUS_API_KEY; docs/remote.md);
+                                --gpu is planned, not yet supported
+  helix nodus prepare [--rev REV] [--name NAME]
+                                one-time: build helix in a Nodus sandbox and
+                                snapshot it as the --on nodus template
   helix build <file.hx>         compile with the Z3 discharge pass and report
                                 the per-clause rung report + elision summary
   helix verify <file.hx>        the single human-facing verification report:
@@ -131,10 +159,43 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
             let mut vm = false;
             let mut file: Option<String> = None;
             let mut max_steps: Option<u64> = None;
+            let mut on: Option<String> = None;
+            let mut remote = RemoteFlags::default();
             let mut it = it.peekable();
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--vm" => vm = true,
+                    "--on" => {
+                        on = Some(
+                            it.next()
+                                .ok_or_else(|| CliError::Usage("run: --on needs a target (nodus)".into()))?
+                                .to_string(),
+                        )
+                    }
+                    "--gpu" => {
+                        remote.gpu = Some(
+                            it.next()
+                                .ok_or_else(|| CliError::Usage("run: --gpu needs a GPU type, e.g. H100 or H100:2".into()))?
+                                .to_string(),
+                        )
+                    }
+                    "--template" => {
+                        remote.template = Some(
+                            it.next()
+                                .ok_or_else(|| CliError::Usage("run: --template needs a snapshot ID".into()))?
+                                .to_string(),
+                        )
+                    }
+                    "--timeout" => {
+                        let v = it.next().ok_or_else(|| {
+                            CliError::Usage("run: --timeout needs a value in seconds".into())
+                        })?;
+                        remote.timeout = Some(v.parse().ok().filter(|t| (1..=86_000).contains(t)).ok_or_else(|| {
+                            CliError::Usage(format!("run: bad --timeout value '{v}' (1..86000 seconds)"))
+                        })?);
+                    }
+                    "--keep" => remote.keep = true,
+                    "--allow-checked-calls" => remote.allow_checked_calls = true,
                     "--max-steps" => {
                         let v = it.next().ok_or_else(|| {
                             CliError::Usage("run: --max-steps needs a value".into())
@@ -155,6 +216,18 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 }
             }
             let file = file.ok_or_else(|| CliError::Usage("run: missing file".into()))?;
+            match on.as_deref() {
+                None if remote.any() => {
+                    return Err(CliError::Usage(
+                        "run: --gpu, --template, --timeout, --keep and --allow-checked-calls need --on nodus".into(),
+                    ))
+                }
+                None => {}
+                Some("nodus") => return run_on_nodus(file, vm, max_steps, remote),
+                Some(other) => {
+                    return Err(CliError::Usage(format!("run: unknown --on target '{other}' (the only target is nodus)")))
+                }
+            }
             let mut limits = Limits::default();
             if let Some(m) = max_steps {
                 limits.max_steps = m;
@@ -482,7 +555,96 @@ fn run_cli(args: Vec<String>) -> Result<(), CliError> {
                 }
             }
         }
+        "nodus" => nodus_command(it.cloned().collect()),
         other => Err(CliError::Usage(format!("unknown command '{other}'"))),
+    }
+}
+
+/// Flags that only mean something with `run --on nodus`.
+#[derive(Default)]
+struct RemoteFlags {
+    gpu: Option<String>,
+    template: Option<String>,
+    timeout: Option<u64>,
+    keep: bool,
+    allow_checked_calls: bool,
+}
+
+impl RemoteFlags {
+    fn any(&self) -> bool {
+        self.gpu.is_some() || self.template.is_some() || self.timeout.is_some() || self.keep || self.allow_checked_calls
+    }
+}
+
+fn run_on_nodus(file: String, vm: bool, max_steps: Option<u64>, flags: RemoteFlags) -> Result<(), CliError> {
+    if let Some(gpu) = &flags.gpu {
+        // The catalog has gpu.launch but no exec operation on a GPU
+        // instance yet, so there is no supported way to run helix there.
+        return Err(CliError::Nodus {
+            code: "planned".into(),
+            message: format!(
+                "--gpu {gpu} is planned but not supported yet: the Nodus catalog has no operation to run a command on a GPU instance. Nothing was created or billed. Drop --gpu to run in a CPU sandbox."
+            ),
+            retryable: false,
+        });
+    }
+    #[cfg(feature = "nodus")]
+    {
+        remote::run(remote::RemoteRun {
+            file,
+            vm,
+            max_steps,
+            template: flags.template,
+            keep: flags.keep,
+            timeout: flags.timeout.unwrap_or(300),
+            allow_checked_calls: flags.allow_checked_calls,
+        })
+    }
+    #[cfg(not(feature = "nodus"))]
+    {
+        let _ = (file, vm, max_steps, flags);
+        Err(not_built())
+    }
+}
+
+#[cfg(not(feature = "nodus"))]
+fn not_built() -> CliError {
+    CliError::Nodus {
+        code: "not-built".into(),
+        message: "this helix was built without the `nodus` feature; rebuild with `cargo build --release -p helix-cli --features nodus` (docs/remote.md)".into(),
+        retryable: false,
+    }
+}
+
+fn nodus_command(args: Vec<String>) -> Result<(), CliError> {
+    let mut it = args.iter();
+    match it.next().map(String::as_str) {
+        Some("prepare") => {
+            let mut rev = "main".to_string();
+            let mut name: Option<String> = None;
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--rev" => {
+                        rev = it.next().ok_or_else(|| CliError::Usage("nodus prepare: --rev needs a value".into()))?.clone()
+                    }
+                    "--name" => {
+                        name = Some(it.next().ok_or_else(|| CliError::Usage("nodus prepare: --name needs a value".into()))?.clone())
+                    }
+                    other => return Err(CliError::Usage(format!("unknown argument '{other}' for nodus prepare"))),
+                }
+            }
+            #[cfg(feature = "nodus")]
+            {
+                remote::prepare(rev, name)
+            }
+            #[cfg(not(feature = "nodus"))]
+            {
+                let _ = (rev, name);
+                Err(not_built())
+            }
+        }
+        Some(other) => Err(CliError::Usage(format!("unknown nodus subcommand '{other}' (expected: prepare)"))),
+        None => Err(CliError::Usage("nodus: missing subcommand (expected: prepare)".into())),
     }
 }
 

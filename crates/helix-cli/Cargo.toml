@@ -3,7 +3,7 @@ name = "helix-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "The `helix` command: run, run --vm, dis."
+description = "The `helix` command: run, run --vm, dis, and (feature `nodus`) run --on nodus."
 
 [[bin]]
 name = "helix"
@@ -15,3 +15,11 @@ rustyline = "19"
 serde_json = "1"
 helix-core = { path = "../helix-core" }
 helix-check = { path = "../helix-check" }
+# `helix run --on nodus`: runs a kernel in a Nodus Compute sandbox. Off by
+# default so the default build has no network code (docs/remote.md). The SDK
+# is the public github.com/nodus-compute/sdk, pinned to its v0.1.0 tag.
+nodus-compute = { git = "https://github.com/nodus-compute/sdk", tag = "v0.1.0", optional = true }
+
+[features]
+default = []
+nodus = ["dep:nodus-compute"]
